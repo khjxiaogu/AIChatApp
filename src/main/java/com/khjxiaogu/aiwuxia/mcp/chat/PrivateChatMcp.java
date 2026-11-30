@@ -78,7 +78,7 @@ public final class PrivateChatMcp {
 						+ "user 省略时发给当前正在私聊你的用户；对方会因此被临时加入私聊白名单。")
 				.putParam("text", "要发送的私聊正文。", "正文")
 				.putOptionalParam("user", "目标账号 id（QQ 号，或 QQ 官方的 user_openid）；省略时发给当前私聊对象。", "账号")
-				.orderSensitive()
+				.orderSensitive().sessionOnly()
 				.tool((params, output, manager) -> {
 					JsonObject json = GroupChatMcp.json(params);
 					String text = JsonConfig.getNonBlankString(json, "text");
@@ -108,7 +108,7 @@ public final class PrivateChatMcp {
 						+ "私聊 agent 需要先 list_agents 看允许的目标。")
 				.putParam("agent", "目标 agent 名称（list_agents 返回的名字）。", "目标 agent")
 				.putParam("task", "要交给对方的任务/摘要，写清背景、目标和期望结果。", "任务")
-				.orderSensitive()
+				.orderSensitive().sessionOnly()
 				.tool((params, output, manager) -> {
 					JsonObject json = GroupChatMcp.json(params);
 					String agent = JsonConfig.getNonBlankString(json, "agent");
@@ -151,7 +151,7 @@ public final class PrivateChatMcp {
 		return new ToolData.Builder("list_agents",
 				"列出当前可联络/可接手的 agent，并附带该用户在来源群里的群名片。"
 						+ "不确定把手上的私聊交给谁时先调用它。")
-				.putOptionalParam("user", "要展示群名片的用户 id；省略时用当前私聊对象。", "用户")
+				.putOptionalParam("user", "要展示群名片的用户 id；省略时用当前私聊对象。", "用户").sessionOnly()
 				.tool((params, output, manager) -> {
 					JsonObject json = GroupChatMcp.json(params);
 					try {
@@ -178,7 +178,7 @@ public final class PrivateChatMcp {
 						+ "不确定对方名字时先用 list_agents 看可用列表（会带该用户的群名片）。")
 				.putParam("agent", "目标 agent 名称（同群其它 agent 的应用名/配置名）。", "目标 agent")
 				.putParam("summary", "给目标 agent 的摘要：用户是谁、聊到哪、接下来要做什么。", "摘要")
-				.putOptionalParam("user", "要移交的账号 id（QQ 号 / QQ 官方 openid）；省略时用当前私聊对象。", "账号")
+				.putOptionalParam("user", "要移交的账号 id（QQ 号 / QQ 官方 openid）；省略时用当前私聊对象。", "账号").sessionOnly()
 				.orderSensitive()
 				.tool((params, output, manager) -> {
 					JsonObject json = GroupChatMcp.json(params);

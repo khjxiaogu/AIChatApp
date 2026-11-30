@@ -26,6 +26,21 @@ import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallContext;
  *       由上下文在轮次结束时回调，不需要线程本地变量。</li>
  * </ul>
  * <p>
+ * 需要向用户展示排队/执行进度的工具，返回 {@link ToolJob} 而不是普通 future：
+ * </p>
+ * <pre>
+ * return ToolJob.supply(job -&gt; {
+ *     job.running(0.1, null, "开始生成");
+ *     byte[] data = LocalModel.lhs.send(uid, call, timeoutMs, job).get();
+ *     return ToolResult.of(...);
+ * });
+ * </pre>
+ * <p>
+ * job 必须在耗时工作<b>开始之前</b>返回（即把任务体放进 {@link ToolJob#supply} /
+ * {@link ToolJob#supplyFuture}），管理器会在 {@code run} 返回后立刻订阅它的状态；
+ * 阻塞到结束才返回 job 的工具收不到任何过程事件。不再使用线程本地变量传递进度。
+ * </p>
+ * <p>
  * 服务端直调（例如 {@code tools/call}）没有生成过程，调用方可以传 {@code null}，
  * 也可以给一次独立调用新建一个上下文并在结束时调用 {@link ToolCallContext#endRound}。
  * </p>

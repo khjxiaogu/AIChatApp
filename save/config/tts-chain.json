@@ -1,0 +1,31 @@
+{
+	"mingHost": "127.0.0.1:8199",
+	"mingVoice": "灵小柔",
+	"pitch": 0,
+	"filterRadius": 0,
+	"protect": 0.33,
+	"fallbackOnSvsError": true,
+	"voices": {
+		"yfx": {
+		
+			"mingVoice": "灵未央",
+			"svsVoice": "fx"
+		},
+		"fy": {
+			"mingVoice": "灵风信",
+			"svsVoice": "fy"
+		},
+		"thy": {
+			"mingVoice": "灵惜梦",
+			"svsVoice": "hy"
+		},
+		"mx": {
+			"mingVoice": "灵悦澜",
+			"svsVoice": "mx"
+		},
+		"luoxh": {
+			"mingVoice": "灵语恬",
+			"svsVoice": "luo"
+		}
+	}
+}

@@ -2458,6 +2458,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		ResultDTO result = new ResultDTO(200, data);
 		result.addHeader(HttpHeaderNames.CONTENT_TYPE, LocalStorage.detectMimeType(data, imageId));
 		result.setHeader(HttpHeaderNames.CACHE_CONTROL, "public,max-age=2592000");
+		// 图片 id 是公开内容哈希；允许跨域读取，前端才能 fetch 成 Blob 后触发下载
+		// （<a download> 对跨域链接无效，站点配置成其它 host 时会变成直接打开图片）。
+		result.addHeader(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, "*");
 		return result;
 	}
 
@@ -2551,6 +2554,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		headers.put(HttpHeaderNames.CACHE_CONTROL.toString(), "public,max-age=2592000");
 		headers.put(HttpHeaderNames.ACCEPT_RANGES.toString(), "bytes");
 		headers.put("X-Content-Type-Options", "nosniff");
+		// 与 /painter/image 一致：允许跨域读取，前端 fetch 成 Blob 后下载，
+		// 不依赖对跨域链接无效的 <a download>。
+		headers.put(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN.toString(), "*");
 		String rangeHeader = req == null || req.getHeaders() == null ? null
 				: req.getHeaders().get(HttpHeaderNames.RANGE);
 		long[] range = parseHttpRange(rangeHeader, data.length);

@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -19,6 +20,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,6 +31,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallContext;
@@ -44,6 +47,7 @@ import com.khjxiaogu.aiwuxia.state.history.message.MessageContents;
 import com.khjxiaogu.aiwuxia.state.history.message.MutableMessageContents;
 import com.khjxiaogu.aiwuxia.state.history.message.PlainText;
 import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
+import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 
 /**
  * MCP 服务端的协议实现（与传输方式无关）。
@@ -62,6 +66,9 @@ import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
  *       只免除固定调用费，工具内部已经产生的用量照常结算。</li>
  *   <li>声明为异步（{@code ToolData.async}）的工具不等待完成，立即返回 {@code task_id}；
  *       客户端用内置的 {@value #TASK_RESULT_TOOL} 工具轮询结果。</li>
+ *   <li>声明为同步的工具也会在后台线程执行，但最多等待 {@link #SYNC_WAIT_MS}（20 秒）；
+ *       到时仍未完成就立即转为异步任务、返回 {@code task_id}，任务在后台继续执行，
+ *       计费同样在任务真正完成时结算。</li>
  * </ol>
  * <p>
  * 计费公式为 {@code CALL_COST + Σ ceil(usage.getEquivantTokens())}：固定调用费与工具无关；
@@ -95,6 +102,37 @@ public class McpServer {
     private static final long FINISHED_TASK_TTL_MS = 30L * 60L * 1000L;
     /** 单次查询异步任务最多等待时间，避免 MCP 客户端超时。 */
     private static final long TASK_WAIT_SECONDS = 20L;
+    /**
+     * 剩余时间低于该值时不再显示具体秒数。
+     * <p>
+     * 已执行时间达到或超过上报的预计总耗时（折算后剩余为 0），或折算后不足 1 秒时，
+     * 显示“0秒”对 AI 客户端没有信息量，改为提示“即将完成”。
+     * </p>
+     */
+    private static final long MIN_REMAINING_DISPLAY_MS = 1000L;
+    /**
+     * 同步工具在 HTTP 请求内最多等待的时间：20 秒。
+     * <p>
+     * 任何工具（不区分是否声明为异步）只要从本次 {@code tools/call} 开始算已经超过该时间
+     * 仍未完成，就立即转为异步任务并返回 {@code task_id}，由 {@value #TASK_RESULT_TOOL} 查询结果，
+     * 避免把调用方连接卡住（网络、本地模型、数据库都可能长时间不返回）。
+     * </p>
+     */
+    private static final long SYNC_WAIT_MS = 20_000L;
+
+    /**
+     * 同步工具的执行线程池。
+     * <p>
+     * 同步工具的 {@code run} 也可能阻塞（例如同步的 HTTP 调用），不能占用 HTTP 请求线程；
+     * 线程为守护线程，不阻止进程退出。线程数不设上限，与 {@link ToolJob} 的线程池风格一致。
+     * </p>
+     */
+    private static final AtomicInteger TOOL_THREAD_SEQUENCE = new AtomicInteger();
+    private static final ExecutorService TOOL_EXECUTOR = Executors.newCachedThreadPool(r -> {
+        Thread thread = new Thread(r, "mcp-tool-" + TOOL_THREAD_SEQUENCE.incrementAndGet());
+        thread.setDaemon(true);
+        return thread;
+    });
 
     /**
      * 多媒体 id → 可访问链接的解析器。
@@ -322,9 +360,11 @@ public class McpServer {
     /** 通用异步任务查询工具：传入任意异步工具返回的 task_id。 */
     private ToolData createTaskResultTool() {
         return new ToolData.Builder(TASK_RESULT_TOOL,
-                "查询异步 MCP 工具的任务结果。凡是调用后返回 task_id 的工具，都用本工具传 task_id 查询；"
-                        + "返回“处理中”时继续轮询，任务完成后返回实际结果并失效。")
+                "查询异步 MCP 工具的任务结果。传入 task_id；任务未完成时只返回状态、进度和预计剩余时间。"
+                        + "传 immediate=true 不等待任务完成，直接返回当前状态。")
                 .putParam("task_id", "异步工具返回的 task_id。", "任务 ID")
+                .putOptionalParam("immediate", "是否立即返回。true 表示不等待任务完成，直接返回当前状态；默认 false，会短暂等待任务完成。",
+                        "立即返回")
                 .tool((data, output, manager) -> CompletableFuture.completedFuture(queryTask(data, output)))
                 .build();
     }
@@ -350,12 +390,26 @@ public class McpServer {
         return "当前额外配额：" + store.getPaidBalance(token.getUid());
     }
 
-    /** 查询异步任务；最多等待 20 秒，避免单次轮询导致客户端超时。 */
+    /**
+     * 查询异步任务。
+     * <p>
+     * 任务未完成时只返回简短的状态、进度和预计剩余时间；任何一项没有上报就不显示对应文本。
+     * 预计剩余时间按 {@code 理论剩余 × 0.9} 输出，不做基于时间或进度的额外估算；
+     * 剩余不足 1 秒（包括已执行时间达到或超过上报的预计总耗时）时不显示“0秒”，
+     * 改为“即将完成”的提示文本。
+     * </p>
+     */
     private ToolResult queryTask(String data, AIOutput output) {
         cleanupAsyncTasks();
         String taskId;
+        boolean immediate = false;
+        JsonObject json;
         try {
-            JsonObject json = JsonParser.parseString(data == null ? "{}" : data).getAsJsonObject();
+            json = JsonParser.parseString(data == null ? "{}" : data).getAsJsonObject();
+        } catch (RuntimeException ex) {
+            return ToolResult.text("参数错误：参数必须是 JSON 对象。");
+        }
+        try {
             JsonElement value = json.get("task_id");
             taskId = value == null || value.isJsonNull() ? "" : value.getAsString().trim();
         } catch (RuntimeException ex) {
@@ -364,22 +418,35 @@ public class McpServer {
         if (taskId.isEmpty()) {
             return ToolResult.text("参数错误：缺少 task_id。");
         }
+        try {
+            JsonElement immediateValue = json.get("immediate");
+            if (immediateValue != null && !immediateValue.isJsonNull()) {
+                immediate = immediateValue.getAsBoolean();
+            }
+        } catch (RuntimeException ignored) {
+            // immediate 非法时按默认值 false 处理
+        }
         AsyncTask task = asyncTasks.get(taskId);
         if (task == null) {
             return ToolResult.failure("任务不存在或已过期：" + taskId);
         }
-        try {
-            // 等待任务完成并完成计费；查询本身不再把任务用量转进来，并发查询不会重复计费
-            task.processed.get(TASK_WAIT_SECONDS, TimeUnit.SECONDS);
-        } catch (TimeoutException ex) {
-            return ToolResult.text("任务仍在处理中，task_id=" + taskId
-                    + "。请继续调用 " + TASK_RESULT_TOOL + " 轮询。");
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return ToolResult.failure("任务查询被中断：" + taskId);
-        } catch (ExecutionException ex) {
-            Throwable cause = ex.getCause() == null ? ex : ex.getCause();
-            return ToolResult.failure("任务查询失败：" + describe(cause));
+        if (immediate) {
+            if (!task.settled.get()) {
+                return ToolResult.text(task.statusText());
+            }
+        } else {
+            try {
+                // 等待任务完成并完成计费；查询本身不再把任务用量转进来，并发查询不会重复计费
+                task.processed.get(TASK_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (TimeoutException ex) {
+                return ToolResult.text(task.statusText());
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return ToolResult.failure("任务查询被中断：" + taskId);
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                return ToolResult.failure("任务查询失败：" + describe(cause));
+            }
         }
         if (!task.success) {
             return ToolResult.failure(task.resultText);
@@ -478,13 +545,100 @@ public class McpServer {
         private volatile ToolResult result;
         private volatile String resultText = "";
         private volatile boolean success = true;
+        /** 当前阶段：queued / running；默认按执行中，收到 queued 上报后回退为排队。 */
+        private volatile String phase = ToolProgress.STATUS_RUNNING;
+        /** 首次进入执行的时间；排队期间为 0。 */
+        private volatile long runningStartedAt;
+        /** 最近一次真实进度（0~1）；没有上报时为 null。 */
+        private volatile Double progress;
+        /** 最近一次上报的预计总耗时（毫秒）；没有上报时为 null。 */
+        private volatile Long etaMs;
 
-        AsyncTask( AIOutput output, McpAccessTokenStore.Charge charge,
-                long startedAt) {
+        AsyncTask(AIOutput output, McpAccessTokenStore.Charge charge, long startedAt) {
             this.output = output;
             this.charge = charge;
             this.startedAt = startedAt;
         }
+
+        /** 接收工具 job 上报的排队/执行进度。 */
+        synchronized void updateProgress(ToolProgress progress) {
+            if (progress == null || settled.get() || processed.isDone()) {
+                return;
+            }
+            if (ToolProgress.STATUS_QUEUED.equals(progress.getStatus())) {
+                // 尚未真正开始执行时才接受排队；已经开始后迟到的 queued 事件忽略
+                if (runningStartedAt == 0) {
+                    this.phase = ToolProgress.STATUS_QUEUED;
+                }
+                return;
+            }
+            this.phase = ToolProgress.STATUS_RUNNING;
+            if (runningStartedAt == 0) {
+                runningStartedAt = System.currentTimeMillis();
+            }
+            if (progress.getProgress() != null) {
+                this.progress = progress.getProgress();
+            }
+            if (progress.getEtaMs() != null) {
+                this.etaMs = progress.getEtaMs();
+            }
+        }
+
+        /**
+         * 未完成任务的简短状态文本：只包含状态、已上报的进度和预计剩余时间；
+         * 没有上报的字段直接省略，不做估算。已执行时间达到或超过上报的预计总耗时
+         * （折算后剩余不足 1 秒）时不输出“0秒”，改为“即将完成”的提示文本。
+         */
+        String statusText() {
+            boolean queued = ToolProgress.STATUS_QUEUED.equals(phase);
+            StringBuilder text = new StringBuilder("状态：").append(queued ? "排队中" : "执行中");
+            if (!queued) {
+                Double progress = this.progress;
+                if (progress != null) {
+                    text.append("，进度：").append(Math.round(progress.doubleValue() * 100d)).append('%');
+                }
+                Long remaining = remainingMs(System.currentTimeMillis());
+                if (remaining != null) {
+                    if (remaining.longValue() >= MIN_REMAINING_DISPLAY_MS) {
+                        text.append("，预计剩余：").append(formatDuration(remaining.longValue()));
+                    } else {
+                        // 已超时或只剩不足 1 秒：不要给 AI 返回没有意义的“0秒”
+                        text.append("，预计剩余：即将完成（已接近或超过预估耗时，任务通常很快就会结束，请稍后再查询）");
+                    }
+                }
+            }
+            return text.toString();
+        }
+
+        /**
+         * 理论剩余 = 预计总耗时 - 已执行时间；输出时取理论值的 0.9 倍。
+         * 已执行时间达到或超过预计总耗时后返回 0。
+         */
+        private Long remainingMs(long now) {
+            Long eta = etaMs;
+            long started = runningStartedAt;
+            if (eta == null || started <= 0) {
+                return null;
+            }
+            long theoretical = Math.max(0L, eta.longValue() - (now - started));
+            return Long.valueOf(theoretical * 9L / 10L);
+        }
+    }
+
+    /** 把毫秒格式化成尽量短的剩余时间文本。 */
+    private static String formatDuration(long millis) {
+        long seconds = Math.max(0L, millis) / 1000L;
+        if (seconds < 60L) {
+            return seconds + "秒";
+        }
+        long minutes = seconds / 60L;
+        long restSeconds = seconds % 60L;
+        if (minutes < 60L) {
+            return restSeconds == 0L ? minutes + "分" : minutes + "分" + restSeconds + "秒";
+        }
+        long hours = minutes / 60L;
+        long restMinutes = minutes % 60L;
+        return restMinutes == 0L ? hours + "小时" : hours + "小时" + restMinutes + "分";
     }
 
     /** 工具注册表。 */
@@ -622,7 +776,9 @@ public class McpServer {
                 ? "本服务未启用计费，所有工具调用免费。"
                 : "每次调用固定扣除 " + callCost
                         + " 额外配额，工具内部产生的用量（模型调用、图片/视频生成、搜索、存储等）按实际用量另行结算。";
-        result.addProperty("instructions", "本服务把本程序注册的 ToolData 以 MCP 工具形式提供。" + charging);
+        result.addProperty("instructions", "本服务把本程序注册的 ToolData 以 MCP 工具形式提供。" + charging
+                + "任何工具执行超过 " + (SYNC_WAIT_MS / 1000L) + " 秒会自动转为异步任务并返回 task_id，"
+                + "此时请调用 " + TASK_RESULT_TOOL + " 并传入该 task_id 查询结果（不要重复提交）。");
         return result;
     }
 
@@ -676,6 +832,8 @@ public class McpServer {
      */
     public JsonObject handleToolsCall(McpAccessTokenStore.Token token, JsonObject params, JsonElement id,
             String clientIp, String sessionId) throws McpException {
+        // 20 秒同步等待从整个 tools/call 开始算起：入参 URL 解析等准备工作也属于本次调用耗时
+        long start = System.currentTimeMillis();
         if (params == null || !params.has("name") || params.get("name").isJsonNull()) {
             throw McpException.invalidParams("缺少工具名称 name");
         }
@@ -706,6 +864,11 @@ public class McpServer {
         String requestId = id == null || id.isJsonNull() ? null : id.getAsString();
         System.out.println("[MCP] tools/call name=" + name + " arguments=" + arguments);
         int callCost = effectiveCallCost();
+        // 任务查询只读状态，不执行工具，固定调用费按 0 计
+        boolean taskQuery = TASK_RESULT_TOOL.equals(name);
+        if (taskQuery) {
+            callCost = 0;
+        }
         boolean free = callCost <= 0;
         if (QUOTA_TOOL.equals(name)) {
             // 配额查询是免费工具：不预扣、不写消费记录
@@ -715,15 +878,14 @@ public class McpServer {
             return successResult(text, 0, 0, Integer.valueOf(0), balance, available);
         }
         McpAccessTokenStore.Charge charge = null;
-        if (store != null) {
+        if (store != null && !taskQuery) {
             // 先按固定调用费预扣：固定费用都不够时直接拒绝，不执行工具；免费模式费用为 0
             charge = store.charge(token, name, callCost, clientIp, requestId);
         }
-        long start = System.currentTimeMillis();
         // 服务端调用没有会话，用一个只收集用量的输出对象传入；
         // 工具内部写入的用量在工具执行完成后统一换算成费用。
         AIOutput output = new AIOutput.FilledAIOutput(MessageContents.EMPTY, "", null);
-        String text;
+        String text = "";
         boolean success = true;
         boolean deferredCommit = tool.async;
         if (tool.async) {
@@ -781,17 +943,53 @@ public class McpServer {
                 }
             }
             AsyncTask task = new AsyncTask(taskOutput, charge, start);
+            // 工具返回 ToolJob 时，job 会缓存订阅前的事件，这里先订阅再放进任务表，
+            // 查询时就能读到最新的排队/执行状态与 ETA。
+            if (future instanceof ToolJob) {
+                ((ToolJob<?>) future).listen(task::updateProgress);
+            }
             asyncTasks.put(taskId, task);
             // 完成时立即结算：并发查询不再承担任务用量，避免重复扣费
             future.whenComplete((result, error) -> finishTask(task, result, error));
             cleanupAsyncTasks();
-            text = "任务已提交，task_id=" + taskId + "。请调用 " + TASK_RESULT_TOOL
-                    + " 并传入该 task_id 查询结果；不要重复提交。";
+            text = pendingTaskText(taskId, false);
         } else {
+            // 同步工具也放到后台线程执行：请求线程最多等待 SYNC_WAIT_MS，
+            // 超过 20 秒立即转成异步任务并返回 task_id，工具在后台继续跑。
             round.inflight.incrementAndGet();
+            AtomicReference<ToolJob<?>> jobRef = new AtomicReference<>();
+            CompletableFuture<ToolResult> future = runToolInBackground(tool, arguments, output, round, jobRef);
+            // 调用结束（可能已经转为后台任务）只减计数；本轮由空闲清扫统一提交
+            future.whenComplete((ignored, error) -> round.inflight.decrementAndGet());
+            // 内置的任务查询只读状态、不执行工具（内部本身最多等 TASK_WAIT_SECONDS），
+            // 不参与 20 秒转异步，否则会把一次查询再转成任务，导致客户端拿到查询任务的 id。
+            long remainingMs = start + SYNC_WAIT_MS - System.currentTimeMillis();
+            ToolResult result = null;
+            Throwable failure = null;
             try {
-                ToolResult result = tool.tool.run(McpJson.stringifyArguments(arguments), output, round.context)
-                        .join();
+                result = taskQuery ? future.get() : future.get(Math.max(1L, remainingMs), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ex) {
+                // 执行已超过 20 秒：立即转为异步任务，结果与计费留给任务完成时处理
+                text = deferRunningTask(future, output, charge, start, jobRef.get());
+                deferredCommit = true;
+            } catch (InterruptedException ex) {
+                // 请求线程被中断时任务仍在后台执行，同样转成异步任务，避免退费后继续消耗资源
+                Thread.currentThread().interrupt();
+                text = deferRunningTask(future, output, charge, start, jobRef.get());
+                deferredCommit = true;
+            } catch (ExecutionException ex) {
+                failure = ex.getCause() == null ? ex : ex.getCause();
+            } catch (CancellationException ex) {
+                failure = ex;
+            }
+            if (!deferredCommit) {
+                if (failure != null) {
+                    failure.printStackTrace();
+                    if (store != null && charge != null) {
+                        store.refund(charge, failure.toString());
+                    }
+                    return errorResult("工具执行失败：" + describe(failure), callCost);
+                }
                 success = result == null || result.isSuccess();
                 // 固定处理：多媒体内容里的 id 统一通过 TOS 换成可访问链接，不再把内部 id 直接返回给客户端
                 MessageContents content = result == null ? MessageContents.EMPTY : result.getContent();
@@ -799,17 +997,10 @@ public class McpServer {
                 if (text == null) {
                     text = "";
                 }
-            } catch (Throwable ex) {
-                ex.printStackTrace();
-                if (store != null && charge != null) {
-                    store.refund(charge, ex.toString());
-                }
-                return errorResult("工具执行失败：" + describe(ex), callCost);
-            } finally {
-                round.inflight.decrementAndGet();
             }
         }
-        int usagePrice = free ? 0 : usageCostOf(output);
+        // 已转异步任务的调用不动 output 里的用量：任务还在后台写，完成时由 finishTask 统一结算
+        int usagePrice = free || deferredCommit ? 0 : usageCostOf(output);
         System.out.println("[MCP] tools/call result name=" + name + " success=" + success + " usagePrice=" + usagePrice
                 + " text=" + (text.length() > 500 ? text.substring(0, 500) + "..." : text));
         if (store != null && charge != null && !deferredCommit) {
@@ -824,6 +1015,96 @@ public class McpServer {
     }
 
     // ==================== 内部实现 ====================
+
+    /**
+     * 在后台线程启动一次工具调用，返回其结果 future。
+     * <p>
+     * 同步工具的 {@code run} 本身也可能阻塞（例如同步 HTTP 请求、同步数据库操作），
+     * 因此不占用 HTTP 请求线程：请求线程只等待最多 {@link #SYNC_WAIT_MS}，
+     * 超时后由 {@link #deferRunningTask} 转成异步任务。
+     * </p>
+     *
+     * @param tool      要执行的工具
+     * @param arguments 调用参数
+     * @param output    收集用量的输出对象
+     * @param round     本次直调的轮次上下文
+     * @param jobRef    工具返回 {@link ToolJob} 时写入，便于转为异步任务后订阅进度
+     * @return 工具结果 future；工具同步抛错或没有返回任务时以异常完成
+     */
+    private CompletableFuture<ToolResult> runToolInBackground(ToolData tool, JsonObject arguments, AIOutput output,
+            DirectRound round, AtomicReference<ToolJob<?>> jobRef) {
+        CompletableFuture<ToolResult> result = new CompletableFuture<>();
+        String params = McpJson.stringifyArguments(arguments);
+        TOOL_EXECUTOR.execute(() -> {
+            CompletableFuture<ToolResult> future;
+            try {
+                future = tool.tool.run(params, output, round.context);
+            } catch (Throwable ex) {
+                result.completeExceptionally(ex);
+                return;
+            }
+            if (future == null) {
+                result.completeExceptionally(new IllegalStateException("工具没有返回任务"));
+                return;
+            }
+            if (future instanceof ToolJob) {
+                jobRef.set((ToolJob<?>) future);
+            }
+            future.whenComplete((value, error) -> {
+                if (error == null) {
+                    result.complete(value);
+                } else {
+                    result.completeExceptionally(unwrapCompletion(error));
+                }
+            });
+        });
+        return result;
+    }
+
+    /**
+     * 把执行超过 {@link #SYNC_WAIT_MS} 仍未完成的调用转成异步任务。
+     * <p>
+     * 任务完成时由 {@link #finishTask} 统一解析结果、换算用量并结算；未完成的任务不会被
+     * {@link #cleanupAsyncTasks()} 清理。客户端用 {@value #TASK_RESULT_TOOL} 轮询结果。
+     * </p>
+     *
+     * @param future 仍在执行的调用
+     * @param output 该调用写入用量的输出对象
+     * @param charge 预扣费用，可为 null（未启用计费）
+     * @param start  本次 {@code tools/call} 的开始时间
+     * @param job    工具返回的 {@link ToolJob}，可为 null
+     * @return 返回给客户端的提示文本
+     */
+    private String deferRunningTask(CompletableFuture<ToolResult> future, AIOutput output,
+            McpAccessTokenStore.Charge charge, long start, ToolJob<?> job) {
+        String taskId = UUID.randomUUID().toString();
+        AsyncTask task = new AsyncTask(output, charge, start);
+        if (job != null) {
+            // job 会缓存订阅前的事件，此时订阅仍能拿到排队/执行进度与预计剩余时间
+            job.listen(task::updateProgress);
+        }
+        asyncTasks.put(taskId, task);
+        future.whenComplete((result, error) -> finishTask(task, result, error));
+        cleanupAsyncTasks();
+        System.out.println("[MCP] 调用超过 " + (SYNC_WAIT_MS / 1000L) + " 秒，已转为异步任务 task_id=" + taskId);
+        return pendingTaskText(taskId, true);
+    }
+
+    /** 异步任务提交后返回给客户端的提示文本。 */
+    private static String pendingTaskText(String taskId, boolean converted) {
+        String prefix = converted ? "工具执行已超过 " + (SYNC_WAIT_MS / 1000L) + " 秒，已转为异步任务，task_id="
+                : "任务已提交，task_id=";
+        return prefix + taskId + "。请调用 " + TASK_RESULT_TOOL + " 并传入该 task_id 查询结果；不要重复提交。";
+    }
+
+    /** 去掉 {@link CompletableFuture} 包装的完成异常（{@link CompletionException}）。 */
+    private static Throwable unwrapCompletion(Throwable error) {
+        Throwable result = error;
+        while (result instanceof CompletionException && result.getCause() != null) {
+            result = result.getCause();
+        }
+        return result;
+    }
 
     /**
      * 把工具执行期间写入的全部用量换算成费用合计。
@@ -1024,8 +1305,9 @@ public class McpServer {
         schema.add("required", required);
         schema.addProperty("additionalProperties", false);
         json.add("inputSchema", schema);
-        // 计费方式通过 _meta 暴露，方便客户端在调用前展示
-        int callCost = effectiveCallCost();
+        // 计费方式通过 _meta 暴露，方便客户端在调用前展示；任务查询与配额查询免费
+        int callCost = (TASK_RESULT_TOOL.equals(tool.name) || QUOTA_TOOL.equals(tool.name)) ? 0
+                : effectiveCallCost();
         JsonObject meta = new JsonObject();
         meta.addProperty("price", callCost);
         meta.addProperty("callPrice", callCost);

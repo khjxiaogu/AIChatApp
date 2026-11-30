@@ -243,6 +243,25 @@ public final class TicketService {
      */
     public Ticket create(String title, String description, String version, String reporter, String assignee,
             String priority, String labels) {
+        return create(title, description, version, reporter, assignee, priority, labels, null);
+    }
+
+    /**
+     * 新建工单，并指定提交者标识。
+     * <p>提交者会写进 doclib 事件；工单 MCP 用带会话标识的提交者过滤“自己创建的工单”通知。</p>
+     *
+     * @param title       标题，必填
+     * @param description 描述，可空
+     * @param version     工单对应的软件版本，可空
+     * @param reporter    报告人，可空
+     * @param assignee    负责人，可空
+     * @param priority    优先级：low / normal / high / urgent，默认 normal
+     * @param labels      标签：逗号或 | 分隔
+     * @param author      提交者标识，可空（默认 ticket-mcp）
+     * @return 新建的工单
+     */
+    public Ticket create(String title, String description, String version, String reporter, String assignee,
+            String priority, String labels, String author) {
         String cleanTitle = requireTitle(title);
         String desc = description == null ? "" : description.trim();
         String body = desc.isEmpty() ? cleanTitle : cleanTitle + "\n\n" + desc;
@@ -258,11 +277,12 @@ public final class TicketService {
         setLabels(meta, parseLabels(labels));
         meta.addProperty("created_at", now);
         meta.addProperty("updated_at", now);
+        String actor = author == null || author.trim().isEmpty() ? "ticket-mcp" : author.trim();
         synchronized (runtime) {
             String ticketId = nextTicketId();
             meta.addProperty("ticket_id", ticketId);
             meta.addProperty("sheet_row", nextSheetRow());
-            DocLibraryRuntime.ExternalWriteResult result = runtime.writeExternal("ticket-mcp",
+            DocLibraryRuntime.ExternalWriteResult result = runtime.writeExternal(actor,
                     DOC_PREFIX + ticketId, body, meta, cleanTitle, "工单创建", null);
             Ticket ticket = toTicket(result.record);
             requestDashboardSync(ticket.docId, true);

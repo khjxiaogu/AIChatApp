@@ -485,7 +485,7 @@ H3VideoApi h3 = new H3VideoApi("http://127.0.0.1:8188")
         .setSteps(6)                                // 默认跟随档位：int8=8、NVFP4=6
         .setSparse(true)                            // 稀疏注意力，默认开
         .setAudioEnabled(false)                     // 视频 MCP 全部禁用音频
-        .setResourceLock(resourceLock, 0);          // 0 表示：至少 8 份，然后占满剩余
+        .setResourceLock(resourceLock, 0);          // 0 表示：至少 8 份，然后占满剩余；处理器侧两档固定 14 份
 List<H3VideoApi.VideoResult> videos = h3.textToVideo("黄昏天台，镜头缓慢推近", 864, 480,
         H3VideoApi.snapFrames(5), H3VideoApi.randomSeed(), true);
 h3.video("她转头微笑", 864, 480, 124, seed,
@@ -498,8 +498,8 @@ h3.video("她转头微笑", 864, 480, 124, seed,
 - 默认**不生成音频**：`setAudioEnabled(false)` 时工作流不加载音频 VAE、不做音频解码，输出无声 mp4；
   只有显式打开时才使用 fp32 音频 VAE；
 - 默认 90 分钟超时；`/free` 在提交前挂一次性标记，任务结束卸载模型（16GB 卡靠分层卸载跑 19.5GB 权重）；
-- 资源锁：int8 档先等到至少 `MIN_RESOURCE_AMOUNT = 8` 份，再一次性占满当前剩余全部资源
-  （`ResourceLock.acquireAtLeast`）；NVFP4 档固定占用 `NVFP4_RESOURCE_AMOUNT = 10` 份；
+- 资源锁：int8 / NVFP4 两个档位都固定占用 `INT8_RESOURCE_AMOUNT = NVFP4_RESOURCE_AMOUNT = 14` 份；
+  资源锁默认总容量为 14 份，因此 H3 视频任务期间会独占全部资源（其它本地模型全部排队）；
 - `downloadVideos` 不依赖具体输出字段名，凡是 history 输出里“含 filename 的对象”都会下载；
   新工作流还会输出首帧/末帧 png（节点 16~19），`runOutput(...)` 返回 `H3Output`
   （`videos` + `firstFrame` / `lastFrame`），`downloadVideos` / `downloadImages` 分别按扩展名过滤；
@@ -582,10 +582,16 @@ SvsMcp 不设置默认音色、每次请求无状态：`voice` 传角色名，�
 localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
 
 - `com.khjxiaogu.aiwuxia.vision.SvsApi`：从 `SvsMcp` 抽出的 localemp API 集合，负责拼装
-  `url` / `voice` / `reqid` / `pitch` / `filter_radius` / `protect` / `do_split`，
-  注册本地回调任务并等待回调结果；
+  `url` / `voice` / `reqid` / `pitch` / `filter_radius` / `protect` / `do_split` / `stream`，
+  注册本地回调任务并等待回调结果。请求固定带 `stream=true`：新版 localemp 按 SSE 推送
+  `stage` / `end` 帧，每帧带 `eta_total_seconds`（从请求开始算的预计总耗时），由本类解析成
+  `StageFrame`；旧版会把 `stream` 当未知参数忽略并返回一次性纯文本，按响应的 `Content-Type`
+  自动退化到原读取路径；
 - `com.khjxiaogu.aiwuxia.vision.SvsLocalModelHandler`：注册到统一管理器的 `svs` 处理器，
-  负责资源锁与进度上报，内部调用 `SvsApi`（处理器需与服务器在同一 JVM）。
+  负责资源锁与进度上报，内部调用 `SvsApi`（处理器需与服务器在同一 JVM）。每条 stage 帧都用
+  `eta_total_seconds` 作为进度协议的 `eta` 重新上报，文案分别为“下载音频 x%”“伴奏分离
+  （音频 x 秒）”“人声合成（音频 x 秒）”，因此计划耗时可以在任务中途修正；首个阶段帧到达
+  前的初始估计取 `-DsvsEtaMs`（默认 60000 毫秒）。
 
 `svs_convert` 声明为异步工具，MCP 层会立即返回 `task_id`，再用通用 `mcp_task_result`
 轮询获取音频。`LocalModelClient` 断线后不再打印错误，按固定间隔无限静默重连。
@@ -630,7 +636,10 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
 | 部署侧缓存 | `modelproxy.cache.LocalModelFileCache` / `vision.ComfyUploadSupport` | 连接器把成功结果按内容键落盘；拉取输入附件前先查缓存。输出与输入共用 `save/localmodel_cache`，服务端对象 id 与缓存键是同一套 72 位哈希，所以“用上次生成的图继续图生图/反推”不需要再传一遍文件。上传 ComfyUI 前再查一次上传记录，同内容只上传一次 |
 
 - 各处理器由 `LocalModelConnectionService.createHandlers()` 统一注册，不再各自建连接；
-  配置了 `-DttsUrl` 时才注册 `audio`；
+  `audio` 始终注册：优先把朗读请求转发给主动接入本机的 TTS 客户端（例如 GPT-SoVITS 的
+  `localemp.py`，结果由它 `POST /aichat/kh$localModelDeployData` 回调完成），未接入时才调用
+  `-DttsUrl` 配置的本机 HTTP TTS；连接建立时只有“本机已有 audio 客户端”或“已配置 `-DttsUrl`”
+  才向服务器声明该能力，之后由健康检查（`AudioLocalModelHandler.serviceHealthCheck()`）自动补报/移除；
 - **结果文件走二进制分块**：处理器返回原始字节（`png` / `mp4` / `mp3` / `json`），连接器按
   `[LMF1][reqidLen][reqid][formatLen][format][current][total][content]` 的二进制帧发送，
   每块内容体最大 5 MiB（`LocalModelProtocol.DEFAULT_FILE_CHUNK_SIZE`），超过自动分包。
@@ -663,7 +672,11 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
   执行中），另有可选的进度比例和预计总耗时 `eta`。连接器在状态/进度**变化时立即上报**；
   与上次成功上报完全相同（状态、进度、ETA、说明都没变）的更新会被丢弃，避免重复报文。
   ETA 由各处理器按请求的 API/动作解析（`LocalModelEta`）：先查 `-D<模型><动作>EtaMs`（例如
-  `-DsdxlImg2imgEtaMs`），再回落到原来的 ETA 属性（如 `sdxlEtaMs`、`h3FrameEtaMs`），最后用内置默认值；
+  `-DsdxlImg2imgEtaMs`），再回落到原来的 ETA 属性（如 `sdxlEtaMs`、`h3FrameEtaMs`），最后用内置默认值。
+  H3 视频生成的“内置默认值”是按计费口径的理论计算时间（`H3VideoUsage.estimateSeconds`：权重加载 +
+  文本编码 + 采样 + VAE 解码）乘 1.15 动态算出；SVS 由 localemp 流式 `stage` 帧的
+  `eta_total_seconds` 随时更新（见 §10.3）；SDXL 分区绘图（`regional`）的默认估计取普通生图的 2 倍，
+  显式 `-DsdxlRegionalEtaMs` 直接生效、不再乘倍率；
   空闲超过一个心跳间隔（`-DlocalModelProgressIntervalMs`，默认 20 秒）时连接器会补一条心跳，防止服务端判超时；
   服务端收到 `progress` 报文后把该任务超时延长到现在 + 3 分钟（`-DlocalModelProgressTimeoutMs`），
   `registerTask` 注册的外部任务同样适用；
@@ -673,7 +686,8 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
 - 健康检查按类型独立：某类本地服务连续失败只把该类型移出能力集合，连接与其它模型不受影响，
   恢复后自动重新加入；
 - 资源锁只在**模型服务**一侧（`LocalModelConnectionService` 持有的 `ResourceLock`），聊天进程的
-  MCP 不再加锁。H3 处理器 `H3LocalModelHandler` 使用“至少 8 份后占满剩余全部资源”。
+  MCP 不再加锁。H3 处理器 `H3LocalModelHandler` 的 int8 / NVFP4 两个档位都固定占用 14 份
+  （资源锁默认总容量 14 份，等于独占）。
 
 `NapCatAIConnector` 注册的 `sdxl` / `sdxl-nsfw` / `sdxl-agent` / `svs` / `qwen` / `h3video` /
 `h3video-agent` 工具都走

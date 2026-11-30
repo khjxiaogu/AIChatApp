@@ -73,6 +73,8 @@ public final class ChatProfileCache implements Closeable {
 		public long updatedAt;
 		/** member_openid -> 群名片/群昵称 */
 		public final Map<String, String> members = new LinkedHashMap<>();
+		/** member_openid -> 群成员角色（owner/admin/member）；空串表示查询过但接口没给 */
+		public final Map<String, String> roles = new LinkedHashMap<>();
 
 		GroupProfile(String groupId) {
 			this.groupId = groupId;
@@ -89,6 +91,11 @@ public final class ChatProfileCache implements Closeable {
 				memberJson.addProperty(entry.getKey(), entry.getValue());
 			}
 			json.add("members", memberJson);
+			JsonObject roleJson = new JsonObject();
+			for (Map.Entry<String, String> entry : roles.entrySet()) {
+				roleJson.addProperty(entry.getKey(), entry.getValue());
+			}
+			json.add("roles", roleJson);
 			return json;
 		}
 	}
@@ -245,6 +252,37 @@ public final class ChatProfileCache implements Closeable {
 		return name == null || name.isEmpty() ? null : name;
 	}
 
+	/**
+	 * 记录群成员角色：{@code owner} / {@code admin} / {@code member}。
+	 * <p>空字符串表示已经查询过但接口没给角色，避免每条消息都重复请求。</p>
+	 */
+	public synchronized void rememberMemberRole(String groupId, String memberId, String role) {
+		String gid = trim(groupId);
+		String mid = trim(memberId);
+		if (gid.isEmpty() || mid.isEmpty()) {
+			return;
+		}
+		GroupProfile group = groups.get(gid);
+		if (group == null) {
+			group = new GroupProfile(gid);
+			groups.put(gid, group);
+		}
+		group.roles.put(mid, trim(role));
+		group.updatedAt = System.currentTimeMillis();
+		dirty = true;
+	}
+
+	/**
+	 * 群成员角色；从未查询过返回 null，空串表示查询过但接口未给角色。
+	 */
+	public synchronized String memberRole(String groupId, String memberId) {
+		GroupProfile group = groupId == null ? null : groups.get(groupId);
+		if (group == null || memberId == null) {
+			return null;
+		}
+		return group.roles.get(memberId);
+	}
+
 	public File getFile() {
 		return file;
 	}
@@ -348,6 +386,13 @@ public final class ChatProfileCache implements Closeable {
 								.entrySet()) {
 							if (memberEntry.getValue() != null && memberEntry.getValue().isJsonPrimitive()) {
 								group.members.put(memberEntry.getKey(), memberEntry.getValue().getAsString());
+							}
+						}
+					}
+					if (json.has("roles") && json.get("roles").isJsonObject()) {
+						for (Map.Entry<String, JsonElement> roleEntry : json.getAsJsonObject("roles").entrySet()) {
+							if (roleEntry.getValue() != null && roleEntry.getValue().isJsonPrimitive()) {
+								group.roles.put(roleEntry.getKey(), roleEntry.getValue().getAsString());
 							}
 						}
 					}

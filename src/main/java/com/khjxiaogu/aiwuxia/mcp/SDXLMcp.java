@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -37,6 +38,7 @@ import com.khjxiaogu.aiwuxia.llm.AIRequest.TaskType;
 import com.khjxiaogu.aiwuxia.llm.DirectHistoryItem;
 import com.khjxiaogu.aiwuxia.llm.LLMConnector;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallDisplay;
@@ -58,6 +60,7 @@ import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock.ResourcePermit;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
+import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 import com.khjxiaogu.aiwuxia.vision.LocalSDXLUsage;
 import com.khjxiaogu.aiwuxia.vision.SDXLApi;
 
@@ -108,10 +111,11 @@ public class SDXLMcp implements ToolProvider {
 		 * 执行一次 SDXL 调用。
 		 *
 		 * @param call 统一调用对象
+		 * @param sink 进度接收方（工具调用的 job），可为 null
 		 * @return 结果字节（图片字节，或反推结果 JSON）
 		 * @throws IOException 执行失败
 		 */
-		byte[] send(LocalModelCall<SdxlParams> call) throws IOException;
+		byte[] send(LocalModelCall<SdxlParams> call, Consumer<ToolProgress> sink) throws IOException;
 	}
 
 	/**
@@ -121,9 +125,9 @@ public class SDXLMcp implements ToolProvider {
 	 * @return 执行通道
 	 */
 	public static Channel remoteChannel(String uid) {
-		return call -> {
+		return (call, sink) -> {
 			try {
-				ModelGenerationResult result = LocalModel.send(uid, call).get();
+				ModelGenerationResult result = LocalModel.send(uid, call, sink).get();
 				if (result == null || result.bodyData == null) {
 					throw new IOException("本地模型没有返回数据");
 				}
@@ -149,7 +153,7 @@ public class SDXLMcp implements ToolProvider {
 	 * @return 执行通道
 	 */
 	public static Channel localChannel(ResourceLock lock) {
-		return call -> {
+		return (call, sink) -> {
 			SdxlParams params = call.requireParams(SdxlParams.class);
 			byte[] imageBytes = null;
 			AttachmentRef ref = params.image == null ? null : call.attachment(params.image);
@@ -186,7 +190,7 @@ public class SDXLMcp implements ToolProvider {
 			}
 		}
 		SdxlParams params = new SdxlParams(SdxlAction.INTERROGATE, "", "", 1, 64, 64, image, 0, false, "");
-		return parseJson(remoteChannel(null).send(LocalModelCall.sdxl(reqid, params, attachments)));
+		return parseJson(remoteChannel(null).send(LocalModelCall.sdxl(reqid, params, attachments), null));
 	}
 
 	/** 把对象存储里的图片登记成附件，真正被拉取时才读存储。 */
@@ -213,7 +217,8 @@ public class SDXLMcp implements ToolProvider {
 	 * 其它引用继续走原来的链接/Base64 兜底。
 	 */
 	private byte[] generate(SdxlAction action, String prompt, String negative, int steps, int width, int height,
-			String imageRef, double denoising, boolean isRow, String ratio, AIOutput output) throws IOException {
+			String imageRef, double denoising, boolean isRow, String ratio, AIOutput output,
+			Consumer<ToolProgress> sink) throws IOException {
 		String reqid = UUID.randomUUID().toString();
 		List<AttachmentRef> attachments = new ArrayList<>();
 		String image = null;
@@ -242,7 +247,7 @@ public class SDXLMcp implements ToolProvider {
 		}
 		SdxlParams params = new SdxlParams(action, prompt, negative, steps, width, height, image, denoising, isRow,
 				ratio);
-		return channel.send(LocalModelCall.sdxl(reqid, params, attachments));
+		return channel.send(LocalModelCall.sdxl(reqid, params, attachments), sink);
 	}
 
 	/** 解析结果字节为 JSON。 */
@@ -807,13 +812,13 @@ public class SDXLMcp implements ToolProvider {
 		tools.add(new ToolData.Builder("image_interrogate", "通过WD1.4模型反推图片的所有可能提示词按可能性从大到小排列，需要结合图片描述功能把错误的提示词排除。")
 				.putDeferredUrlParam("picture_id", "输入待反推的图片", "图片ID")
 				.presenter(ToolCallPresenter.ofName("反推提示词"))
-				.tool((data, output, manager) -> {
+				.tool((data, output, manager) -> ToolJob.supplyFuture(job -> {
 					Pattern patt = Pattern.compile("\"picture_id\"\\s*:\\s*\"([^\"]+)\"");
 					Matcher mtch = patt.matcher(data);
 					if (mtch.find()) {
 						String id = mtch.group(1);
 						try {
-							JsonObject datax = parseJson(generate(SdxlAction.INTERROGATE, "", "", 1, 64, 64, id, 0, false, "", output));
+							JsonObject datax = parseJson(generate(SdxlAction.INTERROGATE, "", "", 1, 64, 64, id, 0, false, "", output, job));
 							StringBuilder sb=new StringBuilder("按可能性从大到小排列的提示词：");
 							for(String key:datax.keySet()) {
 								sb.append(key).append(",");
@@ -828,7 +833,7 @@ public class SDXLMcp implements ToolProvider {
 						
 					}
 					return CompletableFuture.completedFuture(ToolResult.text("参数格式错误"));
-				}).build());
+				})).build());
 		
 		tools.add(new ToolData.Builder("sdxl_gen_image",
 				"使用Stable Diffusion XL生成图片，生成后需要使用其他工具发送。")
@@ -843,7 +848,7 @@ public class SDXLMcp implements ToolProvider {
 					content.append("\n画面比例:"+jo.get("resolution").getAsString());
 					return ToolCallDisplay.of("文生图", content);
 				})
-				.tool((data, output, manager) -> {
+				.tool((data, output, manager) -> ToolJob.supplyFuture(job -> {
 					try {
 						JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 						System.out.println(data);
@@ -868,7 +873,7 @@ public class SDXLMcp implements ToolProvider {
 						System.out.println(prompt);
 						System.out.println(negative);
 						try {
-							byte[] image=generate(SdxlAction.TXT2IMG,prompt,negative,20,its[0],its[1],null,0,false,"",output);
+							byte[] image=generate(SdxlAction.TXT2IMG,prompt,negative,20,its[0],its[1],null,0,false,"",output,job);
 							
 							String fn = tos.uploadIfNotExists(image,output == null ? null : output::addUsage);
 							Builder builder = AIRequest.builder("imageRecognize").taskType(TaskType.STORY)
@@ -904,7 +909,7 @@ public class SDXLMcp implements ToolProvider {
 						t.printStackTrace();
 						return CompletableFuture.completedFuture(ToolResult.text("参数格式错误"));
 					}
-				}).build());
+				})).build());
 		tools.add(new ToolData.Builder("regional_image",
 				"使用Stable Diffusion XL搭配分区提示词生成图片，不需要包含画质提示词，提示词必须是纯英文，生成后需要使用其他工具发送。")
 				.putDeferredUrlParam("picture_id", "图生图参考图（留空则文生图）", "图片ID")
@@ -928,7 +933,7 @@ public class SDXLMcp implements ToolProvider {
 					content.append("\n画面比例:"+jo.get("resolution").getAsString());
 					return ToolCallDisplay.of("分区图片", content);
 				})
-				.tool((data, output, manager) -> {
+				.tool((data, output, manager) -> ToolJob.supplyFuture(job -> {
 					JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 					System.out.println(data);
 					try {
@@ -981,10 +986,10 @@ public class SDXLMcp implements ToolProvider {
 								}
 								int regionalSteps=(int) (20+(Math.min(Math.max(strength-0.5, 0),1)*10));
 								image=generate(SdxlAction.REGIONAL,prompt,negative,regionalSteps,its[0],its[1],
-										jo.get("picture_id").getAsString(),strength*0.2f+0.6f,isRow,ratio,output);
+										jo.get("picture_id").getAsString(),strength*0.2f+0.6f,isRow,ratio,output,job);
 							}else{
 								image=generate(SdxlAction.REGIONAL,prompt,negative,30,its[0],its[1],
-										null,0,isRow,ratio,output);
+										null,0,isRow,ratio,output,job);
 							}
 							
 							String fn = tos.uploadIfNotExists(image,output == null ? null : output::addUsage);
@@ -1021,7 +1026,7 @@ public class SDXLMcp implements ToolProvider {
 						t.printStackTrace();
 						return CompletableFuture.completedFuture(ToolResult.text("参数格式错误"));
 					}
-				}).build());
+				})).build());
 		tools.add(new ToolData.Builder("image_to_image",
 				"使用Stable Diffusion XL的图生图功能，生成后需要使用其他工具发送。")
 				.putParam("positive", "正面提示词，必须是纯英文。", "正面提示词")
@@ -1040,7 +1045,7 @@ public class SDXLMcp implements ToolProvider {
 					content.append("\n强度:"+jo.get("strength").getAsString());
 					return ToolCallDisplay.of("图生图", content);
 				})
-				.tool((data, output, manager) -> {
+				.tool((data, output, manager) -> ToolJob.supplyFuture(job -> {
 					try {
 						JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 						System.out.println(data);
@@ -1069,7 +1074,7 @@ public class SDXLMcp implements ToolProvider {
 
 							byte[] image=generate(SdxlAction.IMG2IMG,prompt,negative,
 									(int) (20+(Math.min(Math.max(strength-0.5, 0),1)*10)),
-									its[0],its[1],pid,strength*0.2f+0.6f,false,"",output);
+									its[0],its[1],pid,strength*0.2f+0.6f,false,"",output,job);
 
 							
 							String fn = tos.uploadIfNotExists(image,output == null ? null : output::addUsage);
@@ -1099,7 +1104,7 @@ public class SDXLMcp implements ToolProvider {
 						t.printStackTrace();
 						return CompletableFuture.completedFuture(ToolResult.text("参数格式错误"));
 					}
-				}).build());
+				})).build());
 	}
 
 	@Override

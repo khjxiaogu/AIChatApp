@@ -91,7 +91,7 @@ public class MultiAgentSession extends AIGroupSession {
                 && !config.get("mentionOnly").isJsonNull() && config.get("mentionOnly").isJsonPrimitive()
                 && config.get("mentionOnly").getAsBoolean();
         this.bufferFile = bufferFile;
-        initSystemHistory();
+        hideLegacySystemHistory();
     }
 
     /** 是否只有被 @ 才触发。 */
@@ -154,20 +154,50 @@ public class MultiAgentSession extends AIGroupSession {
         MessageContents base = super.getPrompt();
         // 消息已经被 AI 取走：清掉落盘缓冲，避免重启后重复回放
         clearBuffer();
-        // 只保留一小段身份提醒；完整设定已经写进对话开始时的系统记录
+        // 每轮都用文本提醒 agent 所在的群号：历史可能被截断，模型不能只靠开局时的系统记录回忆群号。
+        StringBuilder where = new StringBuilder();
+        if (publicAgent) {
+            where.append("你当前所在的群号是 ").append(peer).append("；公屏发言可省略 group_id。");
+            if (!contextGroups.isEmpty()) {
+                where.append("你还可以查看和发言的群号是 ")
+                        .append(String.join("、", contextGroups))
+                        .append("，发到这些群时用对应群号作为 group_id。");
+            }
+        } else {
+            where.append("你正在和用户 ").append(peer).append(" 私聊；");
+            if (contextGroups.isEmpty()) {
+                where.append("当前没有可发言的群。");
+            } else {
+                where.append("你可以查看和发言的群号是 ")
+                        .append(String.join("、", contextGroups))
+                        .append("，发公屏消息时必须用对应群号作为 group_id。");
+            }
+        }
+        // 只保留一小段本轮身份提醒
         MutableMessageContents result = new MutableMessageContents(
-                "<system>先分清这条消息来自公屏还是私聊、是哪个用户，再按对应渠道和身份回复。</system>\n");
+                "<system>先分清这条消息来自公屏还是私聊、是哪个用户，再按对应渠道和身份回复。"
+                        + where + "</system>\n");
         for (MessageContent content : base) {
             result.add(content);
         }
         return result;
     }
 
-    /** 把完整会话设定写进历史里的系统消息（只写一次，重启时更新）。 */
-    private void initSystemHistory() {
-        if (systemPrompt.isEmpty()) {
-            return;
-        }
+    /**
+     * 会话设定不写进历史：每次构造 AI 请求时由 {@code AIRequest} 放在请求历史最开头。
+     */
+    @Override
+    public String getLeadingSystemPrompt() {
+        return systemPrompt;
+    }
+
+    /**
+     * 隐藏旧版本写进历史的系统提示词。
+     * <p>旧实现把完整设定写成历史里的一条 SYSTEM 消息；现在改为每次请求时拼接，历史里遗留的旧条目
+     * 只做软删除（{@link HistoryHolder#setDeleted}），避免重复注入，也避开
+     * {@code MemoryHistory.removeOf} 会抛 {@link UnsupportedOperationException} 的问题。</p>
+     */
+    private void hideLegacySystemHistory() {
         try {
             HistoryHolder history = getHistory();
             List<HistoryItem> old = new java.util.ArrayList<>();
@@ -178,11 +208,10 @@ public class MultiAgentSession extends AIGroupSession {
                 }
             }
             for (HistoryItem item : old) {
-                history.removeOf(item.getIdentifier());
+                history.setDeleted(item, true);
             }
-            history.add(Role.SYSTEM, SYSTEM_MARKER + "\n" + systemPrompt, true);
         } catch (Throwable t) {
-            System.out.println("[Multi] 写入系统提示词失败：" + t);
+            System.out.println("[Multi] 清理旧系统提示词记录失败：" + t);
         }
     }
 

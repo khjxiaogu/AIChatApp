@@ -402,8 +402,31 @@ public class NapcatAdapter implements ChatAdapter {
 			if (!nickname.isEmpty()) {
 				profileCache.rememberUser(memberId, null, nickname, null);
 			}
+			// 同一次 get_group_member_info 顺便缓存角色，供群管理标记使用
+			profileCache.rememberMemberRole(groupId, memberId, JsonConfig.getStringOrEmpty(data, "role"));
 			return name.isEmpty() ? cached : name;
 		}).exceptionally(t -> cached);
+	}
+
+	@Override
+	public CompletableFuture<String> getGroupMemberRole(String groupId, String memberId) {
+		if (groupId == null || groupId.isEmpty() || memberId == null || memberId.isEmpty()) {
+			return CompletableFuture.completedFuture(null);
+		}
+		String cached = profileCache.memberRole(groupId, memberId);
+		if (cached != null) {
+			return CompletableFuture.completedFuture(cached.isEmpty() ? null : cached);
+		}
+		JsonObject action = action("get_group_member_info");
+		JsonObject params = action.getAsJsonObject("params");
+		setGroupId(params, groupId);
+		setUserId(params, memberId);
+		params.addProperty("no_cache", false);
+		return callData(action).thenApply(data -> {
+			String role = JsonConfig.getStringOrEmpty(data, "role");
+			profileCache.rememberMemberRole(groupId, memberId, role);
+			return role.isEmpty() ? null : role;
+		}).exceptionally(t -> null);
 	}
 
 	@Override
@@ -695,6 +718,8 @@ public class NapcatAdapter implements ChatAdapter {
 		String card = JsonConfig.getStringOrEmpty(sender, "card");
 		String nickname = JsonConfig.getStringOrEmpty(sender, "nickname");
 		String senderName = card.isEmpty() ? nickname : card;
+		// OneBot v11 群消息的 sender.role：owner / admin / member；用于给群管理发言打标记
+		String senderRole = JsonConfig.getStringOrEmpty(sender, "role");
 		String senderId = JsonConfig.getStringOrEmpty(sender, "user_id");
 		if (senderId.isEmpty()) {
 			senderId = JsonConfig.getStringOrEmpty(message, "user_id");
@@ -801,7 +826,8 @@ public class NapcatAdapter implements ChatAdapter {
 		}
 
 		IncomingMessage.Builder builder = IncomingMessage.builder().chatId(chatId).selfId(selfId)
-				.senderId(senderId).senderName(senderName).messageId(messageId).replyToMessageId(replyTo)
+				.senderId(senderId).senderName(senderName).senderRole(senderRole)
+				.messageId(messageId).replyToMessageId(replyTo)
 				.raw(message);
 		for (String qq : mentioned) {
 			builder.mentionedId(qq);

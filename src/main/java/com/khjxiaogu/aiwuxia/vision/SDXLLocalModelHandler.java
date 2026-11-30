@@ -38,6 +38,8 @@ public final class SDXLLocalModelHandler {
 	private static final long INTERROGATE_ETA_MS = 15_000L;
 	/** 生图的默认预计耗时。 */
 	private static final long GENERATE_ETA_MS = 45_000L;
+	/** 分区绘图（Regional Prompter）按两个区域各算一遍，预计耗时取普通生图的 2 倍。 */
+	private static final long REGIONAL_ETA_FACTOR = 2L;
 
 	private SDXLLocalModelHandler() {
 	}
@@ -94,9 +96,7 @@ public final class SDXLLocalModelHandler {
 			// 参考图按需拉取：只用到图的反推/图生图才会真正下载
 			byte[] imageBytes = readAttachment(call, params.image, fetcher);
 			// 排队结束、正式把请求下发给 SD WebUI 的那一刻才切到“执行中”
-			progress.running("已下发 SD WebUI", LocalModelEta.resolve(
-					params.action == SdxlAction.INTERROGATE ? INTERROGATE_ETA_MS : GENERATE_ETA_MS,
-					LocalModelEta.propertyName("sdxl", action), "sdxlEtaMs"));
+			progress.running("已下发 SD WebUI", etaMs(params.action));
 			long sentAt = System.currentTimeMillis();
 			System.out.println("[SDXL] 已获取资源锁（排队 " + waited + "ms），请求 SD WebUI：reqid=" + reqid
 					+ " action=" + action + (params.image == null ? "" : " 附件=" + params.image));
@@ -116,6 +116,36 @@ public final class SDXLLocalModelHandler {
 			ex.printStackTrace();
 			throw ex;
 		}
+	}
+
+	/**
+	 * 本次 SDXL 请求的预计总耗时（毫秒）。
+	 * <p>
+	 * 反推固定 {@value #INTERROGATE_ETA_MS}，普通生图默认 {@value #GENERATE_ETA_MS}。
+	 * 分区绘图（{@code regional}）由 Regional Prompter 把画面拆成两个区域分别计算，耗时约为
+	 * 普通生图的 {@value #REGIONAL_ETA_FACTOR} 倍，因此返回双倍 ETA。显式配置优先：
+	 * 写了 {@code -DsdxlRegionalEtaMs} 就按该值使用（视为已包含倍率，不再乘 2），否则把
+	 * {@code -DsdxlEtaMs} 或内置默认值翻倍。
+	 * </p>
+	 *
+	 * @param action 请求动作（调用方已校验，不会为 null）
+	 * @return 预计总耗时（毫秒，至少 1）
+	 */
+	private static long etaMs(SdxlAction action) {
+		String actionProperty = LocalModelEta.propertyName("sdxl", action.wireName);
+		if (action == SdxlAction.INTERROGATE) {
+			return LocalModelEta.resolve(INTERROGATE_ETA_MS, actionProperty, "sdxlEtaMs");
+		}
+		if (action == SdxlAction.REGIONAL) {
+			// 单独配了分区绘图的估计：按写成的值使用，不再重复乘倍率
+			Long explicit = LocalModelEta.resolveOrNull(actionProperty);
+			if (explicit != null) {
+				return explicit.longValue();
+			}
+			// 未单独配置：普通生图的估计（含 sdxlEtaMs 覆盖）翻倍
+			return LocalModelEta.resolve(GENERATE_ETA_MS, "sdxlEtaMs") * REGIONAL_ETA_FACTOR;
+		}
+		return LocalModelEta.resolve(GENERATE_ETA_MS, actionProperty, "sdxlEtaMs");
 	}
 
 	/** 若参数里的图片是附件，则从服务器拉取；否则返回 null（链接/Base64 兜底）。 */

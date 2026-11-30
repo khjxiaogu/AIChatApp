@@ -27,7 +27,7 @@ public final class MessageMcp {
 		return new ToolData.Builder("recall_message",
 				"撤回机器人自己发送的消息。不传 message_id 时撤回最近一条；QQ 官方只允许撤回发出后 2 分钟内的消息。")
 				.putOptionalParam("message_id", "要撤回的消息 id；省略时撤回本会话最近一条。", "消息ID")
-				.putOptionalParam("count", "撤回最近几条，默认 1，最多 5；指定 message_id 时忽略。", "数量")
+				.putOptionalParam("count", "撤回最近几条，默认 1，最多 5；指定 message_id 时忽略。", "数量").sessionOnly()
 				.toolText((params, output, manager) -> {
 					JsonObject json = parse(params);
 					String messageId = JsonConfig.getString(json, "message_id");

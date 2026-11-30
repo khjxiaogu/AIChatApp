@@ -380,15 +380,24 @@ POST /aichat/painter/uploadVideo      multipart/form-data
 |---|---|
 | `deepseektoken` | 启用 Deepseek（最常用），同时启用联网搜索：`deepseek-flash` 走官方服务端工具 `deepseek_web_search`（不按次计费），`deepseek-v4-pro` 与其它模型走 MCP 工具 `web_search` |
 | `volcmodeltoken` | 启用火山引擎 |
+| `agentplantoken` | 启用方舟 Agent Plan 订阅：与火山共用 `volces` 提示，数据面换成 `/api/plan/v3`，配置后 `volces` 提示优先走套餐额度 |
+| `agentPlanModelLite` / `agentPlanModelPro` / `agentPlanModelCode` / `agentPlanModelMini` | 覆盖 Agent Plan 四个档位的模型 ID（默认 Seed 2.1 lite/pro、Seed-Evolving、Seed 2.0 mini） |
+| `agentPlanPriceLite` / `agentPlanPricePro` / `agentPlanPriceMini` | 覆盖 Agent Plan 各档单价，格式 `输入,缓存命中,输出`（元/百万 token），默认取官方《模型价格》公示价：lite 0.8/0.16/2.7、pro 与 evolving 6/1.2/30、mini 0.2/0.04/2 |
 | `mimotoken` | 启用 Mimo（也用于 Mimo 语音） |
 | `groktoken` / `silicontoken` | 启用 Grok / 硅基流动 |
 | `localVoiceToken` | 本地语音模型的鉴权 token |
 | `volcappid` / `volcsecret` | 火山声音复刻 |
 | `sdwebuiUrl` | 本地 SD WebUI 地址 |
 | `svsHost` | 音乐合成服务地址 |
+| `svsEtaMs` | SVS 首个流式阶段帧到达前的预计总耗时（毫秒），默认 `60000`；localemp 的 `stage` 帧会实时覆盖 |
 | `musicBaseUrl` | 音乐文件公开地址前缀，群聊模式默认 `http://127.0.0.1:8998/aichat` |
 
 > 提供商是**按 token 是否存在**决定启用的。一个都不配 → 对话会失败（模型路由错误）。
+
+Agent Plan 订阅模型只按**模型公示原价**折算等效 token（不按订阅价、AFP 额度或活动折扣），
+因此套餐内外的扣费规则一致；单价换价时用上面的 `agentPlanPrice*` 参数覆盖，不必改代码。
+同时配置 `agentplantoken` 与 `volcmodeltoken` 时，`volces` 提示会优先落在套餐上（订阅额度先消耗），
+需要强制走按量调用时不要配 `agentplantoken`。
 
 ### 站点与运维
 

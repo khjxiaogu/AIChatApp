@@ -78,6 +78,14 @@ public class LocalModelClient {
 
 	/** 默认健康检查间隔：30 秒。 */
 	public static final long DEFAULT_HEALTH_CHECK_INTERVAL_MS = 30_000L;
+	/**
+	 * 连上后的首次健康检查延迟：1.5 秒。
+	 * <p>
+	 * 首次检查放在连上后很快执行，服务器马上就能看到“哪些本地服务其实不可用”（例如本机 TTS
+	 * 还没接入），而不是先按初始能力集合误报半分钟。
+	 * </p>
+	 */
+	public static final long FIRST_HEALTH_CHECK_DELAY_MS = 1_500L;
 	/** 默认单次健康检查超时：5 秒。 */
 	public static final int DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 5_000;
 	/** 默认连续失败阈值：3 次（按默认间隔约 90 秒判定该模型不可用）。 */
@@ -511,6 +519,11 @@ public class LocalModelClient {
 	 * 已连接时会立即发送能力集合报文，服务器据此更新该连接在各模型类型连接池里的登记；
 	 * 重连时新的能力集合会写进 {@code model_type} 参数，因此不需要主动断开重连。
 	 * </p>
+	 * <p>
+	 * 注意：带健康检查的类型在本地服务可用时会被健康检查重新加回能力集合（本地服务的真实状态
+	 * 是最终依据），因此暂时停用带检查的类型需要先停掉对应的本地服务，或使用
+	 * {@link #setTypeEnabled(ModelType, boolean)} 只调整单个类型。
+	 * </p>
 	 *
 	 * @param types 新的能力集合；只有已注册处理器的类型会被保留
 	 */
@@ -541,6 +554,36 @@ public class LocalModelClient {
 	/** 当前声明的协议能力标记（只读）。 */
 	public Set<String> getFlags() {
 		return Collections.unmodifiableSet(new LinkedHashSet<>(flags));
+	}
+
+	/**
+	 * 运行期启用或停用某个已注册的模型类型。
+	 * <p>
+	 * 与 {@link #setModelTypes(Collection)} 不同，本方法只动一个类型，其它类型（包括被健康检查
+	 * 暂时移除的类型）保持原状，因此适合“能力可随时出现/消失”的模型：例如 audio 由本机 TTS
+	 * 客户端主动接入提供时，客户端一连上来就补报 {@code audio}，断开后由健康检查再移除。
+	 * 已连接时会立即发送能力集合报文；重连时新的集合会写进 {@code model_type} 参数。
+	 * </p>
+	 *
+	 * @param type    模型类型；未注册处理器时忽略
+	 * @param enabled true 加入能力集合，false 移出
+	 */
+	public void setTypeEnabled(ModelType type, boolean enabled) {
+		if (type == null || !handlers.containsKey(type)) {
+			return;
+		}
+		boolean changed = enabled ? modelTypes.add(type) : modelTypes.remove(type);
+		if (!changed) {
+			return;
+		}
+		System.out.println("[LocalModelClient] 能力集合更新：" + getModelTypeNames() + " flags=" + getFlags()
+				+ (enabled ? "（补报 " : "（移除 ") + type.name().toLowerCase() + "）");
+		sendCapabilitiesIfOpen();
+	}
+
+	/** 某个已注册的模型类型当前是否在能力集合里。 */
+	public boolean isTypeEnabled(ModelType type) {
+		return type != null && modelTypes.contains(type);
 	}
 
 	/**
@@ -785,9 +828,10 @@ public class LocalModelClient {
 		if (!healthMonitorStarted.compareAndSet(false, true)) {
 			return;
 		}
-		System.out.println("[LocalModelClient] 本地服务健康检查已启动：每 " + DEFAULT_HEALTH_CHECK_INTERVAL_MS
-				+ "ms 检查一次，连续失败 " + DEFAULT_HEALTH_CHECK_FAILURE_THRESHOLD + " 次把该类型移出能力集合");
-		healthCheckTimer.scheduleWithFixedDelay(this::runHealthCheck, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+		System.out.println("[LocalModelClient] 本地服务健康检查已启动：连上后 " + FIRST_HEALTH_CHECK_DELAY_MS
+				+ "ms 起每 " + DEFAULT_HEALTH_CHECK_INTERVAL_MS + "ms 检查一次，连续失败 "
+				+ DEFAULT_HEALTH_CHECK_FAILURE_THRESHOLD + " 次把该类型移出能力集合");
+		healthCheckTimer.scheduleWithFixedDelay(this::runHealthCheck, FIRST_HEALTH_CHECK_DELAY_MS,
 				DEFAULT_HEALTH_CHECK_INTERVAL_MS, TimeUnit.MILLISECONDS);
 	}
 
@@ -812,10 +856,13 @@ public class LocalModelClient {
 			}
 			AtomicInteger failures = healthFailures.computeIfAbsent(type, k -> new AtomicInteger());
 			if (healthy) {
-				boolean recovered = failures.getAndSet(0) > 0;
-				if (recovered && !modelTypes.contains(type)) {
+				failures.set(0);
+				// 健康检查对“已注册的类型”拥有最终发言权：本地服务可用就把类型补进能力集合，
+				// 即使它一开始因为“本机服务还没起来”而没有向服务器声明（例如本机 TTS 稍后才接入）
+				if (!modelTypes.contains(type)) {
 					modelTypes.add(type);
-					System.out.println("[LocalModelClient] " + type + " 本地服务已恢复，重新加入能力集合");
+					System.out.println("[LocalModelClient] " + type + " 本地服务可用，已加入能力集合："
+							+ getModelTypeNames());
 					sendCapabilitiesIfOpen();
 				}
 				continue;
@@ -955,7 +1002,7 @@ public class LocalModelClient {
 	 */
 	private byte[] fetchAttachment(String reqid, AttachmentRef ref) throws IOException {
 		if (ref == null || ref.id == null || ref.id.isEmpty()) {
-			throw new IOException("缺少附件引用");
+			throw new IOException(LocalModelProtocol.attachmentErrorMessage("缺少附件引用"));
 		}
 		LocalModelFileCache cache = fileCache;
 		String url = RemoteUrl.isHttp(ref.url) ? ref.url.trim() : null;
@@ -1028,13 +1075,13 @@ public class LocalModelClient {
 			data = future.get(ATTACHMENT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 		} catch (InterruptedException ex) {
 			Thread.currentThread().interrupt();
-			throw new IOException("拉取附件被中断：" + ref.id, ex);
+			throw new IOException(LocalModelProtocol.attachmentErrorMessage("拉取附件被中断：" + ref.id), ex);
 		} catch (TimeoutException ex) {
-			throw new IOException("拉取附件超时：" + ref.id, ex);
+			throw new IOException(LocalModelProtocol.attachmentErrorMessage("拉取附件超时：" + ref.id), ex);
 		} catch (ExecutionException ex) {
 			Throwable cause = ex.getCause() == null ? ex : ex.getCause();
-			throw new IOException("拉取附件失败："
-					+ (cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage()), cause);
+			throw new IOException(LocalModelProtocol.attachmentErrorMessage("拉取附件失败："
+					+ (cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage())), cause);
 		} finally {
 			pendingAttachments.remove(key);
 			attachmentAssemblers.remove(key);
@@ -1276,7 +1323,7 @@ public class LocalModelClient {
 			e.printStackTrace();
 			if (!reqid.isEmpty()) {
 				// 把真实原因回传给服务端，避免只看到笼统的 "handler error"；错误同样回到请求来源连接
-				sendReply(source, LocalModelProtocol.error(reqid, rootMessage(e)));
+				sendReply(source, LocalModelProtocol.error(reqid, errorMessage(e)));
 			}
 		}
 	}
@@ -1701,6 +1748,32 @@ public class LocalModelClient {
 		}
 		String message = cause.getMessage();
 		return message == null || message.trim().isEmpty() ? cause.getClass().getSimpleName() : message;
+	}
+
+	/**
+	 * 取回传给服务端的错误说明。
+	 * <p>
+	 * 附件拉取失败时异常链里带有协议层的处理提示（{@link LocalModelProtocol#ATTACHMENT_UNAVAILABLE_HINT}），
+	 * 但最内层往往只是没有描述的 {@link java.util.concurrent.TimeoutException}/InterruptedException，
+	 * 直接按 {@link #rootMessage(Throwable)} 取会把提示丢掉；因此优先返回异常链里带提示的那一层
+	 * （取最内层的一层，避免外层包装带来的类名前缀），找不到时再回退到最内层描述。
+	 * </p>
+	 *
+	 * @param ex 异常
+	 * @return 错误说明，永不为 null
+	 */
+	private static String errorMessage(Throwable ex) {
+		String hinted = null;
+		for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+			String message = cause.getMessage();
+			if (message != null && message.contains(LocalModelProtocol.ATTACHMENT_UNAVAILABLE_HINT)) {
+				hinted = message.trim();
+			}
+			if (cause.getCause() == cause) {
+				break;
+			}
+		}
+		return hinted != null ? hinted : rootMessage(ex);
 	}
 
 	// ==================== 工具方法 ====================

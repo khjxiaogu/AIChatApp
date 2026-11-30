@@ -69,7 +69,7 @@ public class QQMcp {
 						}
 					}
 					return "参数格式错误";
-				}).build();
+				}).sessionOnly().build();
 	}
 
 	/**
@@ -118,7 +118,7 @@ public class QQMcp {
 						e.printStackTrace();
 						return "头像获取失败";
 					}
-				}).build();
+				}).sessionOnly().build();
 	}
 
 	private static byte[] fetchAvatarByQq(String id) throws IOException {

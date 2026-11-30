@@ -34,6 +34,24 @@ public final class LocalModelEta {
 	 * @return 预计总耗时（毫秒，至少 1）
 	 */
 	public static long resolve(long defaultMs, String... propertyNames) {
+		Long configured = resolveOrNull(propertyNames);
+		if (configured != null) {
+			return configured.longValue();
+		}
+		return defaultMs > 0 ? defaultMs : 1L;
+	}
+
+	/**
+	 * 只按系统属性解析预计耗时，一条有效配置都没有时返回 {@code null}。
+	 * <p>
+	 * 用于需要区分“没有配置”和“配置了具体值”的场景，例如 SDXL 分区绘图：没有任何显式配置时
+	 * 按普通生图翻倍，写了 {@code -DsdxlRegionalEtaMs} 就按写成的值使用（视为已包含倍率）。
+	 * </p>
+	 *
+	 * @param propertyNames 属性名，优先级从高到低；null / 空串会被跳过
+	 * @return 第一个有效的正数配置；都没有时返回 {@code null}
+	 */
+	public static Long resolveOrNull(String... propertyNames) {
 		if (propertyNames != null) {
 			for (String name : propertyNames) {
 				if (name == null || name.trim().isEmpty()) {
@@ -46,14 +64,14 @@ public final class LocalModelEta {
 				try {
 					long value = Long.parseLong(raw);
 					if (value > 0) {
-						return value;
+						return Long.valueOf(value);
 					}
 				} catch (NumberFormatException ignored) {
 					// 非法值按未配置处理，继续找下一级
 				}
 			}
 		}
-		return defaultMs > 0 ? defaultMs : 1L;
+		return null;
 	}
 
 	/**

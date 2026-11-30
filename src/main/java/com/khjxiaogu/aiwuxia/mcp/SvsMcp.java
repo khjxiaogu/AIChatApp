@@ -14,6 +14,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
@@ -178,7 +179,7 @@ public class SvsMcp implements ToolProvider {
 	}
 
 	/** 通过本地模型通道转换音频，并把结果音频上传到对象存储。 */
-	private CompletableFuture<ToolResult> convert(String audioUrl, String audioId, int pitch,
+	private ToolJob<ToolResult> convert(String audioUrl, String audioId, int pitch,
 			int filterRadius, double protect, boolean doSplit, AIOutput output) {
 		SvsOptions options;
 		try {
@@ -193,13 +194,14 @@ public class SvsMcp implements ToolProvider {
 					.protect(protect)
 					.doSplit(doSplit);
 		} catch (IllegalArgumentException ex) {
-			return CompletableFuture.completedFuture(ToolResult.text("参数错误：" + ex.getMessage()));
+			return ToolJob.completed(ToolResult.text("参数错误：" + ex.getMessage()));
 		}
 		// 不传 name：本地服务必须使用临时文件
 		String reqid = UUID.randomUUID().toString();
-		return LocalModel.requireSvs(reqid, audioUrl, null, options)
+		// 交给本地模型的任务，用 ToolJob 接收 queued/running 与 ETA，MCP 查询时即可返回预计剩余时间
+		return ToolJob.supplyFuture(job -> LocalModel.requireSvs(reqid, audioUrl, null, options, job)
 				.thenApply(result -> uploadResult(result, doSplit, output))
-				.exceptionally(ex -> ToolResult.failure("SVS 生成失败：" + rootMessage(ex)));
+				.exceptionally(ex -> ToolResult.failure("SVS 生成失败：" + rootMessage(ex))));
 	}
 
 	/** 上传结果音频并构造附件结果。 */

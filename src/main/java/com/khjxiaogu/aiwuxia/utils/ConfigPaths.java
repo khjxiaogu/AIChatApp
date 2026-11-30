@@ -89,6 +89,8 @@ public final class ConfigPaths {
 	public static final String CRONTAB = "crontab.json";
 	/** SVS 音色角色配置：角色名 → 音频 ID */
 	public static final String SVS_VOICES = "svs-voices.json";
+	/** ming-TTS + SVS 串联朗读链路配置（替代原来的本机 TTS） */
+	public static final String TTS_CHAIN = "tts-chain.json";
 	/** DeepSeek 开放平台充值凭据（cookie、shumei_device_id） */
 	public static final String DEEPSEEK_PAYMENT = "deepseek-payment.json";
 	/** 腾讯文档开放平台凭据（在线表格 API） */
@@ -259,6 +261,20 @@ public final class ConfigPaths {
 	 */
 	public static File svsVoices(File dataFolder) {
 		return new File(folder(dataFolder), SVS_VOICES);
+	}
+
+	/**
+	 * ming-TTS + SVS 串联朗读链路配置。
+	 * <p>
+	 * 只有用 {@code -DttsChain=mingsvs} 打开串联链路时才会读取；原来的本机 TTS
+	 * 仍走 {@code local-voice.json} / {@code -DttsUrl}，两者互不影响。
+	 * </p>
+	 *
+	 * @param dataFolder 数据目录
+	 * @return {@code config/tts-chain.json}
+	 */
+	public static File ttsChain(File dataFolder) {
+		return new File(folder(dataFolder), TTS_CHAIN);
 	}
 
 	/**

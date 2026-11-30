@@ -4,6 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=yes, viewport-fit=cover">
     <title>用量统计 · 模型价格</title>
+    <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
+    <script src="theme.js"></script>
     <script src="feather.min.js"></script>
     <script src="vue.js"></script>
     <script src="qrcode.js"></script>
@@ -21,20 +23,21 @@
             background-color: #f5f7fb;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             padding: 16px 12px 32px 12px;
-            color: #1e293b;
+            color: #1e2a3e;
         }
 
         /* 主容器 */
         .dashboard {
-            max-width: 90vh;
+            max-width: 1000px;
             margin: 0 auto;
         }
 
         /* 卡片通用样式 */
         .card {
             background: #ffffff;
-            border-radius: 24px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.03);
+            border: 1px solid #e9ecef;
+            border-radius: 20px;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
             padding: 20px 18px;
             margin-bottom: 20px;
             transition: all 0.2s ease;
@@ -43,12 +46,13 @@
         .card-header {
             font-size: 18px;
             font-weight: 600;
-            color: #0f172a;
+            color: #1e2a3e;
             margin-bottom: 18px;
             display: flex;
             align-items: center;
             gap: 8px;
-            border-left: 4px solid #3b82f6;
+            flex-wrap: wrap;
+            border-left: 4px solid #1e6fdf;
             padding-left: 12px;
         }
         .card-header i {
@@ -850,6 +854,213 @@
         @media (max-width: 640px) {
             .conversion-text strong { font-size: 1rem; }
         }
+
+        /* ===== 与绘画页一致的主题：默认白天，html 无 day-mode 时为黑夜 ===== */
+        .stat-item--free { background: #f0f9ff; }
+        .stat-item--paid { background: #fff7ed; }
+        .stat-number--paid { font-size: 26px; color: #ea580c; }
+        .quota-summary {
+            margin-top: 12px;
+            background: #f1f5f9;
+            border-radius: 20px;
+            padding: 10px 12px;
+            font-size: 12px;
+            display: flex;
+            justify-content: space-between;
+        }
+        .header-note { font-size: 13px; font-weight: normal; margin-left: auto; color: #5b6e8c; }
+        .original-note { font-size: 0.8rem; color: #64748b; margin-top: 4px; }
+        .price-approx { font-size: 0.75rem; color: #7c8aa5; }
+
+        html:not(.day-mode) body {
+            background-color: #10141a;
+            color: #dfe6ef;
+        }
+        html:not(.day-mode) .card {
+            background: #1b212a;
+            border-color: #2a323d;
+            box-shadow: 0 0 20px rgba(0, 0, 0, 0.35);
+        }
+        html:not(.day-mode) .card-header {
+            color: #e6edf6;
+            border-left-color: #3b82f6;
+        }
+        html:not(.day-mode) .stat-item,
+        html:not(.day-mode) .stat-item--free,
+        html:not(.day-mode) .stat-item--paid {
+            background: #232b35 !important;
+        }
+        html:not(.day-mode) .stat-label,
+        html:not(.day-mode) .stat-sub,
+        html:not(.day-mode) .increase-count,
+        html:not(.day-mode) .loading-state,
+        html:not(.day-mode) .date-field,
+        html:not(.day-mode) .pay-hint,
+        html:not(.day-mode) .pay-label,
+        html:not(.day-mode) .price-sub,
+        html:not(.day-mode) .footnote,
+        html:not(.day-mode) .header-note,
+        html:not(.day-mode) .original-note,
+        html:not(.day-mode) .price-approx {
+            color: #93a3b8;
+        }
+        html:not(.day-mode) .stat-number,
+        html:not(.day-mode) .pay-modal-header,
+        html:not(.day-mode) .pay-qr-amount,
+        html:not(.day-mode) .price-number,
+        html:not(.day-mode) .conversion-text .formula {
+            color: #e6edf6;
+        }
+        html:not(.day-mode) .stat-number--paid {
+            color: #fb923c;
+        }
+        html:not(.day-mode) .conversion-text .formula {
+            background: #232b35;
+        }
+        html:not(.day-mode) .progress-bar-bg {
+            background: #2b333e;
+        }
+        html:not(.day-mode) .divider,
+        html:not(.day-mode) .cdk-section {
+            border-color: #2b333e;
+        }
+        html:not(.day-mode) .refresh-btn {
+            background: #232b35;
+            border-color: #33404e;
+            color: #cdd8e6;
+        }
+        html:not(.day-mode) .refresh-btn:hover {
+            background: #2b3441;
+            border-color: #3b82f6;
+            color: #9dc0ff;
+        }
+        html:not(.day-mode) .date-field,
+        html:not(.day-mode) .record-summary,
+        html:not(.day-mode) .quota-summary {
+            background: #232b35;
+            color: #c2ccd9;
+        }
+        html:not(.day-mode) .date-input,
+        html:not(.day-mode) .cdk-input,
+        html:not(.day-mode) .pay-amount-input,
+        html:not(.day-mode) .pay-method {
+            background: #232b35;
+            border-color: #33404e;
+            color: #e6edf6;
+        }
+        html:not(.day-mode) .date-input::-webkit-calendar-picker-indicator {
+            filter: invert(1);
+        }
+        html:not(.day-mode) .increase-row {
+            background: #173026;
+        }
+        html:not(.day-mode) .increase-source {
+            color: #6ee7b7;
+        }
+        html:not(.day-mode) .increase-amount {
+            color: #34d399;
+        }
+        html:not(.day-mode) .error-state {
+            background: #3a1d1d;
+            color: #fca5a5;
+        }
+        html:not(.day-mode) .newuser-section {
+            background: linear-gradient(135deg, #122a22, #163a2c);
+            border-color: #1f5c45;
+        }
+        html:not(.day-mode) .checkin-section {
+            background: linear-gradient(135deg, #2e2113, #3a2a16);
+            border-color: #5c4420;
+        }
+        html:not(.day-mode) .recharge-section {
+            background: linear-gradient(135deg, #101c2e, #15263d);
+            border-color: #1f3a5c;
+        }
+        html:not(.day-mode) .pay-modal {
+            background: #1b212a;
+        }
+        html:not(.day-mode) .cdk-message {
+            color: #34d399;
+        }
+        html:not(.day-mode) .cdk-message.error {
+            color: #f87171;
+        }
+        html:not(.day-mode) .badge {
+            background: #1d2837;
+            color: #9dc0ff;
+        }
+        html:not(.day-mode) .pay-status {
+            color: #9dc0ff;
+        }
+        html:not(.day-mode) .pay-status.success {
+            color: #34d399;
+        }
+        html:not(.day-mode) .pay-status.failed {
+            color: #f87171;
+        }
+        html:not(.day-mode) .asterisk {
+            color: #fb923c;
+        }
+        html:not(.day-mode) .pay-close,
+        html:not(.day-mode) .pay-order-id {
+            color: #8b9bb0;
+        }
+        html:not(.day-mode) .pay-method.active {
+            background: #1d2837;
+            border-color: #3b82f6;
+            color: #9dc0ff;
+        }
+        html:not(.day-mode) .pay-channel-tip {
+            background: #1d2837;
+            border-color: #2b4a75;
+            color: #9dc0ff;
+        }
+        html:not(.day-mode) .pay-qr-box {
+            background: #232b35;
+        }
+        html:not(.day-mode) .pay-actions .pay-secondary {
+            background: #2b333e;
+            color: #cdd8e6;
+        }
+        html:not(.day-mode) .table-wrapper {
+            background: #1b212a;
+            border-color: #2b333e;
+        }
+        html:not(.day-mode) table th {
+            background: #1d242d;
+            color: #c2ccd9;
+            border-bottom-color: #2b333e;
+        }
+        html:not(.day-mode) table td {
+            border-bottom-color: #2b333e;
+            color: #dfe6ef;
+        }
+        html:not(.day-mode) .conversion-badge {
+            background: #1d242d;
+            border-left-color: #3b82f6;
+        }
+        html:not(.day-mode) .discount-note,
+        html:not(.day-mode) .badge-doubao {
+            background: #3a2c14;
+            color: #fbbf24;
+        }
+        html:not(.day-mode) .highlight {
+            background: #1d2837;
+        }
+        html:not(.day-mode) .model-group-header {
+            background-color: #1d242d;
+        }
+        html:not(.day-mode) .newuser-btn:disabled,
+        html:not(.day-mode) .checkin-btn:disabled,
+        html:not(.day-mode) .checkin-btn.done,
+        html:not(.day-mode) .recharge-btn:disabled,
+        html:not(.day-mode) .pay-submit:disabled {
+            background: #2b333e;
+            color: #5b6b7d;
+        }
+        html:not(.day-mode) .footnote {
+            border-top-color: #2b333e;
+        }
     </style>
 </head>
 <body>
@@ -874,9 +1085,12 @@
                     <button class="refresh-btn" @click="location.href='index'">
                         <i data-feather="home"></i> 返回主页
                     </button>
+                    <button class="refresh-btn" type="button" @click="toggleTheme" :title="isDay ? '切换到黑夜模式' : '切换到白天模式'">
+                        {{ isDay ? '☀️ 白天' : '🌙 黑夜' }}
+                    </button>
                 </div>
                 <div class="stats-grid">
-                    <div class="stat-item" style="background: #f0f9ff;">
+                    <div class="stat-item stat-item--free">
                         <div class="stat-label">
                             基础配额
                         </div>
@@ -892,7 +1106,7 @@
                             <span>剩余: <strong>{{ formatNumber(freeRemaining) }}</strong></span>
                         </div>
                     </div>
-                    <div class="stat-item" style="background: #fff7ed;">
+                    <div class="stat-item stat-item--paid">
                         <div class="stat-label">
                             补充配额
                         </div>
@@ -904,7 +1118,7 @@
                             今日补充配额使用量
                         </div>
                         <div class="flex-between" style="margin-bottom: 8px;">
-                            <span class="stat-number" style="font-size: 26px; color:#ea580c;">
+                            <span class="stat-number stat-number--paid">
                                 {{ formatNumber(paidCost)}} <span class="stat-unit">Token</span>
                             </span>
                             <span class="badge">已用补充配额</span>
@@ -987,7 +1201,7 @@
                     </div>
                 </div>
 
-                <div style="margin-top: 12px; background: #f1f5f9; border-radius: 20px; padding: 10px 12px; font-size: 12px; display: flex; justify-content: space-between;">
+                <div class="quota-summary">
                     <span>基础配额总额: {{ formatNumber(freeTotal) }}</span>
                     <span>累计基础配额已用: {{ formatNumber(freeCost) }}</span>
                     <span>补充配额剩余: {{ formatNumber(paidRemaining) }}</span>
@@ -1106,7 +1320,7 @@
             <div class="card">
                 <div class="card-header">
                     <span>模型消耗倍率</span>
-                    <span style="font-size: 13px; font-weight: normal; margin-left: auto; color: #5b6e8c;">配额 / token</span>
+                    <span class="header-note">配额 / token</span>
                 </div>
 
                 <!-- 价格表格 -->
@@ -1127,29 +1341,29 @@
                                     <div class="model-name">
                                         {{ model.displayName }}
                                     </div>
-                                    <div style="font-size:0.8rem; color:#64748b; margin-top:4px;" v-if="model.originalNote">
+                                    <div class="original-note" v-if="model.originalNote">
                                         {{ model.originalNote }}
                                     </div>
                                 </td>
                                 <td>
                                     <span class="price-number">{{ formatQuota(model.outputPrice) }}</span>
                                     <span class="price-sub">配额</span>
-                                    <div style="font-size:0.75rem; color:#7c8aa5;">≈ {{ model.outputPrice }}/1M</div>
+                                    <div class="price-approx">≈ {{ model.outputPrice }}/1M</div>
                                 </td>
                                 <td>
                                     <span class="price-number">{{ formatQuota(model.inputPrice) }}</span>
                                     <span class="price-sub">配额</span>
-                                    <div style="font-size:0.75rem; color:#7c8aa5;">≈ {{ model.inputPrice }}/1M</div>
+                                    <div class="price-approx">≈ {{ model.inputPrice }}/1M</div>
                                 </td>
                                 <td>
                                     <span class="price-number">{{ formatQuota(model.cachePrice) }}</span>
                                     <span class="price-sub">配额</span>
-                                    <div style="font-size:0.75rem; color:#7c8aa5;">≈ {{ model.cachePrice }}/1M</div>
+                                    <div class="price-approx">≈ {{ model.cachePrice }}/1M</div>
                                 </td>
 								<td>
                                     <span class="price-number">{{ (model.cachePrice*model.tokenizer*42000+model.inputPrice*600+model.outputPrice*500)/2 }}</span>
                                     <span class="price-sub">配额</span>
-                                    <div style="font-size:0.75rem; color:#7c8aa5;">≈ {{ (model.cachePrice*model.tokenizer*42000+model.inputPrice*600+model.outputPrice*model.tokenizer*500)/1000000 }}</div>
+                                    <div class="price-approx">≈ {{ (model.cachePrice*model.tokenizer*42000+model.inputPrice*600+model.outputPrice*model.tokenizer*500)/1000000 }}</div>
                                 </td>
                             </tr>
                         </tbody>
@@ -1189,7 +1403,7 @@
             <div class="card">
                 <div class="card-header">
                     <span>图片生成消耗</span>
-                    <span style="font-size: 13px; font-weight: normal; margin-left: auto; color: #5b6e8c;">配额 / 张 · 配额 / 次</span>
+                    <span class="header-note">配额 / 张 · 配额 / 次</span>
                 </div>
                 <div class="table-wrapper">
                     <table>
@@ -1253,7 +1467,7 @@
             <div class="card">
                 <div class="card-header">
                     <span>语音生成消耗</span>
-                    <span style="font-size: 13px; font-weight: normal; margin-left: auto; color: #5b6e8c;">配额 / 句 · 配额 / MiB</span>
+                    <span class="header-note">配额 / 句 · 配额 / MiB</span>
                 </div>
                 <div class="table-wrapper">
                     <table>
@@ -1305,7 +1519,7 @@
             <div class="card">
                 <div class="card-header">
                     <span>H3 视频生成消耗</span>
-                    <span style="font-size: 13px; font-weight: normal; margin-left: auto; color: #5b6e8c;">配额 / 次</span>
+                    <span class="header-note">配额 / 次</span>
                 </div>
 
                 <div class="stat-label" style="margin: 0 0 6px 2px;">H3 视频制作</div>
@@ -1581,6 +1795,8 @@
             return {
                 loading: true,
                 error: null,
+                // 白天/黑夜：与绘画页共用同一个本地偏好（theme.js 的 aiwuxia_theme）
+                isDay: window.AIWuxiaTheme ? AIWuxiaTheme.isDay() : true,
                 tokenRemaining: null,
                 dailyUsageList: [],
                 chartInstance: null,
@@ -1850,6 +2066,40 @@
             }
         },
         methods: {
+            // 白天/黑夜切换：写入与绘画页共用的 aiwuxia_theme，并重绘图表
+            toggleTheme() {
+                if (!window.AIWuxiaTheme) return;
+                this.isDay = AIWuxiaTheme.toggle();
+                this.$nextTick(() => {
+                    if (this.recordList && this.recordList.length) this.renderPie();
+                    if (this.chartData && this.chartData.dates && this.chartData.dates.length) this.renderChart();
+                });
+            },
+            // 图表配色：跟随当前主题
+            chartTheme() {
+                if (this.isDay) {
+                    return {
+                        tooltipBg: 'rgba(255,255,255,0.96)',
+                        tooltipBorder: '#cbd5e6',
+                        text: '#1e2a3e',
+                        muted: '#5b6e8c',
+                        axisLine: '#cbd5e1',
+                        splitLine: '#e2e8f0',
+                        pieBorder: '#ffffff',
+                        gridBg: '#ffffff'
+                    };
+                }
+                return {
+                    tooltipBg: 'rgba(27,33,42,0.96)',
+                    tooltipBorder: '#2b333e',
+                    text: '#e6edf6',
+                    muted: '#93a3b8',
+                    axisLine: '#33404e',
+                    splitLine: '#2b333e',
+                    pieBorder: '#1b212a',
+                    gridBg: 'transparent'
+                };
+            },
             formatNumber(num) {
                 if (num === undefined || num === null) return '0';
                 return Number(num).toLocaleString('zh-CN');
@@ -1985,15 +2235,16 @@
                 const valueByName = {};
                 pie.forEach(p => { valueByName[p.name] = p.value; });
                 this.pieInstance = echarts.init(this.$refs.pieDom);
+                const t = this.chartTheme();
                 this.pieInstance.setOption({
                     color: ['#3b82f6', '#f97316', '#10b981', '#a855f7', '#ef4444',
                             '#eab308', '#06b6d4', '#ec4899', '#84cc16', '#6366f1'],
                     tooltip: {
                         trigger: 'item',
-                        backgroundColor: 'rgba(255,255,255,0.96)',
-                        borderColor: '#ccc',
+                        backgroundColor: t.tooltipBg,
+                        borderColor: t.tooltipBorder,
                         borderWidth: 1,
-                        textStyle: { color: '#1e293b', fontSize: 12 },
+                        textStyle: { color: t.text, fontSize: 12 },
                         formatter: (p) => {
                             const item = pie[p.dataIndex];
                             const rec = item && item.record;
@@ -2016,7 +2267,7 @@
                         icon: 'circle',
                         itemWidth: 10,
                         itemHeight: 10,
-                        textStyle: { fontSize: 11, color: '#475569' },
+                        textStyle: { fontSize: 11, color: t.muted },
                         formatter: (name) => {
                             const v = valueByName[name];
                             return name + ' · ' + (v === undefined ? '' : this.formatNumber(v));
@@ -2029,12 +2280,12 @@
                         center: ['50%', '42%'],
                         minAngle: 3,
                         avoidLabelOverlap: true,
-                        itemStyle: { borderColor: '#fff', borderWidth: 2, borderRadius: 6 },
+                        itemStyle: { borderColor: t.pieBorder, borderWidth: 2, borderRadius: 6 },
                         label: {
                             show: true,
                             formatter: '{d}%',
                             fontSize: 11,
-                            color: '#334155'
+                            color: t.muted
                         },
                         labelLine: { length: 8, length2: 8 },
                         emphasis: {
@@ -2288,6 +2539,7 @@
                 }
                 const dom = this.$refs.chartDom;
                 this.chartInstance = echarts.init(dom);
+                const t = this.chartTheme();
                 // 按容器宽度决定横坐标标签密度，避免日期标签挤在一起
                 const labelStep = this.chartLabelStep();
                 this.chartStep = labelStep;
@@ -2297,10 +2549,10 @@
                         trigger: 'axis',
                         axisPointer: { type: 'shadow' },
                         valueFormatter: (value) => (value ? this.formatNumber(value) : '0') + ' Token',
-                        backgroundColor: 'rgba(255,255,255,0.96)',
-                        borderColor: '#ccc',
+                        backgroundColor: t.tooltipBg,
+                        borderColor: t.tooltipBorder,
                         borderWidth: 1,
-                        textStyle: { color: '#1e293b', fontSize: 12 }
+                        textStyle: { color: t.text, fontSize: 12 }
                     },
                     legend: { show: false },
                     grid: {
@@ -2309,13 +2561,13 @@
                         top: 16,
                         bottom: 22,
                         containLabel: true,
-                        backgroundColor: '#fefefe'
+                        backgroundColor: t.gridBg
                     },
                     xAxis: {
                         type: 'category',
                         data: dates,
                         axisTick: { show: false },
-                        axisLine: { lineStyle: { color: '#cbd5e1' } },
+                        axisLine: { lineStyle: { color: t.axisLine } },
                         axisLabel: {
                             // 按步长均匀抽稀，并保证首尾日期都有标签
                             interval: (index) => showLabel[index] === true,
@@ -2324,14 +2576,14 @@
                             margin: 10,
                             hideOverlap: true,
                             fontWeight: 'normal',
-                            color: '#4b5563'
+                            color: t.muted
                         }
                     },
                     yAxis: {
                         type: 'value',
                         name: '用量 (Token)',
-                        nameTextStyle: { fontSize: 11, color: '#6c86a3' },
-                        splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } },
+                        nameTextStyle: { fontSize: 11, color: t.muted },
+                        splitLine: { lineStyle: { type: 'dashed', color: t.splitLine } },
                         axisLabel: {
                             fontSize: 10,
                             formatter: (value) => {

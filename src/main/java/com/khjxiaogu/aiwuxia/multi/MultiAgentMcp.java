@@ -205,7 +205,7 @@ public final class MultiAgentMcp {
                         + "明文只返回一次，请让用户立即保存。MCP 服务地址：" + baseUrl)
                 .putOptionalParam("name", "令牌备注名，便于以后识别；可不填。", "备注")
                 .putOptionalParam("expires_in_days", "有效天数；不填或 0 表示永不过期。", "有效天数")
-                .sync().orderSensitive().maxCalls(8)
+                .sync().orderSensitive().maxCalls(8).sessionOnly()
                 .toolText((params, output, context) -> {
                     JsonObject json = parse(params);
                     String name = JsonConfig.getNonBlankString(json, "name", "");
@@ -245,7 +245,7 @@ public final class MultiAgentMcp {
                 "删除该用户的一个 MCP 访问令牌。可以传创建时返回的 id，或直接传令牌明文；删除后无法恢复。")
                 .putOptionalParam("id", "创建令牌时返回的 id。", "令牌 id")
                 .putOptionalParam("token", "令牌明文；不确定 id 时可以用它定位。", "令牌明文")
-                .sync().orderSensitive().maxCalls(8)
+                .sync().orderSensitive().maxCalls(8).sessionOnly()
                 .toolText((params, output, context) -> {
                     JsonObject json = parse(params);
                     String idText = JsonConfig.getNonBlankString(json, "id");

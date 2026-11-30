@@ -5,7 +5,8 @@
  *   <script src="theme.js"></script>
  *
  * 页面默认值（未保存过偏好时生效）：
- *   <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>   不写则为黑夜
+ *   默认为黑夜；页面可以声明默认白天：
+ *   <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
  * 绘画页原本就是浅色，因此它声明默认白天；用户一旦切换，偏好对所有页面生效。
  *
  * 页面侧读取/切换：

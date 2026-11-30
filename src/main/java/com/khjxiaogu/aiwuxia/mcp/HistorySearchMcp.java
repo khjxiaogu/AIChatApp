@@ -160,7 +160,7 @@ public final class HistorySearchMcp {
 				.putOptionalParam("max_results", "最多返回多少条，默认 5，最多 50。", "返回条数")
 				.putOptionalParam("page", "页码，从 1 开始，默认 1；一页装不下更旧的匹配时用 page 往后翻。", "页码")
 				.putOptionalParam("role", "只看某个角色：user / assistant / tool；省略为全部。", "角色")
-				.presenter(HistorySearchMcp::searchDisplay)
+				.presenter(HistorySearchMcp::searchDisplay).sessionOnly()
 				.toolText((params, output, manager) -> {
 					JsonObject json = json(params);
 					String keyword = JsonConfig.getNonBlankString(json, "keyword");
@@ -220,7 +220,7 @@ public final class HistorySearchMcp {
 				.putParam("id", "记录 id，例如 history_search 返回的 #128 里填 128。", "记录ID")
 				.putOptionalParam("include_reasoning", "是否附带思维链（CoT），默认 false。", "含思维链")
 				.putOptionalParam("max_chars", "最多返回多少字符，默认不限制；超过会截断并提示。", "字符上限")
-				.presenter(HistorySearchMcp::getDisplay)
+				.presenter(HistorySearchMcp::getDisplay).sessionOnly()
 				.toolText((params, output, manager) -> {
 					JsonObject json = json(params);
 					String idText = JsonConfig.getNonBlankString(json, "id");

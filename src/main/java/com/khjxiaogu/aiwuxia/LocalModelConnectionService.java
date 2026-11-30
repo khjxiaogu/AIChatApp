@@ -17,12 +17,15 @@ import com.khjxiaogu.aiwuxia.modelproxy.LocalModelGateway;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.modelproxy.cache.LocalModelFileCache;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
+import com.khjxiaogu.aiwuxia.utils.ConfigPaths;
 import com.khjxiaogu.aiwuxia.utils.SiteConfig;
 import com.khjxiaogu.aiwuxia.vision.H3LocalModelHandler;
 import com.khjxiaogu.aiwuxia.vision.QwenLocalModelHandler;
 import com.khjxiaogu.aiwuxia.vision.SDXLLocalModelHandler;
 import com.khjxiaogu.aiwuxia.vision.SvsLocalModelHandler;
 import com.khjxiaogu.aiwuxia.voice.AudioLocalModelHandler;
+import com.khjxiaogu.aiwuxia.voice.MingSvsTtsHandler;
+import com.khjxiaogu.aiwuxia.voice.MingTtsApi;
 import com.khjxiaogu.aiwuxia.voice.VoiceModelLocalServer;
 
 /**
@@ -33,8 +36,10 @@ import com.khjxiaogu.aiwuxia.voice.VoiceModelLocalServer;
  * <ul>
  *   <li>为每条部署通道创建一个 {@link LocalModelClient}（统一管理器），
  *       网络传输由 {@link com.khjxiaogu.aiwuxia.modelproxy.transport.LocalModelTransport} 负责；</li>
- *   <li>把所有模型的请求处理器（SDXL / SVS / QWEN / H3 / 可选 AUDIO）注册到同一个管理器上，
- *       由它按请求的 {@code type} 分发；</li>
+ *   <li>把所有模型的请求处理器（SDXL / SVS / QWEN / H3 / AUDIO）注册到同一个管理器上，
+ *       由它按请求的 {@code type} 分发；AUDIO 既可以把朗读请求转发给主动接入本机的 TTS 客户端
+ *       （例如 GPT-SoVITS 的 {@code localemp.py}），也可以在配置了 {@code -DttsUrl} 时调用本机
+ *       HTTP TTS；</li>
  *   <li>能力集合通过连接 URL 的 {@code model_type} 初始声明，运行期可用
  *       {@link #setModelTypes(Collection)} 发送能力集合变更报文。</li>
  * </ul>
@@ -63,7 +68,7 @@ public class LocalModelConnectionService implements AutoCloseable {
 	/** 单独运行时的默认数据目录，与 {@code NapCatAIConnector} 保持一致。 */
 	private static final String DEFAULT_DATA_FOLDER = "save";
 	/** 未传入资源锁时自建锁的资源总量，与聊天控制器的默认值保持一致。 */
-	private static final int DEFAULT_RESOURCE_AMOUNT = 12;
+	private static final int DEFAULT_RESOURCE_AMOUNT = 14;
 
 	/**
 	 * 读取“一个任务最多被插队几次”，默认 {@value ResourceLock#DEFAULT_MAX_OVERTAKES}。
@@ -254,11 +259,29 @@ public class LocalModelConnectionService implements AutoCloseable {
 		// 打印实际注册的处理器与健康检查：用于核对服务端看到的 provider 列表为什么是某个集合
 		System.out.println("[LocalModelDeploy] 注册处理器：" + names(handlers.keySet()) + "，健康检查："
 				+ names(healthChecks.keySet()));
+		// audio 是否立刻向服务器声明：本机已有 TTS 客户端接入、或配置了 HTTP TTS 才算可用。
+		// 两者都没有时先不声明（避免远端误以为语音可用），之后本机 TTS 上线由健康检查补报。
+		// 启用串联链路时改为看 ming-TTS 是否可达。
+		boolean chainEnabled = MingSvsTtsHandler.isEnabled();
+		boolean audioAvailable = chainEnabled ? MingSvsTtsHandler.available(dataFolder)
+				: AudioLocalModelHandler.availableLocally();
+		if (!audioAvailable) {
+			System.out.println("[LocalModelDeploy] 本机 TTS 未就绪，暂不向服务器声明 audio 能力"
+					+ (chainEnabled
+							? "（ming-TTS + SVS 链路已启用，但 ming-TTS 当前不可达；检查 -D"
+									+ MingTtsApi.HOST_PROPERTY + " / " + ConfigPaths.ttsChain(dataFolder).getPath()
+									+ "，其上线后会自动补报）"
+							: "（可用 -D" + AudioLocalModelHandler.URL_PROPERTY + " 配置 HTTP TTS，"
+									+ "或让 TTS 客户端以 model_type=audio 接入本进程）"));
+		}
 		for (URI uri : deployUris()) {
 			LocalModelClient client = new LocalModelClient(uri, headers(), autoReconnect, reconnectIntervalMs)
 					.setFileCache(fileCache);
 			for (Map.Entry<ModelType, LocalModelClient.RequestHandler> entry : handlers.entrySet()) {
 				client.register(entry.getKey(), entry.getValue(), healthChecks.get(entry.getKey()));
+			}
+			if (!audioAvailable) {
+				client.setTypeEnabled(ModelType.AUDIO, false);
 			}
 			clients.add(client);
 			if (client.connectBlocking()) {
@@ -286,6 +309,11 @@ public class LocalModelConnectionService implements AutoCloseable {
 	/**
 	 * 构建模型请求处理器表：这里只关心“怎么调用本机模型”，网络与分发全部交给
 	 * {@link LocalModelClient}。
+	 * <p>
+	 * {@code audio} 总是注册：它既可以把朗读请求转发给主动接入本机的 TTS 客户端
+	 * （例如 GPT-SoVITS 的 {@code localemp.py}），也可以在配置了 {@code -DttsUrl} 时调用本机
+	 * HTTP TTS。是否向服务器声明这项能力由 {@link #connect()} 按当时的真实状态决定。
+	 * </p>
 	 *
 	 * @return 模型类型 → 处理器
 	 */
@@ -296,10 +324,12 @@ public class LocalModelConnectionService implements AutoCloseable {
 				SvsLocalModelHandler.create(resourceLock, System.getProperty("svsHost", "")));
 		handlers.put(ModelType.QWEN, QwenLocalModelHandler.create(resourceLock, ""));
 		handlers.put(ModelType.H3, H3LocalModelHandler.create(resourceLock, ""));
-		if (AudioLocalModelHandler.isConfigured()) {
-			handlers.put(ModelType.AUDIO,
-					AudioLocalModelHandler.create(null, null, null));
-		}
+		// 朗读有两种实现，用 -DttsChain=mingsvs 切换：
+		//   开：ming-TTS 逐句合成 → 拼接 → SVS（split=false）变声，结果作为朗读音频；
+		//   关：原来的本机 TTS（已接入的 audio 客户端，或 -DttsUrl 的 HTTP TTS）。
+		handlers.put(ModelType.AUDIO, MingSvsTtsHandler.isEnabled()
+				? MingSvsTtsHandler.create(resourceLock, dataFolder, System.getProperty("svsHost", ""))
+				: AudioLocalModelHandler.create(resourceLock, null, null, null));
 		return handlers;
 	}
 
@@ -309,7 +339,12 @@ public class LocalModelConnectionService implements AutoCloseable {
 		putIfPresent(checks, ModelType.SDXL, SDXLLocalModelHandler.healthCheck());
 		putIfPresent(checks, ModelType.QWEN, QwenLocalModelHandler.healthCheck(""));
 		putIfPresent(checks, ModelType.H3, H3LocalModelHandler.healthCheck(""));
-		putIfPresent(checks, ModelType.AUDIO, AudioLocalModelHandler.healthCheck());
+		// audio 的检查永远存在：本机有 TTS 客户端在线或 HTTP TTS 可达都算健康，
+		// 因此本机 TTS 上线/下线会自动反映到服务器看到的能力集合上。
+		// 启用 ming-TTS + SVS 串联链路时，改用 ming-TTS 的可达性作为 audio 能力判据。
+		checks.put(ModelType.AUDIO, MingSvsTtsHandler.isEnabled()
+				? MingSvsTtsHandler.healthCheck(dataFolder)
+				: AudioLocalModelHandler.serviceHealthCheck());
 		return checks;
 	}
 
@@ -424,10 +459,26 @@ public class LocalModelConnectionService implements AutoCloseable {
 				+ VoiceModelLocalServer.DEPLOY_DATA_PATH + "（localemp 的 TARGET_URL 指到这里）");
 		System.out.println("[LocalModelDeploy] 本地模型由 -DlocalVoiceToken / -DsdwebuiUrl / -DsvsHost / "
 				+ "-DqwenImageUrl / -Dh3VideoUrl 配置（H3 未单独配置时复用 qwenImageUrl）");
-		System.out.println("[LocalModelDeploy] 语音合成（TTS）" + (AudioLocalModelHandler.isConfigured()
-				? "已启用：-D" + AudioLocalModelHandler.URL_PROPERTY + "=" + AudioLocalModelHandler.resolveUrl()
-				: "未启用：如需由本进程朗读，设置 -D" + AudioLocalModelHandler.URL_PROPERTY
-						+ "=http://127.0.0.1:9880"));
+		// 语音能力两种来源：本机 TTS 客户端主动接入（推荐），或 -DttsUrl 的 HTTP TTS
+		if (MingSvsTtsHandler.isEnabled()) {
+			System.out.println("[LocalModelDeploy] 语音合成（TTS）已切换到 ming-TTS + SVS 串联链路："
+					+ "-D" + MingSvsTtsHandler.SWITCH_PROPERTY + "=mingsvs（配置 "
+					+ ConfigPaths.ttsChain(dataFolder).getPath() + "，中间文件 "
+					+ MingSvsTtsHandler.CACHE_DIR + "）；原来的本机 TTS 实现保留未删除");
+		} else {
+			System.out.println("[LocalModelDeploy] 语音合成（TTS）" + (AudioLocalModelHandler.isConfigured()
+					? "已启用 HTTP TTS：-D" + AudioLocalModelHandler.URL_PROPERTY + "="
+							+ AudioLocalModelHandler.resolveUrl()
+					: "未配置 HTTP TTS（如需由本进程调用 " + AudioLocalModelHandler.DEFAULT_TTS_URL + "，"
+							+ "设置 -D" + AudioLocalModelHandler.URL_PROPERTY + "）"));
+			System.out.println("[LocalModelDeploy] 也可以让 TTS 客户端主动接入本进程提供语音（例如 GPT-SoVITS 的 "
+					+ "localemp.py）：WebSocket 连到 ws://<本机>:" + VoiceModelLocalServer.DEFAULT_PORT
+					+ "/aichat/kh$localModelDeploy?model_type=audio，再把音频 POST 回 http://<本机>:"
+					+ VoiceModelLocalServer.DEFAULT_PORT + VoiceModelLocalServer.DEPLOY_DATA_PATH
+					+ "；本机 TTS 上线后会自动把 audio 能力报给远端服务器");
+			System.out.println("[LocalModelDeploy] 如需改用 ming-TTS 逐句合成 + SVS 变声，启动时加 -D"
+					+ MingSvsTtsHandler.SWITCH_PROPERTY + "=mingsvs");
+		}
 		// 逐项打印实际生效的本地服务地址：地址配错时请求会发到错误的地方，日志里能直接看出来
 		System.out.println("[LocalModelDeploy] 本地模型地址：sdwebuiUrl=" + property("sdwebuiUrl") + " svsHost="
 				+ property("svsHost") + " qwenImageUrl=" + property("qwenImageUrl") + " h3VideoUrl="

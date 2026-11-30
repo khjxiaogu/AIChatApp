@@ -30,6 +30,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.modelproxy.api.SvsOptions;
+import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 /**
  * 本地部署模型的交互器，提供对本地模型服务的静态访问入口。
  * 该类封装了 {@link LocalModelHandshaker} 的单例实例，并通过静态方法
@@ -198,6 +199,20 @@ public class LocalModel {
     }
 
     /**
+     * 异步请求 SVS（歌声合成）音频数据，并接收进度。
+     *
+     * @param reqid   请求唯一标识符
+     * @param url     音源地址
+     * @param options SVS 参数，见 {@link SvsOptions}
+     * @param sink    进度接收方（通常是 {@code ToolJob}），可为 null
+     * @return 包含音频字节数组的 CompletableFuture
+     */
+    public static CompletableFuture<ModelGenerationResult> requireSvs(String reqid, String url, SvsOptions options,
+            Consumer<ToolProgress> sink) {
+        return lhs.requireSvs(reqid, url, options, sink);
+    }
+
+    /**
      * 异步请求 SVS（歌声合成）音频数据。
      *
      * @param reqid   请求唯一标识符
@@ -208,6 +223,21 @@ public class LocalModel {
      */
     public static CompletableFuture<ModelGenerationResult> requireSvs(String reqid, String url, String name, SvsOptions options) {
         return lhs.requireSvs(reqid, url, name, options);
+    }
+
+    /**
+     * 异步请求 SVS（歌声合成）音频数据，并接收进度。
+     *
+     * @param reqid   请求唯一标识符
+     * @param url     音源地址
+     * @param name    音源名称，可为 null
+     * @param options SVS 参数，见 {@link SvsOptions}
+     * @param sink    进度接收方（通常是 {@code ToolJob}），可为 null
+     * @return 包含音频字节数组的 CompletableFuture
+     */
+    public static CompletableFuture<ModelGenerationResult> requireSvs(String reqid, String url, String name,
+            SvsOptions options, Consumer<ToolProgress> sink) {
+        return lhs.requireSvs(reqid, url, name, options, sink);
     }
 
     public static CompletableFuture<ModelGenerationResult> registerTask(String reqid) {
@@ -238,5 +268,22 @@ public class LocalModel {
     public static CompletableFuture<ModelGenerationResult> send(String uid,
             com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall<?> call) {
         return lhs.send(uid, call);
+    }
+
+    /**
+     * 发送一次统一信封调用，并把本地模型上报的排队/执行进度转给指定接收方。
+     * <p>
+     * 工具调用直接传自己的 {@link com.khjxiaogu.aiwuxia.llm.ToolJob}（实现了
+     * {@link java.util.function.Consumer}），进度就会显示在对应的工具调用上。
+     * </p>
+     *
+     * @param uid  用户标识，可为 null
+     * @param call 调用
+     * @param sink 进度接收方，可为 null
+     * @return 结果
+     */
+    public static CompletableFuture<ModelGenerationResult> send(String uid,
+            com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall<?> call, Consumer<ToolProgress> sink) {
+        return lhs.send(uid, call, sink);
     }
 }

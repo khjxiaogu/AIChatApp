@@ -13,6 +13,18 @@ public interface ToolTaskListener {
 	default void onToolTaskCreated(ToolTask task) {
 	}
 
+	/**
+	 * 任务执行中上报了新的进度（queued/running/百分比）。
+	 * <p>
+	 * 只在工具返回了 {@link com.khjxiaogu.aiwuxia.llm.ToolJob} 时触发；可能发生在任意线程，
+	 * 实现方应只做轻量状态更新。默认空实现。
+	 * </p>
+	 *
+	 * @param task 有进度更新的任务
+	 */
+	default void onToolTaskProgress(ToolTask task) {
+	}
+
 	/** 任务成功完成。 */
 	default void onToolTaskCompleted(ToolTask task) {
 	}

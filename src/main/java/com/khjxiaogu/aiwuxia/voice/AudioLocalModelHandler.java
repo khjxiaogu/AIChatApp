@@ -6,33 +6,52 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.concurrent.ExecutionException;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.ProgressReporter;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.RequestHandler;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.Response;
+import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
+import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
+import com.khjxiaogu.aiwuxia.tools.ResourceLock;
+import com.khjxiaogu.aiwuxia.tools.ResourceLock.ResourcePermit;
+import com.khjxiaogu.aiwuxia.tools.TaskPriority;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 
 /**
  * 本地语音合成（TTS）的请求处理器。
  * <p>
- * 收到服务器下发的朗读请求后，把请求 JSON 原样 POST 给本机 TTS HTTP 服务，再把音频回传；
- * 不持有网络连接，连接与进度上报由 {@link LocalModelClient} 统一管理。请求/响应契约与本地模型
- * 终端页面（{@code save/localmodel.html} 的“语音合成”卡片）一致：
+ * 本机 TTS 有两种接法，本处理器都支持，并优先使用“主动接入本机”的客户端：
  * </p>
- * <ul>
- *   <li>请求：服务器下发的完整 JSON（{@code chara}、{@code content}、{@code reqid} 等）直接作为
- *       POST body，{@code Content-Type: application/json}；</li>
- *   <li>响应：原始音频字节，或 JSON（在 {@code data} / {@code audio} / {@code audio_base64} /
- *       {@code audioBase64} / {@code base64} 里放 Base64；支持 {@code data:audio/...;base64,} 前缀）。</li>
- * </ul>
+ * <ol>
+ *   <li><b>本机 TTS 客户端主动连接</b>：例如 GPT-SoVITS 的 {@code localemp.py}，它以
+ *       {@code model_type=audio} 连到本进程的部署通道（{@code /aichat/kh$localModelDeploy}），
+ *       收到朗读请求后自己合成，再用
+ *       {@code POST /aichat/kh$localModelDeployData?reqid=...&type=mp3} 回传音频。本处理器把请求
+ *       按同一 {@code reqid} 转给这条连接，并等它的 HTTP 回调完成；</li>
+ *   <li><b>本机 TTS HTTP 服务</b>：把请求 JSON 原样 POST 给 {@code -DttsUrl=http://127.0.0.1:9880}
+ *       （也可用环境变量 {@code TTS_URL}），路径 {@code -DttsPath=/}（默认 {@code /}），回传格式
+ *       {@code -DttsFormat=mp3}。</li>
+ * </ol>
  * <p>
- * 地址取 {@code -DttsUrl=http://127.0.0.1:9880}（也可用环境变量 {@code TTS_URL}），路径
- * {@code -DttsPath=/}（默认 {@code /}），回传格式 {@code -DttsFormat=mp3}。未配置 {@code ttsUrl}
- * 时不注册 audio 能力，语音合成继续由外部 {@code model_type=audio} 连接器或 MiMo / 火山提供。
+ * HTTP 方式的请求/响应契约与本地模型终端页面（{@code save/localmodel.html} 的“语音合成”卡片）
+ * 一致：请求是服务器下发的完整 JSON（{@code chara}、{@code content}、{@code reqid} 等），响应是
+ * 原始音频字节，或 JSON（在 {@code data} / {@code audio} / {@code audio_base64} /
+ * {@code audioBase64} / {@code base64} 里放 Base64；支持 {@code data:audio/...;base64,} 前缀）。
+ * </p>
+ * <p>
+ * 两种方式都不可用时，请求会以明确错误失败，且 {@link #serviceHealthCheck()} 会把该类型判为不健康，
+ * 由 {@link LocalModelClient} 把它从能力集合移除。
+ * </p>
+ * <p>
+ * 两种方式在真正开始合成前都会先申请共享资源锁（{@value #TTS_RESOURCE_AMOUNT} 份）：
+ * 生图/视频正在占用本地模型时，朗读请求会在资源锁队列里排队（上报“排队中”），
+ * 拿到资源后才下发，避免同时抢显存/算力。
  * </p>
  */
 public final class AudioLocalModelHandler {
@@ -49,6 +68,8 @@ public final class AudioLocalModelHandler {
 	private static final int CONNECT_TIMEOUT_MS = 5_000;
 	/** 等待 TTS 合成的超时；长文本可能较慢。 */
 	private static final int READ_TIMEOUT_MS = 120_000;
+	/** 朗读合成占用的资源份数：与生图/视频共享资源锁，按 1 份计算。 */
+	private static final int TTS_RESOURCE_AMOUNT = 1;
 	/** 允许从 JSON 响应里取音频的字段名。 */
 	private static final String[] AUDIO_FIELDS = { "data", "audio", "audio_base64", "audioBase64", "base64" };
 
@@ -58,24 +79,27 @@ public final class AudioLocalModelHandler {
 	/**
 	 * 创建处理器。
 	 *
-	 * @param ttsUrl 本机 TTS 地址，空串表示按 {@code -DttsUrl} / 环境变量
+	 * @param lock    与其它本地模型调用共享的资源锁，null 时自建一个容量 {@value #TTS_RESOURCE_AMOUNT} 的锁
+	 * @param ttsUrl  本机 TTS 地址，空串表示按 {@code -DttsUrl} / 环境变量
 	 * @param ttsPath 请求路径，空值按 {@code /} 处理
-	 * @param format 回传格式，空值按 {@code mp3} 处理
+	 * @param format  回传格式，空值按 {@code mp3} 处理
 	 * @return 请求处理器
 	 */
-	public static RequestHandler create(String ttsUrl, String ttsPath, String format) {
+	public static RequestHandler create(ResourceLock lock, String ttsUrl, String ttsPath, String format) {
 		final String base = normalizeBase(ttsUrl == null || ttsUrl.trim().isEmpty() ? resolveUrl() : ttsUrl);
 		final String path = ttsPath == null || ttsPath.isEmpty() ? "/" : ttsPath;
 		final String fallbackFormat = format == null || format.isEmpty() ? "mp3" : format;
+		final ResourceLock effectiveLock = lock == null ? new ResourceLock(TTS_RESOURCE_AMOUNT) : lock;
 		return new RequestHandler() {
 			@Override
 			public Response handle(JsonObject request) {
-				return AudioLocalModelHandler.handle(request, base, path, fallbackFormat, ProgressReporter.NOOP);
+				return AudioLocalModelHandler.handle(request, effectiveLock, base, path, fallbackFormat,
+						ProgressReporter.NOOP);
 			}
 
 			@Override
 			public Response handle(JsonObject request, ProgressReporter progress) {
-				return AudioLocalModelHandler.handle(request, base, path, fallbackFormat, progress);
+				return AudioLocalModelHandler.handle(request, effectiveLock, base, path, fallbackFormat, progress);
 			}
 		};
 	}
@@ -87,6 +111,34 @@ public final class AudioLocalModelHandler {
 	 */
 	public static boolean isConfigured() {
 		return !resolveUrl().isEmpty();
+	}
+
+	/**
+	 * 本机是否有 TTS 客户端主动接入。
+	 * <p>
+	 * 这类客户端以 {@code model_type=audio} 连到本进程的部署通道（远端服务器或本机网关），
+	 * 由它自己合成音频并用 HTTP 回调回传结果；{@link LocalModel#hasOnlineService(ModelType)}
+	 * 只统计本进程收到的连接，因此正好表示“本机现在能不能转发朗读请求”。
+	 * </p>
+	 *
+	 * @return 本机有在线的 audio 客户端时返回 true
+	 */
+	public static boolean hasLocalClient() {
+		return LocalModel.hasOnlineService(ModelType.AUDIO);
+	}
+
+	/**
+	 * 本机当前是否具备提供朗读的能力（已接入的 TTS 客户端，或配置了 HTTP TTS）。
+	 * <p>
+	 * 供 {@code LocalModelConnectionService} 决定初始能力集合：两者都没有时先不向服务器声明
+	 * {@code audio}，避免远端误以为语音可用；之后由 {@link #serviceHealthCheck()} 在本机 TTS
+	 * 上线时自动补报。
+	 * </p>
+	 *
+	 * @return 本机 TTS 可用（或至少已配置）时返回 true
+	 */
+	public static boolean availableLocally() {
+		return hasLocalClient() || isConfigured();
 	}
 
 	/**
@@ -127,13 +179,104 @@ public final class AudioLocalModelHandler {
 		return LocalModelClient.httpHealthCheck(joinUrl(base, resolvePath()), CONNECT_TIMEOUT_MS);
 	}
 
-	/** 把一条朗读请求转发给本机 TTS，并把音频回传服务器。 */
-	private static Response handle(JsonObject request, String base, String path, String fallbackFormat,
-			ProgressReporter progress) {
-		if (base.isEmpty()) {
-			throw new IllegalStateException("未配置本机 TTS 地址（-D" + URL_PROPERTY + "）");
+	/**
+	 * audio 能力的健康检查：本机有 TTS 客户端在线，或配置的 HTTP TTS 可达，就算健康。
+	 * <p>
+	 * 与 {@link #healthCheck()} 不同，本方法永远返回一个检查器：前一种方式是“有没有客户端连上来”，
+	 * 后一种是原有的 HTTP 探测。{@link LocalModelClient} 会在连续失败时把 {@code audio} 从能力集合
+	 * 移除，并通过能力集合报文告知服务器；本机 TTS 恢复后又会自动加回来，因此远端服务器看到的
+	 * 语音能力始终跟随本机真实状态。
+	 * </p>
+	 *
+	 * @return 健康检查，永不为 null
+	 */
+	public static LocalModelClient.HealthCheck serviceHealthCheck() {
+		final LocalModelClient.HealthCheck http = healthCheck();
+		return () -> {
+			if (hasLocalClient()) {
+				return true;
+			}
+			return http != null && http.isHealthy();
+		};
+	}
+
+	/** 把一条朗读请求转发给本机 TTS：优先已接入的 TTS 客户端，其次 HTTP TTS。 */
+	private static Response handle(JsonObject request, ResourceLock lock, String base, String path,
+			String fallbackFormat, ProgressReporter progress) {
+		if (!hasLocalClient() && base.isEmpty()) {
+			throw new IllegalStateException("本机 TTS 未就绪：没有 model_type=audio 的客户端连接到本机，也没有配置 -D"
+					+ URL_PROPERTY);
 		}
-		// TTS 不占资源锁，没有排队阶段：正式发起请求时直接进入“执行中”
+		// 语音合成与其它本地模型共享资源锁（占 1 份）：等待期间上报排队，拿到锁后再下发
+		progress.queued("等待本地语音资源");
+		try (ResourcePermit permit = lock.acquire(TTS_RESOURCE_AMOUNT, TaskPriority.NORMAL)) {
+			if (hasLocalClient()) {
+				// 本机 TTS 客户端主动接入了部署通道：请求转给它，音频由它回调完成
+				return relay(request, progress);
+			}
+			return requestHttp(request, base, path, fallbackFormat, progress);
+		}
+	}
+
+	/**
+	 * 把朗读请求转发给主动接入本进程的 TTS 客户端，并等待它的 HTTP 回调。
+	 * <p>
+	 * 回调地址由客户端自己拼（{@code /aichat/kh$localModelDeployData?reqid=...&type=mp3}），本方法只
+	 * 注册同一个 {@code reqid} 的本地任务后阻塞等待。请求里强制 {@code stream=false}：分段回调会
+	 * 把同一 {@code reqid} 发多次，而服务端只认第一份结果，转发场景只能是整段音频。
+	 * </p>
+	 *
+	 * @param request  服务器下发的朗读请求
+	 * @param progress 进度上报
+	 * @return 客户端回传的音频
+	 */
+	private static Response relay(JsonObject request, ProgressReporter progress) {
+		String reqid = request.has("reqid") && !request.get("reqid").isJsonNull()
+				? request.get("reqid").getAsString().trim()
+				: "";
+		if (reqid.isEmpty()) {
+			throw new IllegalStateException("朗读请求缺少 reqid，无法转发给本机 TTS 客户端");
+		}
+		JsonObject forwarded = request.deepCopy();
+		forwarded.addProperty("type", ModelType.AUDIO.toString());
+		forwarded.addProperty("reqid", reqid);
+		forceWholeAudio(forwarded);
+		progress.running("已下发本机 TTS 客户端", Long.getLong("ttsEtaMs", 8000L));
+		System.out.println("[TTS-LocalModel] 转发朗读请求到本机 TTS 客户端：reqid=" + reqid);
+		ModelGenerationResult result;
+		try {
+			result = LocalModel.require(ModelType.AUDIO, reqid, forwarded).get();
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException("等待本机 TTS 客户端被中断", ex);
+		} catch (ExecutionException ex) {
+			Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+			String message = cause.getMessage();
+			throw new IllegalStateException("本机 TTS 客户端合成失败："
+					+ (message == null || message.trim().isEmpty() ? cause.getClass().getSimpleName() : message),
+					cause);
+		}
+		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+			throw new IllegalStateException("本机 TTS 客户端没有返回音频");
+		}
+		String format = result.format == null || result.format.trim().isEmpty() ? "mp3" : result.format.trim();
+		System.out.println("[TTS-LocalModel] 本机 TTS 客户端返回音频：reqid=" + reqid + " 大小="
+				+ result.bodyData.length + "B 格式=" + format);
+		return new Response(result.bodyData, format);
+	}
+
+	/** 强制整段合成：新协议写在 {@code params.stream}，旧协议写在顶层。 */
+	private static void forceWholeAudio(JsonObject request) {
+		request.addProperty("stream", false);
+		if (request.has("params") && request.get("params").isJsonObject()) {
+			request.getAsJsonObject("params").addProperty("stream", false);
+		}
+	}
+
+	/** 把一条朗读请求 POST 给本机 TTS HTTP 服务，并把音频回传服务器。 */
+	private static Response requestHttp(JsonObject request, String base, String path, String fallbackFormat,
+			ProgressReporter progress) {
+		// 已经拿到资源锁（见 handle）：正式发起请求时进入“执行中”
 		progress.running("已下发本机 TTS", Long.getLong("ttsEtaMs", 8000L));
 		String target = joinUrl(base, path);
 		HttpURLConnection connection = null;

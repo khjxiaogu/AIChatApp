@@ -35,6 +35,10 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -95,6 +99,20 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	private static final int HISTORY_PAGE_SIZE = 20;
 	/** 单页历史记录条数上限，防止客户端一次请求过多 */
 	private static final int HISTORY_PAGE_MAX = 100;
+	/**
+	 * 工具/任务运行期间重发状态快照的间隔（毫秒）。
+	 * <p>
+	 * 帧里只带“剩余秒数”或“已执行秒数”，前端在两次推送之间按本地时钟逐秒计数；
+	 * 定时重发用来校正本地计数与真实进度之间的偏差。
+	 * </p>
+	 */
+	private static final long TOOL_STATUS_REFRESH_MS = 5000L;
+	/** 状态快照重发定时器：所有会话共用一条守护线程。 */
+	private static final ScheduledExecutorService TOOL_STATUS_TICKER = Executors.newSingleThreadScheduledExecutor(r -> {
+		Thread thread = new Thread(r, "tool-status-ticker");
+		thread.setDaemon(true);
+		return thread;
+	});
 
 	ChannelGroup conn=new DefaultChannelGroup(new UnorderedThreadPoolEventExecutor(3));
 	protected final AIChatService parent;
@@ -104,6 +122,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 
 	AtomicBoolean lock=new AtomicBoolean();
 	ApplicationAttributes attributes;
+	/** 当前会话的状态快照重发任务；没有活动的工具/任务时为 null。 */
+	private ScheduledFuture<?> toolStatusTicker;
 
 	/**
 	 * 已接受、尚未被回滚的用户消息 id（有界 LRU）。
@@ -205,6 +225,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		openingStatus.add("toolCalls", buildToolCallSnapshot());
 		appendStatusExtras(openingStatus);
 		conn.writeAndFlush(new TextWebSocketFrame(openingStatus.toString()));
+		// 重连后若还有排队/执行中的工具或任务，恢复 5 秒一次的状态刷新
+		refreshToolStatusTicker();
 		// 上次回填时连接已经断开：等这条新连接建立后再补发，避免失败的用户输入永久丢失
 		flushPendingRefill(conn);
 	}
@@ -506,6 +528,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 				parent.markRelease(this);
 			}
 		}
+		// 没有连接时无处推送，停掉定时状态刷新
+		refreshToolStatusTicker();
 	}
 	/**
 	 * 上行帧处理器表，键为帧的 {@code type}。
@@ -954,6 +978,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	public void close() {
 		// 释放可能正在等待用户许可的生成线程
 		cancelToolApprovals();
+		// 会话释放后不再需要定时刷新工具/任务状态
+		stopToolStatusTicker();
 		super.close();
 	}
 
@@ -1012,6 +1038,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		frame.addProperty("type", "tool_status");
 		fillToolCallJson(frame, event);
 		sendFrame(frame.toString());
+		// 出现了新的排队/执行状态或全部结束：按需启停 5 秒一次的状态刷新
+		refreshToolStatusTicker();
 	}
 
 	/**
@@ -1038,16 +1066,87 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		target.addProperty("round", event.getRound());
 		target.addProperty("index", event.getIndex());
 		target.addProperty("count", event.getCount());
-		target.addProperty("time", event.getTime());
-		target.addProperty("startedAt", event.getStartedAt());
-		if (event.getEtaMs() != null) {
-			target.addProperty("eta", event.getEtaMs());
+		// 不再下发服务端时间戳：直接换算成“已执行秒数”，有预计总耗时时改发“剩余秒数”。
+		// 前端以收到帧的时刻为锚点逐秒计数，服务端每 5 秒重发一次快照校准。
+		long startedAt = event.getStartedAt();
+		if (startedAt > 0) {
+			long elapsedMs = Math.max(0L, System.currentTimeMillis() - startedAt);
+			Long etaMs = event.getEtaMs();
+			if (etaMs != null && etaMs > 0) {
+				target.addProperty("eta", etaMs);
+				target.addProperty("remaining", ceilSeconds(Math.max(0L, etaMs.longValue() - elapsedMs)));
+			} else {
+				target.addProperty("elapsed", ceilSeconds(elapsedMs));
+			}
 		}
 		if (event.getProgress() != null) {
 			target.addProperty("progress", event.getProgress());
 		}
 		if (event.getMessage() != null && !event.getMessage().isEmpty()) {
 			target.addProperty("message", event.getMessage());
+		}
+	}
+
+	/** 毫秒向上取整为秒：前端按整秒显示，向上取整避免仍有时间时显示成 0。 */
+	private static long ceilSeconds(long millis) {
+		return (Math.max(0L, millis) + 999L) / 1000L;
+	}
+
+	/**
+	 * 是否有需要向前端刷新计时的活动状态（默认只看排队/执行中的工具调用）。
+	 * <p>
+	 * 有后台异步任务的会话（例如绘画页的视频生成）可以覆盖本方法，把任务也算进来。
+	 * </p>
+	 *
+	 * @return 是否仍需定时刷新状态
+	 */
+	protected boolean hasActiveToolStatus() {
+		return !getToolActivities().isEmpty();
+	}
+
+	/**
+	 * 按当前活动状态启停 5 秒一次的状态快照重发。
+	 * <p>
+	 * 只在“仍有排队/执行中的工具或任务、且至少有一个连接”时运行；
+	 * 没有活动状态或连接全部断开时停止，避免空转。
+	 * </p>
+	 */
+	protected synchronized void refreshToolStatusTicker() {
+		boolean active = hasActiveToolStatus() && !conn.isEmpty();
+		if (active) {
+			if (toolStatusTicker == null || toolStatusTicker.isCancelled() || toolStatusTicker.isDone()) {
+				toolStatusTicker = TOOL_STATUS_TICKER.scheduleWithFixedDelay(this::tickToolStatus,
+						TOOL_STATUS_REFRESH_MS, TOOL_STATUS_REFRESH_MS, TimeUnit.MILLISECONDS);
+			}
+		} else if (toolStatusTicker != null) {
+			toolStatusTicker.cancel(false);
+			toolStatusTicker = null;
+		}
+	}
+
+	/** 停掉状态快照重发（会话释放时调用）。 */
+	private synchronized void stopToolStatusTicker() {
+		if (toolStatusTicker != null) {
+			toolStatusTicker.cancel(false);
+			toolStatusTicker = null;
+		}
+	}
+
+	/**
+	 * 定时重发状态快照：帧里带最新的剩余/已执行秒数，前端在两次推送之间逐秒计数。
+	 * <p>
+	 * 这里只刷新展示用的计时，不改变工具或任务本身的执行状态。
+	 * </p>
+	 */
+	private void tickToolStatus() {
+		try {
+			if (conn.isEmpty() || !hasActiveToolStatus()) {
+				refreshToolStatusTicker();
+				return;
+			}
+			sendGenerationStatus();
+		} catch (Throwable ex) {
+			parent.getLogger().printStackTrace(ex);
 		}
 	}
 	@Override

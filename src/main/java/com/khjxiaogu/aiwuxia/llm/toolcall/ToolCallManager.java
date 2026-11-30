@@ -22,6 +22,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.scheme.Choice.ToolCall;
@@ -769,6 +770,27 @@ public class ToolCallManager {
 		}
 	}
 
+	/**
+	 * 通知一次异步任务的进度更新；没有监听器时直接忽略。
+	 * <p>监听器异常只打印，不能影响工具执行。</p>
+	 *
+	 * @param task 有进度更新的任务，可为 null
+	 */
+	public void notifyToolTaskProgress(ToolTask task) {
+		if (task == null) {
+			return;
+		}
+		ToolTaskListener listener = taskListener;
+		if (listener == null) {
+			return;
+		}
+		try {
+			listener.onToolTaskProgress(task);
+		} catch (Throwable ex) {
+			ex.printStackTrace();
+		}
+	}
+
 	/** 异步任务创建提示文本模板。 */
 	public String getAsyncMessage() {
 		return asyncMessage;
@@ -846,11 +868,26 @@ public class ToolCallManager {
 	 */
 	public ToolTask submitTask(String toolName, String toolCallId, CompletableFuture<ToolResult> future,
 			ToolCallDisplay display) {
+		return submitTask(toolName, toolCallId, future, display, null);
+	}
+
+	/**
+	 * 登记一个异步任务，并带上工具返回的 job（用于任务帧展示进度）。
+	 *
+	 * @param toolName   工具/通知名称
+	 * @param toolCallId 模型原始 tool_call id，外部通知可为 null
+	 * @param future     结果 future
+	 * @param display    工具调用的用户友好显示，可为 null
+	 * @param job        工具返回的 job，可为 null
+	 * @return 任务记录；管理器已关闭或 future 为 null 时返回 null
+	 */
+	public ToolTask submitTask(String toolName, String toolCallId, CompletableFuture<ToolResult> future,
+			ToolCallDisplay display, ToolJob<?> job) {
 		if (closed || future == null) {
 			return null;
 		}
 		String id = "task-" + taskSequence.incrementAndGet();
-		ToolTask task = new ToolTask(id, toolName, toolCallId, display, future);
+		ToolTask task = new ToolTask(id, toolName, toolCallId, display, future, job);
 		tasks.put(id, task);
 		ToolTaskListener listener = taskListener;
 		if (listener != null) {

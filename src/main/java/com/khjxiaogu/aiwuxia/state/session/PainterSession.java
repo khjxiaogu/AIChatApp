@@ -1,6 +1,8 @@
 package com.khjxiaogu.aiwuxia.state.session;
 
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ToolProgress;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import java.io.File;
 import java.util.Arrays;
 import java.util.Collections;
@@ -477,6 +479,26 @@ public class PainterSession extends WebSocketAISession {
             return;
         }
         sendFrame(taskFrame("created", task, null).toString());
+        // 后台任务已开始：启动 5 秒一次的状态刷新，持续更新剩余/已执行秒数
+        refreshToolStatusTicker();
+    }
+
+    /**
+     * 任务执行中上报了进度：下发一帧 running 的任务状态，供前端更新百分比与预计时间。
+     *
+     * @param task 有进度更新的任务
+     */
+    @Override
+    protected void handleToolTaskProgress(ToolTask task) {
+        if (task == null) {
+            return;
+        }
+        try {
+            sendFrame(taskFrame("running", task, null).toString());
+            refreshToolStatusTicker();
+        } catch (Throwable t) {
+            parent.getLogger().printStackTrace(t);
+        }
     }
 
     /**
@@ -512,6 +534,8 @@ public class PainterSession extends WebSocketAISession {
         String message = failed ? taskFailureMessage(task)
             : task.getResult() == null ? "" : task.getResult().getText();
         sendFrame(taskFrame(failed ? "failed" : "done", task, message).toString());
+        // 任务结束：按剩余活动状态停掉或继续 5 秒一次的状态刷新
+        refreshToolStatusTicker();
         if (failed) {
             sendNotice("媒体生成失败：" + (message == null || message.isEmpty() ? "未知错误" : message));
             releaseIfIdle();
@@ -586,6 +610,15 @@ public class PainterSession extends WebSocketAISession {
     }
 
     /**
+     * 除了排队/执行中的工具调用，绘画页的后台异步任务（视频生成等）也需要定时刷新计时：
+     * 任务帧里的剩余/已执行秒数由 5 秒一次的状态快照持续校准。
+     */
+    @Override
+    protected boolean hasActiveToolStatus() {
+        return super.hasActiveToolStatus() || !getToolCallManager().getRunningTasks().isEmpty();
+    }
+
+    /**
      * 失败任务的说明文本。
      *
      * @param task 失败的任务
@@ -620,7 +653,11 @@ public class PainterSession extends WebSocketAISession {
     }
 
     /**
-     * 构造异步任务帧：{@code {type:"task", state, id, tool, name, time, message?}}。
+     * 构造异步任务帧：{@code {type:"task", state, id, tool, name, elapsed[,remaining][,eta][,progress][,stage][,message]}}。
+     * <p>
+     * 不再下发任务开始时间：运行中的任务直接给出已执行秒数，有预计总耗时时改发剩余秒数；
+     * 前端以收到帧的时刻为锚点逐秒计数。
+     * </p>
      *
      * @param state   任务状态：{@code created} / {@code done} / {@code failed}
      * @param task    任务
@@ -633,12 +670,37 @@ public class PainterSession extends WebSocketAISession {
             .add("state", state)
             .add("id", task.getId() == null ? "" : task.getId())
             .add("tool", task.getToolName() == null ? "" : task.getToolName())
-            .add("name", task.getDisplay() == null ? "" : task.getDisplay().getBrief())
-            .add("time", task.getCreatedAt());
+            .add("name", task.getDisplay() == null ? "" : task.getDisplay().getBrief());
         if (message != null && !message.isEmpty()) {
             frame.add("message", message);
         }
+        // 仍在运行的任务附带最近一次进度快照，供前端显示百分比/预计时间
+        if ("created".equals(state) || "running".equals(state)) {
+            long elapsedMs = Math.max(0L, System.currentTimeMillis() - task.getCreatedAt());
+            ToolJob<?> job = task.getJob();
+            ToolProgress progress = job == null ? null : job.getLastProgress();
+            Long etaMs = progress == null ? null : progress.getEtaMs();
+            if (etaMs != null && etaMs > 0) {
+                frame.add("eta", etaMs);
+                frame.add("remaining", ceilSeconds(Math.max(0L, etaMs.longValue() - elapsedMs)));
+            } else {
+                frame.add("elapsed", ceilSeconds(elapsedMs));
+            }
+            if (progress != null) {
+                if (progress.getProgress() != null) {
+                    frame.add("progress", progress.getProgress());
+                }
+                if (progress.getMessage() != null && !progress.getMessage().isEmpty()) {
+                    frame.add("stage", progress.getMessage());
+                }
+            }
+        }
         return frame.end();
+    }
+
+    /** 毫秒向上取整为秒（与工具状态帧保持一致）。 */
+    private static long ceilSeconds(long millis) {
+        return (Math.max(0L, millis) + 999L) / 1000L;
     }
 
     /**

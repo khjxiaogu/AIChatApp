@@ -17,11 +17,12 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import com.khjxiaogu.aiwuxia.llm.AIOutput.StreamedAIOutput;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.scheme.Choice.ToolCall;
 import com.khjxiaogu.aiwuxia.llm.scheme.ToolCallCollector;
@@ -29,7 +30,6 @@ import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ToolCallContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ToolContent;
 import com.khjxiaogu.aiwuxia.utils.ToolProgress;
-import com.khjxiaogu.aiwuxia.utils.ToolProgressContext;
 
 /**
  * 单次模型调用（一次生成）的工具调用上下文。
@@ -258,12 +258,17 @@ public class ToolCallContext {
 		private final AtomicBoolean finished;
 		/** 真正开始执行的时间（毫秒） */
 		private final AtomicLong startedAt;
+		/**
+		 * 工具返回的 {@link ToolJob}（工具没返回 job 时为 null）。
+		 * <p>job 在工具线程里创建，因此用原子引用传递；异步任务转后台时读取它来继续展示进度。</p>
+		 */
+		private final AtomicReference<ToolJob<?>> job;
 		/** 是否已经取过结果 */
 		private boolean awaited;
 
 		private Execution(ToolContent immediate, ToolCall call, ToolCallDisplay display,
 				CompletableFuture<ToolResult> future, boolean asyncCandidate, String callId, int round, int index,
-				int count, AtomicBoolean finished, AtomicLong startedAt) {
+				int count, AtomicBoolean finished, AtomicLong startedAt, AtomicReference<ToolJob<?>> job) {
 			this.immediate = immediate;
 			this.call = call;
 			this.display = display;
@@ -275,21 +280,25 @@ public class ToolCallContext {
 			this.count = count;
 			this.finished = finished;
 			this.startedAt = startedAt;
+			this.job = job;
 		}
 
 		static Execution finished(ToolContent result) {
-			return new Execution(result, null, null, null, false, null, 0, 0, 0, null, null);
+			return new Execution(result, null, null, null, false, null, 0, 0, 0, null, null, null);
 		}
 
 		static Execution running(ToolCall call, ToolCallDisplay display, CompletableFuture<ToolResult> future,
-				String callId, int round, int index, int count, AtomicBoolean finished, AtomicLong startedAt) {
-			return new Execution(null, call, display, future, false, callId, round, index, count, finished, startedAt);
+				String callId, int round, int index, int count, AtomicBoolean finished, AtomicLong startedAt,
+				AtomicReference<ToolJob<?>> job) {
+			return new Execution(null, call, display, future, false, callId, round, index, count, finished,
+					startedAt, job);
 		}
 
 		static Execution asyncCandidate(ToolCall call, ToolCallDisplay display,
 				CompletableFuture<ToolResult> future, String callId, int round, int index, int count,
-				AtomicBoolean finished, AtomicLong startedAt) {
-			return new Execution(null, call, display, future, true, callId, round, index, count, finished, startedAt);
+				AtomicBoolean finished, AtomicLong startedAt, AtomicReference<ToolJob<?>> job) {
+			return new Execution(null, call, display, future, true, callId, round, index, count, finished,
+					startedAt, job);
 		}
 	}
 
@@ -630,9 +639,11 @@ public class ToolCallContext {
 
 	/** 1 秒内未完成的异步工具转为后台任务，并返回任务已创建的结果。 */
 	private ToolContent submitAsyncNow(Execution execution, List<ToolContent> results, int index) {
-		// call_id 与 toolCallId 用同一个值，前端可以据此把 task 与工具行关联起来
+		// call_id 与 toolCallId 用同一个值，前端可以据此把 task 与工具行关联起来；
+		// 工具返回了 job 时一并交给任务，任务帧可以继续显示进度
+		ToolJob<?> job = execution.job == null ? null : execution.job.get();
 		ToolTask task = manager.submitTask(execution.call.function.name, execution.call.id, execution.future,
-				execution.display);
+				execution.display, job);
 		ToolContent result = task == null
 				? notExecuted(execution.call, manager.getToolErrorMessage(), execution.display)
 				: new ToolContent(execution.call.id, manager.asyncReply(task),
@@ -650,6 +661,10 @@ public class ToolCallContext {
 							task == null ? manager.getToolErrorMessage() : "已转后台任务");
 				}
 			}
+		}
+		// 工具行已经结束，进度改由任务帧展示：把 job 的订阅切到任务监听器上
+		if (task != null && job != null) {
+			job.listen(progress -> manager.notifyToolTaskProgress(task));
 		}
 		return result;
 	}
@@ -812,20 +827,29 @@ public class ToolCallContext {
 		// 工具一开始执行就先亮“执行中”；本地模型随后上报 queued 时会切到“排队中”
 		emitState(callId, call, callDisplay, round, index, count, ToolCallState.RUNNING, startTime, startTime, null,
 				null, "");
-		final Consumer<ToolProgress> sink = progress -> emitProgress(callId, call, callDisplay, round, index, count,
-				startedAt, finished, progress);
+		// 工具返回 ToolJob 时，job 里的排队/执行进度会转成工具调用状态事件；
+		// job 由工具自己创建，所以必须在这里（工具线程上、run 返回后立刻）订阅
+		final AtomicReference<ToolJob<?>> jobRef = new AtomicReference<>();
 		// 工具本体放到工具线程池上运行：同批调用因此可以并发执行，不再一个个阻塞等待。
 		// 上下文随调用显式传入，需要本轮状态的工具（例如文档库）直接取用即可。
 		CompletableFuture<ToolResult> future;
 		try {
-			future = CompletableFuture.supplyAsync(() -> ToolProgressContext.callWith(sink, () -> {
+			future = CompletableFuture.supplyAsync(() -> {
 				try {
 					String arguments = manager.resolveToolArguments(data, call.function.arguments);
-					return data.tool.run(arguments, output, ToolCallContext.this);
+					CompletableFuture<ToolResult> raw = data.tool.run(arguments, output, ToolCallContext.this);
+					if (raw instanceof ToolJob) {
+						ToolJob<?> job = (ToolJob<?>) raw;
+						// 订阅前上报的事件由 job 缓存、这里回放；之后实时转发
+						job.listen(progress -> emitProgress(callId, call, callDisplay, round, index, count,
+								startedAt, finished, progress));
+						jobRef.set(job);
+					}
+					return raw;
 				} catch (Throwable ex) {
 					throw new CompletionException(ex);
 				}
-			}), TOOL_EXECUTOR).thenCompose(next -> next == null ? CompletableFuture.<ToolResult>completedFuture(null)
+			}, TOOL_EXECUTOR).thenCompose(next -> next == null ? CompletableFuture.<ToolResult>completedFuture(null)
 					: next);
 		} catch (Throwable ex) {
 			ex.printStackTrace();
@@ -867,9 +891,10 @@ public class ToolCallContext {
 			}
 			// 先启动工具，等待窗口结束后再决定直接返回结果还是转后台任务
 			return Execution.asyncCandidate(call, callDisplay, future, callId, round, index, count, finished,
-					startedAt);
+					startedAt, jobRef);
 		}
-		return Execution.running(call, callDisplay, future, callId, round, index, count, finished, startedAt);
+		return Execution.running(call, callDisplay, future, callId, round, index, count, finished, startedAt,
+				jobRef);
 	}
 
 	/**

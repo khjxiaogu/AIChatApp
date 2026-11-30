@@ -60,7 +60,51 @@ public class VolcanoModelProvider implements ModelProvider{
 	 * </p>
 	 */
 	private static final int SSE_READ_TIMEOUT_MS = 5 * 60 * 1000;
+	/** 模型提示前缀：{@code volces/...} 的请求由本提供商处理。 */
+	protected static final String HINT_PREFIX = "volces";
 	SimpleLogger logger=new SimpleLogger("火山方舟");
+	/**
+	 * 本提供商使用的 API Key 系统属性名。
+	 * <p>
+	 * 子类（例如 Agent Plan 订阅）可以覆盖为套餐专属 Key 的属性名，
+	 * 其余请求构造、流式解析与用量统计逻辑完全复用。
+	 * </p>
+	 *
+	 * @return 系统属性名，默认 {@code volcmodeltoken}
+	 */
+	protected String getTokenProperty() {
+		return "volcmodeltoken";
+	}
+	/**
+	 * 模型接口主机，默认火山方舟北京地域。
+	 *
+	 * @return 主机名
+	 */
+	protected String getEndpointHost() {
+		return "ark.cn-beijing.volces.com";
+	}
+	/**
+	 * 模型接口路径，默认按量调用；订阅套餐走 {@code /api/plan/v3}。
+	 *
+	 * @return 接口路径
+	 */
+	protected String getEndpointPath() {
+		return "/api/v3/chat/completions";
+	}
+	/**
+	 * 构造一次 Chat Completions 请求，已带上 JSON 与认证头。
+	 * <p>
+	 * 认证 Key 取 {@link #getTokenProperty()} 对应的系统属性，路径取
+	 * {@link #getEndpointPath()}，子类只需覆盖这两个钩子即可换到别的数据面。
+	 * </p>
+	 *
+	 * @return 尚未提交的请求构造器
+	 */
+	protected HttpRequestBuilder createChatRequest() {
+		return HttpRequestBuilder.create(getEndpointHost()).url(getEndpointPath())
+				.header("Content-Type", "application/json")
+				.header("Authorization", "Bearer "+System.getProperty(getTokenProperty()));
+	}
 	@Override
 	public boolean supports(AIRequest request) {
 		return request.multimodal.canSupport(true, true, false, true);
@@ -191,11 +235,7 @@ public class VolcanoModelProvider implements ModelProvider{
 		VolcanoUsage realUsage=getModelUsage(request);
 		JsonObject jo=createRequest(request);
 		String tosend = gs.toJson(jo);
-		JsonObject retjs = HttpRequestBuilder.create("ark.cn-beijing.volces.com").url("/api/v3/chat/completions")
-				.header("Content-Type", "application/json")
-				.header("Authorization", "Bearer "+System.getProperty("volcmodeltoken"))
-	
-				.post().send(tosend).readJson();
+		JsonObject retjs = createChatRequest().post().send(tosend).readJson();
 		//System.out.println(ppgs.toJson(retjs));
 		VolcanoRespScheme resp = gs.fromJson(retjs, VolcanoRespScheme.class);
 		if(resp.choices.get(0).message.reasoning_content!=null) {
@@ -223,10 +263,8 @@ public class VolcanoModelProvider implements ModelProvider{
 		// 任务体交给 runGuarded：断流、读超时、协议解析异常（包括 RuntimeException）都会写进输出流，
 		// 并且结束时一定关闭流，等正文的调用方不会永久阻塞
 		readable.runGuarded(exec, () -> {
-			HttpRequestBuilder.create("ark.cn-beijing.volces.com").url("/api/v3/chat/completions")
-					.header("Content-Type", "application/json")
+			createChatRequest()
 					.header("Accept", "text/event-stream")
-					.header("Authorization", "Bearer "+System.getProperty("volcmodeltoken"))
 					.readTimeout(SSE_READ_TIMEOUT_MS)
 					// 用 post() 而不是 post(true)：让 send() 能在连接前写入 Content-Length，
 					// 避免带图片时请求体较大、网关提前断开导致 “Error writing to server”
@@ -335,7 +373,7 @@ public class VolcanoModelProvider implements ModelProvider{
 
 	@Override
 	public boolean supportsHinted(AIRequest request) {
-		return request.getModelName().startsWith("volces");
+		return request.getModelName().startsWith(HINT_PREFIX);
 	}
 
 	@Override

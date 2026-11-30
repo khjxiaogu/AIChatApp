@@ -26,8 +26,8 @@ import com.khjxiaogu.aiwuxia.utils.JsonConfig;
  * MiniMax H3（本地 ComfyUI）的请求处理器。
  * <p>
  * 只负责“把服务器请求翻译成 ComfyUI 调用”，不再持有网络连接；连接、重连、进度上报由
- * {@link LocalModelClient} 统一管理。资源锁按 H3 规则使用：先等到至少
- * {@value #MIN_RESOURCE_AMOUNT} 份，再一次性占满当前剩余资源；Foley 配音固定占
+ * {@link LocalModelClient} 统一管理。资源锁按 H3 规则使用：int8 / NVFP4 两个档位都固定占用
+ * {@value H3VideoApi#INT8_RESOURCE_AMOUNT} 份（默认总容量 14 份，等于独占）；Foley 配音固定占
  * {@value #FOLEY_RESOURCE_AMOUNT} 份。
  * </p>
  */
@@ -37,12 +37,14 @@ public final class H3LocalModelHandler {
 	public static final int MIN_RESOURCE_AMOUNT = H3VideoApi.MIN_RESOURCE_AMOUNT;
 	/** Foley 配音固定占用的资源份数。 */
 	public static final int FOLEY_RESOURCE_AMOUNT = 10;
-	/** 未传入资源锁时自建锁的容量：至少要能容纳 H3 的最低要求。 */
-	private static final int FALLBACK_LOCK_CAPACITY = 12;
+	/** 未传入资源锁时自建锁的容量：至少要能容纳 H3 档位的固定占用（14 份）。 */
+	private static final int FALLBACK_LOCK_CAPACITY = 14;
 	/** ComfyUI 健康检查路径（与 Qwen 共用同一个进程）。 */
 	private static final String HEALTH_PATH = "/queue";
 	/** ComfyUI 生成可能较慢，探活超时放宽。 */
 	private static final int HEALTH_TIMEOUT_MS = 10_000;
+	/** 视频生成 ETA 的安全系数：理论计算时间 × 1.15。 */
+	private static final double VIDEO_ETA_SAFETY_FACTOR = 1.15d;
 
 	private H3LocalModelHandler() {
 	}
@@ -64,7 +66,7 @@ public final class H3LocalModelHandler {
 	/**
 	 * 创建处理器。
 	 *
-	 * @param lock    与其它本地模型共享的资源锁，null 时新建一个容量 12 的锁
+	 * @param lock    与其它本地模型共享的资源锁，null 时新建一个容量 {@value #FALLBACK_LOCK_CAPACITY} 的锁
 	 * @param baseUrl ComfyUI 地址，空串表示按系统属性/环境变量/默认地址
 	 * @return 请求处理器
 	 */
@@ -150,7 +152,9 @@ public final class H3LocalModelHandler {
 		long queuedAt = System.currentTimeMillis();
 		ResourcePermit permit = null;
 		try {
-			// Foley 配音固定占 10 份；int8 档至少 8 份后占满剩余；NVFP4 档固定占 10 份
+			// Foley 配音固定占 10 份；int8 / NVFP4 两个档位都固定占 14 份
+			// （默认锁容量也是 14，因此 H3 任务期间独占全部资源）；
+			// resourceAmount 为 0 的档位（保留给将来）退回“至少 8 份后占满剩余”的旧规则
 			permit = ("foley".equals(action) || "foley_segment".equals(action))
 					? lock.acquire(FOLEY_RESOURCE_AMOUNT, TaskPriority.LOW)
 					: tier.resourceAmount() > 0
@@ -250,18 +254,18 @@ public final class H3LocalModelHandler {
 			if (hasLast && !hasFirst) {
 				throw new IllegalArgumentException("提供尾帧时必须同时提供首帧");
 			}
+			// 视频生成的预计总耗时按理论计算时间 × 1.15 动态算出，两个分支共用
+			long etaMs = videoEtaMs(width, height, seconds, steps, sparse, tier, prompt);
 			if (firstVideo != null || lastVideo != null) {
 				// 视频生视频：首/尾可分别是图片或视频，由 h3-clips 工作流在 ComfyUI 内取帧/拼接
-				progress.running("已下发 ComfyUI", LocalModelEta.resolve(180_000L,
-						LocalModelEta.propertyName("h3", "video"), "h3EtaMs"));
+				progress.running("已下发 ComfyUI", etaMs);
 				H3VideoApi.H3Output output = api.videoFromSources(prompt, width, height, frames, seed,
 						firstFrame, firstVideo, firstStart, firstLength,
 						lastFrame, lastVideo, lastStart, lastLength, true);
 				chosen = output.stitched != null ? output.stitched : firstVideo(output.videos);
 			} else {
 				// 纯图片首尾帧：普通 H3 图生视频
-				progress.running("已下发 ComfyUI", LocalModelEta.resolve(180_000L,
-						LocalModelEta.propertyName("h3", "video"), "h3EtaMs"));
+				progress.running("已下发 ComfyUI", etaMs);
 				chosen = firstVideo(api.video(prompt, width, height, frames, seed, firstFrame, lastFrame, true));
 			}
 			// 结果直接回传 mp4 原始字节：由连接器按二进制分块发送，不再包成 Base64 的 JSON
@@ -280,6 +284,32 @@ public final class H3LocalModelHandler {
 				permit.release();
 			}
 		}
+	}
+
+	/**
+	 * 视频生成的预计总耗时（毫秒）：理论计算时间 × {@value #VIDEO_ETA_SAFETY_FACTOR}。
+	 * <p>
+	 * 理论计算时间与计费口径一致，取自 {@link H3VideoUsage#estimateSeconds}：按档位系数、
+	 * 分辨率、时长、采样步数与文本 token 推算“权重加载 + 文本编码 + 采样 + VAE 解码”的总和。
+	 * 再乘 1.15 的安全系数，覆盖排队抖动、冷缓存与显存回收后的重新加载等偏差；显式配置仍然优先
+	 * （{@code -Dh3VideoEtaMs} → {@code -Dh3EtaMs}），便于按机器实测校准。
+	 * </p>
+	 *
+	 * @param width   画面宽（32 的倍数）
+	 * @param height  画面高（32 的倍数）
+	 * @param seconds 目标时长（秒）
+	 * @param steps   采样步数
+	 * @param sparse  稀疏注意力开关（公式已按目标运行配置拟合，仅保留兼容）
+	 * @param tier    主模型档位
+	 * @param prompt  提示词，用于估算文本 token（决定文本编码耗时）
+	 * @return 预计总耗时（毫秒，至少 1）
+	 */
+	private static long videoEtaMs(int width, int height, double seconds, int steps, boolean sparse,
+			H3VideoApi.ModelTier tier, String prompt) {
+		double theoreticalSeconds = H3VideoUsage.estimateSeconds(width, height, seconds, steps, sparse, tier,
+				H3VideoUsage.textTokens(prompt), H3VideoUsage.diskMbps());
+		long etaMs = (long) Math.ceil(theoreticalSeconds * VIDEO_ETA_SAFETY_FACTOR * 1000d);
+		return LocalModelEta.resolve(etaMs, LocalModelEta.propertyName("h3", "video"), "h3EtaMs");
 	}
 
 	/** 取第一个有数据的视频结果。 */

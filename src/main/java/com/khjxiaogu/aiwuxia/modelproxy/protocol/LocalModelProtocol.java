@@ -86,6 +86,15 @@ public final class LocalModelProtocol {
 	public static final String TYPE_ATTACHMENT_ERROR = "attachment.error";
 	/** 附件 ID 字段。 */
 	public static final String FIELD_ATTACHMENT_ID = "id";
+	/**
+	 * 附件拉取失败时给调用方的处理提示。
+	 * <p>
+	 * 本地模型拿不到附件字节（不存在、已过期、URL 无法下载、超时等）时，把这句话一并放进
+	 * 错误说明：提示服务端/AI 改用对象存储图片 id 或一个可以直接 GET 获取的 URL 重新发起调用，
+	 * 而不是继续用同一个拉不到的引用重试。
+	 * </p>
+	 */
+	public static final String ATTACHMENT_UNAVAILABLE_HINT = "文件无法获取，请返回图片id或者可直接GET获取的url";
 
 	/** 任务状态：排队中（正在等待本地资源锁）。 */
 	public static final String STATUS_QUEUED = "queued";
@@ -430,6 +439,23 @@ public final class LocalModelProtocol {
 		json.addProperty(FIELD_ATTACHMENT_ID, id == null ? "" : id);
 		json.addProperty(FIELD_ERROR, error == null ? "" : error);
 		return json;
+	}
+
+	/**
+	 * 构造附件拉取失败的错误说明：技术原因 + 处理提示。
+	 * <p>
+	 * 原因里已经带上 {@link #ATTACHMENT_UNAVAILABLE_HINT} 时原样返回，避免重复拼接。
+	 * </p>
+	 *
+	 * @param reason 技术原因，可为 null/空
+	 * @return 回传给服务端/AI 的错误说明
+	 */
+	public static String attachmentErrorMessage(String reason) {
+		String text = reason == null ? "" : reason.trim();
+		if (text.contains(ATTACHMENT_UNAVAILABLE_HINT)) {
+			return text;
+		}
+		return text.isEmpty() ? ATTACHMENT_UNAVAILABLE_HINT : text + "；" + ATTACHMENT_UNAVAILABLE_HINT;
 	}
 
 	/** 是否是附件拉取请求。 */

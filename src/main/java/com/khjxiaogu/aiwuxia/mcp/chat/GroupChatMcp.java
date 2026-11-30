@@ -58,7 +58,7 @@ public final class GroupChatMcp {
 						+ "公屏 agent 省略 group_id 即当前群；私聊 agent 必须指定自己有上下文权限的 group_id。")
 				.putParam("text", "要发送到群里的正文。", "正文")
 				.putOptionalParam("group_id", "目标群 id；公屏 agent 省略时用当前群。", "群 id")
-				.orderSensitive()
+				.orderSensitive().sessionOnly()
 				.tool((params, output, manager) -> {
 					JsonObject json = json(params);
 					String text = JsonConfig.getNonBlankString(json, "text");
@@ -92,7 +92,7 @@ public final class GroupChatMcp {
 				.putParam("question", "要问用户的问题。", "问题")
 				.putOptionalParam("options", "可选项，用 | 分隔；为空则只支持自由回复。", "选项")
 				.putOptionalParam("allow_free_text", "是否允许自由文字回复，true/false，默认 false。", "自由回复")
-				.async()
+				.async().sessionOnly()
 				.orderSensitive()
 				.tool((params, output, manager) -> {
 					JsonObject json = json(params);

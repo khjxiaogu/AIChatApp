@@ -33,7 +33,7 @@ import io.netty.buffer.ByteBuf;
  * <ul>
  *   <li>{@code /aichat/mcp}：MCP JSON-RPC 端点。POST 处理请求，GET/DELETE 按协议返回 405/200；</li>
  *   <li>{@code /aichat/mcp/token}、{@code /aichat/mcp/token/revoke}、{@code /aichat/mcp/token/delete}：令牌创建/列表/吊销/删除；</li>
- *   <li>{@code /aichat/mcp/usage}：消费记录查询；</li>
+ *   <li>{@code /aichat/mcp/usage}：消费记录查询；{@code /aichat/mcp/usage/charts}：按工具类型与按日的图表聚合；</li>
  *   <li>{@code /aichat/mcp/media?file_id=...}：MCP 生成内容的统一访问入口（图片、语音等）；</li>
  *   <li>{@code /aichat/mcp/status}、{@code /aichat/mcp/tools}：统计与工具列表；</li>
  *   <li>{@code /aichat/mcp/whoami}：用令牌自检（需要 Authorization）。</li>
@@ -121,7 +121,7 @@ public class McpServerEndpoint implements CallBack {
      * 创建 HTTP 端点，并指定是否开放令牌/用量管理接口。
      * <p>
      * {@code adminEnabled=false} 时只保留 MCP JSON-RPC 端点与 {@code /media}，不提供
-     * {@code /token}、{@code /usage}、{@code /status}、{@code /tools}、{@code /whoami}，
+     * {@code /token}、{@code /usage}、{@code /usage/charts}、{@code /status}、{@code /tools}、{@code /whoami}，
      * 适合 MultiAgent 这类“令牌只由 MCP 工具管理、不开放页面”的独立进程。
      * </p>
      *
@@ -393,6 +393,10 @@ public class McpServerEndpoint implements CallBack {
                 updateTokenState(request, response, true);
                 return;
             }
+            if ("/usage/charts".equals(path)) {
+                usageCharts(request, response);
+                return;
+            }
             if ("/usage".equals(path)) {
                 usage(request, response);
                 return;
@@ -619,6 +623,15 @@ public class McpServerEndpoint implements CallBack {
         JsonObject data = new JsonObject();
         data.add("records", records);
         data.addProperty("count", list.size());
+        data.add("statistics", store.statistics(uid));
+        writeJson(response, 200, success(data));
+    }
+
+    /** 查询消费图表聚合（按工具类型 + 按日；用户标识取自 URL 查询参数）。 */
+    private void usageCharts(Request request, Response response) {
+        String uid = requireUid(request);
+        Integer days = parseInt(query(request, "days"));
+        JsonObject data = store.usageCharts(uid, days == null ? 30 : days.intValue());
         data.add("statistics", store.statistics(uid));
         writeJson(response, 200, success(data));
     }

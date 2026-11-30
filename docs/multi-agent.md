@@ -142,7 +142,7 @@ MultiAgent 进程可以额外启动一个 MCP 服务端（与网页进程的 `/a
   `send_video`）不会暴露，避免绕过会话自己的发送通道。
 - 文档库 `doc_*` 和工单 `ticket_*` 不再是 `sessionOnly`，会出现在 MCP 工具列表里。
 - 内置 `mcp_echo`、`mcp_server_time`、`mcp_quota`、`mcp_task_result` 对所有令牌可见。
-- 不提供查看/编辑页面：`/token`、`/usage`、`/status`、`/tools`、`/whoami` 一律 404；
+- 不提供查看/编辑页面：`/token`、`/usage`、`/usage/charts`、`/status`、`/tools`、`/whoami` 一律 404；
   只保留 `/media` 用于把工具生成的图片/语音/视频换成可访问链接。
 - 令牌只由下面两个工具管理（公屏 agent 不注册，令牌只属于私聊用户）：
 
@@ -184,6 +184,12 @@ MultiAgent 进程可以额外启动一个 MCP 服务端（与网页进程的 `/a
 - 每条群消息的格式是 `<message senderName="..." senderId="..." id="...">正文</message>`：
   `senderId` 是发送者账号（NapCat 为 QQ 号，QQ 官方为群成员 `member_openid`），
   `id` 是消息 id；`group_history` 的结果同样带 `名字(账号)：内容`。
+- 群主/管理员发言时，`<message>` 会多带 `admin="true"`：NapCat 直接用消息里的 `sender.role`；
+  QQ 官方事件本身不带角色，会查询群成员信息接口的 `member_role` 并缓存到
+  `save/config/profile-cache.json`，同一成员后续消息直接读缓存。该接口目前是白名单能力
+  （无权限返回 `11253`），查不到时退回该群配置的 `adminId`。
+- 每轮提示词开头都会用文本重申 agent 所在群号（公屏 agent 是自己群；私聊 agent 是
+  `contextGroups` 里可发言的群），避免历史被截断后发错群。
 - 私人 agent 的提示词要求：除非必要，不要在私聊里查询群上下文。
 
 ## 公屏防抖
@@ -224,8 +230,9 @@ save/config/multi-prompts/
 - `users/<QQ>.txt`：该用户的专属设定，放称呼、身份、偏好等（**不需要再配 git 邮箱**）；文件存在时覆盖默认。
 - 会话可以用 `promptFile` 指向自己的提示词文件；没写时公屏用 `public.txt`，私聊用 `users/<userId>.txt`，再退回 `default.txt`。
 
-> 完整的 `common.txt + 角色/用户 prompt` 会在会话开始时写入一条 **系统消息**（持久化到历史），
-> 之后每轮用户提示词里只带一句「先分清公屏/私聊和不同用户身份」的短提醒，避免每轮重复大段设定。
+> 完整的 `common.txt + 角色/用户 prompt` **不写入持久化历史**：每次构造 AI 请求时，由
+> `AIRequest` 把它放在请求历史最开头的一条系统消息里；这样提示词文件改了会在下一轮立即生效，
+> 也不会出现历史里旧系统消息无法替换的问题。每轮用户提示词里只带一句「先分清公屏/私聊和不同用户身份」的短提醒。
 
 > 默认**不会**因为存在 `save/config/multi.json` 就自动开启，需要显式指定：
 > `-Dmulti_agent=true` 或命令行 `--multi-agent`，并且配置里 `"enabled": true`。

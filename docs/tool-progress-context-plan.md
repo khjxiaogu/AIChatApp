@@ -1,9 +1,9 @@
-# 工具调用进度去 ThreadLocal 方案（ToolInvocation）
+# 工具调用进度去 ThreadLocal 方案（ToolJob）
 
-> 状态：**方案稿**，本次未改动任何源码。
+> 状态：**已落地**（采用方案 C：`ToolJob`）。实现记录见文末 §12。
 > 目标：去掉 [`ToolProgressContext`](../src/main/java/com/khjxiaogu/aiwuxia/utils/ToolProgressContext.java:17) 的 `ThreadLocal`，
 > 改成"每次工具调用一个显式对象"，由它同时承载**状态指示器**与**任务身份**。
-> 结论：**可行**，且顺带修掉三个现存的进度丢失问题。两条落地路线：**方案 C（工具返回 `ToolJob`，约 12 个文件）** 与 **方案 A（`Tool` 加第 4 参，约 30 个文件）**，推荐 C，见 §10。
+> 结论：**可行**，已顺带修掉三个现存的进度丢失问题（同步 Qwen 本地生图、H3/Qwen 异步任务、转后台任务后的进度）。
 
 ---
 
@@ -518,7 +518,7 @@ static class Job<T> extends CompletableFuture<T> {
 | `utils/ToolProgressContext.java` | **删除**（`ToolProgress` 保留为事件载荷） |
 | `mcp/H3VideoMcp.java` | 3 个工具包 `ToolJob.supply`；3 处 `send` 传 job |
 | `mcp/QwenLocalModelMcp.java` | 2 个工具包 `ToolJob.supply`；`generate` 传 job |
-| `mcp/SDXLMcp.java` | `Channel` 加 sink 参数；5 个工具包 job；2 个通道实现传 sink |
+| `mcp/SDXLMcp.java` | `Channel` 加 sink 参数；4 个调用通道的工具用 `ToolJob.supplyFuture`（`search_character` 不变）；2 个通道实现传 sink |
 | `mcp/server/McpUrlAttachmentTool.java` | 仅异步分支加代理 job（约 10 行） |
 | 阶段 3 | `ToolTask` 持有 job；`ToolCallManager.submitTask(..., job)`；`PainterSession.taskFrame` 加 `progress/eta` |
 | **不改** | 53 处工具/适配器 lambda（49 处 `.tool(...)` + 4 处 `ToolData` 适配器）、`TextTool`、22 处 `toolText(...)`、MCP 协议、`tool_status` 帧与前端、`LocalModelCodec` |
@@ -541,9 +541,45 @@ static class Job<T> extends CompletableFuture<T> {
 
 ---
 
-## 11. 待确认
+## 11. 待确认（已定）
 
-1. **走方案 C（`ToolJob`，推荐）还是方案 A（4 参 `Tool`）？** C 的核心分歧点是"能否接受让 `ToolJob` 继承 `CompletableFuture`"；能接受就 C，否则 A。
-2. **能否接受 `ToolJob` 要求 Java 9 API（`newIncompleteFuture`）？** 项目 pom 已是 source/target 9、且在用 `List.of`，我判断可以；若要求 Java 8 源码兼容则退回 A。
-3. **语音/SVS 工具要不要进度？** 要的话多改 `SvsMcp`/`MusicMcp`/`LocalVoiceMcp`/`LocalVoiceApi` 四处；不要就保持现状（无声丢失）。
-4. **阶段 3（后台任务帧带 progress/eta）是否这次一起做？** 建议一起做——"状态指示器 + 任务本身"在同一对象上，正是你最初描述的目标。
+1. **走方案 C（`ToolJob`）**：已采用（见 §12）。
+2. **Java 9 API**：已采用（`newIncompleteFuture`，项目本身 target 9）。
+3. **语音/SVS 进度**：本次未接（`LocalVoiceMcp`/`SvsMcp`/`MusicMcp` 传 null），需要时按 `ToolJob.supply` + `send(..., sink)` 同样接。
+4. **阶段 3（任务帧进度）**：已一起做（`ToolTask` 持有 job，`ToolTaskListener.onToolTaskProgress`，绘画页任务帧带 `progress/eta/stage`）。
+
+---
+
+## 12. 实现记录（2026-11-27）
+
+已按方案 C 落地，编译通过（`C:\maven\bin\mvn -DskipTests compile` → BUILD SUCCESS）。
+
+**变更文件**
+
+| 文件 | 内容 |
+|---|---|
+| `llm/ToolJob.java` | **新增**。`extends CompletableFuture<T>`，实现 `Consumer<ToolProgress>`；`create/supply/supplyFuture/completed/of`；订阅+回放；覆盖 `newIncompleteFuture/complete/completeExceptionally/cancel` |
+| `llm/Tool.java` | javadoc 说明"需要进度时返回 ToolJob，且必须先返回后干活" |
+| `llm/toolcall/ToolCallContext.java` | 删除 `ToolProgressContext.callWith`；`start()` 里 `instanceof ToolJob` 订阅并回放；`Execution` 记 job；`submitAsyncNow` 把 job 传给任务 |
+| `llm/toolcall/ToolTask.java` | 持有 `ToolJob<?>` 并提供 `getJob()` |
+| `llm/toolcall/ToolCallManager.java` | 新增 5 参 `submitTask(..., ToolJob<?>)`，旧重载委托传 null |
+| `state/session/PainterSession.java` | 任务帧（created/running）附带 `progress`/`eta`/`stage` |
+| `modelproxy/LocalModel.java` / `LocalModelHandshaker.java` | `require/send` 增加 `Consumer<ToolProgress> sink` 重载；删除读取 ThreadLocal 的代码 |
+| `mcp/H3VideoMcp.java` | 3 个工具改为 `ToolJob.supply(work)`；`generate/generateFoley/extractFrame` 增加 sink 参数并传给 `send` |
+| `mcp/QwenLocalModelMcp.java` | 2 个工具改为 `ToolJob.supply`；`generate` 增加 sink 参数 |
+| `mcp/SDXLMcp.java` | `Channel.send(call, sink)`；`image_interrogate` + 3 个生成工具用 `ToolJob.supplyFuture`；`generate` 增加 sink 参数 |
+| `mcp/server/McpUrlAttachmentTool.java` | 异步分支用代理 job 转发内层工具进度 |
+| `utils/ToolProgressContext.java` | **删除** |
+
+**行为变化**
+
+- 同步 Qwen 本地生图 / H3 视频 / SDXL（远程通道）现在会在工具行显示排队、执行、百分比；
+- 异步工具转后台后，绘画页任务帧可以带 `progress`/`eta`/`stage`；
+- MCP 直调、多媒体 API、`H3VideoAgentRunner` 仍无进度（没有订阅方），行为不变；
+- 语音 / SVS（`LocalVoiceMcp` / `SvsMcp` / `MusicMcp`）暂不展示进度（未传 sink），需要时按同样方式接入。
+
+**验证**
+
+- `C:\maven\bin\mvn -DskipTests compile` → `BUILD SUCCESS`（367 个源文件）；
+- `grep ToolProgressContext src/` → 0 命中（文件已删除）；
+- `ToolJob` 的 `newIncompleteFuture` 传播性已用独立 Java 小程序在 JDK 21 / `--release 9` 验证（§10.4）。

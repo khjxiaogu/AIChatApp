@@ -5,14 +5,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
+import java.util.function.Consumer;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
@@ -27,6 +27,7 @@ import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
 import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
+import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 import com.khjxiaogu.aiwuxia.vision.FoleyVideoUsage;
 import com.khjxiaogu.aiwuxia.vision.H3VideoApi;
 import com.khjxiaogu.aiwuxia.vision.H3VideoUsage;
@@ -37,7 +38,7 @@ import com.khjxiaogu.aiwuxia.vision.H3VideoUsage;
  * 提供两种生成模式和一个视频截帧工具，共用同一套“提示词/参考图/参考视频/比例/时长”输入：
  * </p>
  * <ul>
- *   <li>{@link Mode#H3}：{@code h3_gen_video}，int8 主模型，视频制作，8 步，默认 5 秒（1~15）；</li>
+ *   <li>{@link Mode#H3}：{@code h3_gen_video}，int8 主模型，视频制作，8 步，默认 5 秒（1~10）；</li>
  *   <li>{@link Mode#NVFP4}：{@code h3_gen_anim}，NVFP4 主模型，简单动图，6 步，默认 3 秒（1~8）；</li>
  *   <li>{@code video_extract_frame}：从视频截取任意一帧（0 首帧、-1 末帧）。</li>
  * </ul>
@@ -64,7 +65,7 @@ public class H3VideoMcp implements ToolProvider {
 	public static final String TOOL_FRAME = "video_extract_frame";
 	/** 视频配音（Foley）工具名。 */
 	public static final String TOOL_FOLEY = "video_foley";
-	/** 单次生成最长等待时间（分钟）：15 秒视频在 16GB 卡上可能跑十几分钟。 */
+	/** 单次生成最长等待时间（分钟）：10 秒视频在 16GB 卡上可能跑十几分钟。 */
 	private static final long GENERATE_TIMEOUT_MINUTES = 90L;
 	/** 参考图上限：1 张首帧，或首帧 + 尾帧。 */
 	private static final int MAX_REFERENCE_IMAGES = 2;
@@ -80,8 +81,8 @@ public class H3VideoMcp implements ToolProvider {
 	 * 视频生成模式。
 	 */
 	public enum Mode {
-		/** H3 视频制作：int8 主模型，8 步，默认 5 秒，最长 15 秒。 */
-		H3(TOOL_GENERATE, "H3 视频制作", H3VideoApi.ModelTier.INT8, 5d, 1d, 15d),
+		/** H3 视频制作：int8 主模型，8 步，默认 5 秒，最长 10 秒。 */
+		H3(TOOL_GENERATE, "H3 视频制作", H3VideoApi.ModelTier.INT8, 5d, 1d, 10d),
 		/** NVFP4 简单动图：NVFP4 主模型，6 步，默认 3 秒，最长 8 秒，画布宽高为基础尺寸的 1.5 倍。 */
 		NVFP4(TOOL_ANIM, "NVFP4 简单动图", H3VideoApi.ModelTier.NVFP4, 3d, 1d, 8d);
 
@@ -213,7 +214,7 @@ public class H3VideoMcp implements ToolProvider {
 						"视频时长（秒），" + durationHint + "；代码会向上吸附到 H3 的 17k+5 帧格。", "时长（秒）")
 				.presenter(ToolCallPresenter.ofArgument(effectiveMode.displayName(), "prompt"))
 				.tool((data, output, manager) -> {
-					Supplier<ToolResult> work = () -> {
+					ToolJob.Body work = job -> {
 						try {
 							JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 							String prompt = JsonConfig.getNonBlankString(jo, "prompt", "");
@@ -311,7 +312,7 @@ public class H3VideoMcp implements ToolProvider {
 									H3VideoApi.snapFrames(seconds), H3VideoApi.randomSeed(), seconds, firstFrame,
 									lastFrame, firstVideo, lastVideo, null, 0, 0, 0, 0, 0, 0d, 0d);
 							List<H3VideoApi.VideoResult> videos = generate(
-									LocalModelCall.h3(reqid, params, attachments));
+									LocalModelCall.h3(reqid, params, attachments), job);
 							ToolResult result = uploadResults(tos, videos, output, effectiveMode);
 							if (result.isSuccess() && output != null) {
 								// 成功后按估算算力时长计入配额：每 1 小时 1,000,000 配额
@@ -324,8 +325,7 @@ public class H3VideoMcp implements ToolProvider {
 							return ToolResult.failure("H3 视频生成失败：" + failureMessage(ex));
 						}
 					};
-					return async ? CompletableFuture.supplyAsync(work)
-							: CompletableFuture.completedFuture(work.get());
+					return ToolJob.supply(work);
 				});
 		if (async) {
 			builder.async();
@@ -458,7 +458,7 @@ public class H3VideoMcp implements ToolProvider {
 						"长度（秒）")
 				.presenter(ToolCallPresenter.ofArgument("视频配音", "prompt"))
 				.tool((data, output, manager) -> {
-					Supplier<ToolResult> work = () -> {
+					ToolJob.Body work = job -> {
 						try {
 							JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 							String videoId = JsonConfig.getNonBlankString(jo, "video", "");
@@ -499,7 +499,8 @@ public class H3VideoMcp implements ToolProvider {
 									start, length);
 							// 只调用一次 foley；时长由部署端从 foley 图的 PreviewAny(10) 节点读出，
 							// 随结果格式带回，不再额外提交 video_duration 探测任务
-							FoleyGeneration generated = generateFoley(LocalModelCall.h3(reqid, params, attachments));
+							FoleyGeneration generated = generateFoley(LocalModelCall.h3(reqid, params, attachments),
+									job);
 							byte[] result = generated.data;
 							double duration = generated.duration > 0d ? generated.duration
 									: 10d;
@@ -516,8 +517,7 @@ public class H3VideoMcp implements ToolProvider {
 							return ToolResult.failure("视频配音失败：" + failureMessage(ex));
 						}
 					};
-					return async ? CompletableFuture.supplyAsync(work)
-							: CompletableFuture.completedFuture(work.get());
+					return ToolJob.supply(work);
 				});
 		if (async) {
 			builder.async();
@@ -526,9 +526,10 @@ public class H3VideoMcp implements ToolProvider {
 	}
 
 	/** 通过本地模型通道执行 Foley 配音，并带回部署端从时长节点读出的时长。 */
-	static FoleyGeneration generateFoley(LocalModelCall<H3Params> call) throws Exception {
+	static FoleyGeneration generateFoley(LocalModelCall<H3Params> call, Consumer<ToolProgress> sink)
+			throws Exception {
 		long timeoutMillis = TimeUnit.MINUTES.toMillis(60);
-		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis).get(61, TimeUnit.MINUTES);
+		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink).get(61, TimeUnit.MINUTES);
 		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
 			throw new IllegalStateException("本地模型没有返回配音视频");
 		}
@@ -574,7 +575,7 @@ public class H3VideoMcp implements ToolProvider {
 				.putOptionalParam("frame", "帧号，默认 0（首帧）；-1 末帧，-2 倒数第二帧", "帧号")
 				.presenter(ToolCallPresenter.ofArgument("视频截帧", "video"))
 				.tool((data, output, manager) -> {
-					Supplier<ToolResult> work = () -> {
+					ToolJob.Body work = job -> {
 						try {
 							JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 							String videoId = JsonConfig.getNonBlankString(jo, "video", "");
@@ -594,7 +595,7 @@ public class H3VideoMcp implements ToolProvider {
 							}
 							H3Params params = new H3Params("extract_frame", "", "", "", 0, false, 0, 0, 0, 0L, 0d,
 									null, null, null, null, videoRef.id, frame, 0, 0, 0, 0, 0d, 0d);
-							byte[] imageBytes = extractFrame(LocalModelCall.h3(reqid, params, attachments));
+							byte[] imageBytes = extractFrame(LocalModelCall.h3(reqid, params, attachments), job);
 							String imageId = tos.uploadIfNotExists(imageBytes, ".png",
 									output == null ? null : output::addUsage);
 							return ToolResult.of("视频帧已截取，图片id为：" + imageId + "。",
@@ -605,8 +606,7 @@ public class H3VideoMcp implements ToolProvider {
 							return ToolResult.failure("视频截帧失败：" + failureMessage(ex));
 						}
 					};
-					return async ? CompletableFuture.supplyAsync(work)
-							: CompletableFuture.completedFuture(work.get());
+					return ToolJob.supply(work);
 				});
 		if (async) {
 			builder.async();
@@ -621,9 +621,9 @@ public class H3VideoMcp implements ToolProvider {
 	 * @return png 字节
 	 * @throws Exception 本地模型离线、超时或截帧失败
 	 */
-	static byte[] extractFrame(LocalModelCall<H3Params> call) throws Exception {
+	static byte[] extractFrame(LocalModelCall<H3Params> call, Consumer<ToolProgress> sink) throws Exception {
 		long timeoutMillis = TimeUnit.MINUTES.toMillis(30);
-		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis).get(31, TimeUnit.MINUTES);
+		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink).get(31, TimeUnit.MINUTES);
 		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
 			throw new IllegalStateException("本地 H3 模型没有返回视频帧");
 		}
@@ -737,10 +737,11 @@ public class H3VideoMcp implements ToolProvider {
 	 * @return 生成的视频
 	 * @throws Exception 本地模型离线、超时或生成失败
 	 */
-	static List<H3VideoApi.VideoResult> generate(LocalModelCall<H3Params> call) throws Exception {
+	static List<H3VideoApi.VideoResult> generate(LocalModelCall<H3Params> call, Consumer<ToolProgress> sink)
+			throws Exception {
 		long timeoutMillis = TimeUnit.MINUTES.toMillis(GENERATE_TIMEOUT_MINUTES);
 		// 本地模型通道内部按 timeoutMillis 等待，这里多留一分钟给回传与解码
-		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis)
+		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink)
 				.get(GENERATE_TIMEOUT_MINUTES + 1, TimeUnit.MINUTES);
 		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
 			throw new IllegalStateException("本地 H3 模型没有返回视频");

@@ -61,7 +61,6 @@ import com.khjxiaogu.aiwuxia.modelproxy.protocol.LocalModelProtocol;
 import com.khjxiaogu.aiwuxia.modelproxy.protocol.LocalModelProtocol.FileChunk;
 import com.khjxiaogu.aiwuxia.utils.TextCounter;
 import com.khjxiaogu.aiwuxia.utils.ToolProgress;
-import com.khjxiaogu.aiwuxia.utils.ToolProgressContext;
 import com.khjxiaogu.aiwuxia.voice.LocalVoiceUsage;
 import com.khjxiaogu.webserver.web.lowlayer.WebsocketEvents;
 
@@ -205,8 +204,9 @@ public class LocalModelHandshaker implements WebsocketEvents {
     /**
      * 请求 ID → 进度接收方（工具调用状态）。
      * <p>
-     * 工具线程调用 {@code LocalModel.require(...)} 时，从 {@link ToolProgressContext} 取到当前
-     * 工具调用的 sink 并登记在这里；连接器上报的 queued/running/进度/预计时间会转给它。
+     * 工具调用把自己的 job 作为 {@code sink} 参数传给 {@code require/send}；连接器上报的
+     * queued/running/进度/预计时间会转给它。没有传 sink 的调用（语音合成等非工具路径）
+     * 只是不展示进度，不影响任务本身。
      * </p>
      */
     private final Map<String, Consumer<ToolProgress>> progressListeners = new ConcurrentHashMap<>();
@@ -585,13 +585,15 @@ public class LocalModelHandshaker implements WebsocketEvents {
             System.err.println("[LocalModelDeploy] 拒绝跨连接的附件拉取：reqid=" + reqid + " id=" + id
                     + " 来源=" + describeChannel(conn));
             conn.writeAndFlush(new TextWebSocketFrame(LocalModelProtocol
-                    .attachmentError(reqid, id, "attachment not available for this connection").toString()));
+                    .attachmentError(reqid, id, LocalModelProtocol.attachmentErrorMessage("附件不可在当前连接拉取"))
+                    .toString()));
             return;
         }
         byte[] data = LocalModelAttachments.shared().read(reqid, id);
         if (data == null || data.length == 0) {
-            conn.writeAndFlush(new TextWebSocketFrame(
-                    LocalModelProtocol.attachmentError(reqid, id, "attachment not found").toString()));
+            conn.writeAndFlush(new TextWebSocketFrame(LocalModelProtocol
+                    .attachmentError(reqid, id, LocalModelProtocol.attachmentErrorMessage("附件不存在或已过期"))
+                    .toString()));
             return;
         }
         int total = LocalModelProtocol.fileChunkCount(data.length, LocalModelProtocol.DEFAULT_FILE_CHUNK_SIZE);
@@ -1347,6 +1349,8 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * <p>
      * 取用顺序与 {@link #require(String, ModelType, String, JsonObject)} 相同。视频生成等长任务
      * 需要显式放大 {@code timeoutMs}，否则会在默认上限到达时把仍在生成的请求判为超时。
+     * 本重载不展示进度，工具调用请使用
+     * {@link #require(String, ModelType, String, JsonObject, long, Consumer)}。
      * </p>
      *
      * @param uid       用户标识，可为 null 或空（只使用共享连接池）
@@ -1358,6 +1362,26 @@ public class LocalModelHandshaker implements WebsocketEvents {
      */
     public CompletableFuture<ModelGenerationResult> require(String uid, ModelType modelType, String reqid,
             JsonObject request, long timeoutMs) {
+        return require(uid, modelType, reqid, request, timeoutMs, null);
+    }
+
+    /**
+     * 通用模型请求方法，并把排队/执行进度转给指定的接收方。
+     * <p>
+     * 工具调用传入自己的 {@link com.khjxiaogu.aiwuxia.llm.ToolJob}（实现了 {@link Consumer}），
+     * 服务器与连接器两侧的状态就会实时反映到工具调用的状态事件上。
+     * </p>
+     *
+     * @param uid       用户标识，可为 null 或空（只使用共享连接池）
+     * @param modelType 请求的模型类型
+     * @param reqid     请求唯一 ID
+     * @param request   完整的请求 JSON 对象
+     * @param timeoutMs 等待本地模型回传的上限（毫秒），非正数时使用默认值
+     * @param sink      进度接收方，可为 null（不展示进度）
+     * @return 包含响应数据的 {@link CompletableFuture}
+     */
+    public CompletableFuture<ModelGenerationResult> require(String uid, ModelType modelType, String reqid,
+            JsonObject request, long timeoutMs, Consumer<ToolProgress> sink) {
         final String targetUser = uid == null || uid.isEmpty() ? null : uid;
         final long waitMillis = timeoutMs > 0 ? timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;
         if (!hasOnlineService(targetUser, modelType)) {
@@ -1370,9 +1394,9 @@ public class LocalModelHandshaker implements WebsocketEvents {
         if (!request.has("type")) {
             request.addProperty("type", modelType.toString());
         }
-        // 工具线程调用 require 时绑定了当前工具调用的进度接收方；每次真正下发请求前登记，
-        // 失败重试时由 finally 清掉、下一轮重新登记
-        final Consumer<ToolProgress> toolSink = ToolProgressContext.current();
+        // 工具调用把自己的 job 传了进来；每次真正下发请求前登记，失败重试时由 finally 清掉、
+        // 下一轮重新登记
+        final Consumer<ToolProgress> toolSink = sink;
         if (toolSink != null) {
             // 连接池/资源锁的等待发生在服务器和连接器两侧：先亮“排队中”，
             // 连接器随后会用 queued/running 覆盖成更准确的状态
@@ -1489,7 +1513,20 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * @return 结果
      */
     public CompletableFuture<ModelGenerationResult> send(String uid, LocalModelCall<?> call) {
-        return send(uid, call, DEFAULT_REQUEST_TIMEOUT_MS);
+        return send(uid, call, DEFAULT_REQUEST_TIMEOUT_MS, null);
+    }
+
+    /**
+     * 发送一次统一信封调用，并把进度转给指定接收方。
+     *
+     * @param uid  用户标识，可为 null
+     * @param call 调用
+     * @param sink 进度接收方（通常是工具调用的 {@code ToolJob}），可为 null
+     * @return 结果
+     */
+    public CompletableFuture<ModelGenerationResult> send(String uid, LocalModelCall<?> call,
+            Consumer<ToolProgress> sink) {
+        return send(uid, call, DEFAULT_REQUEST_TIMEOUT_MS, sink);
     }
 
     /**
@@ -1501,6 +1538,20 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * @return 结果
      */
     public CompletableFuture<ModelGenerationResult> send(String uid, LocalModelCall<?> call, long timeoutMs) {
+        return send(uid, call, timeoutMs, null);
+    }
+
+    /**
+     * 发送一次统一信封调用，指定等待上限，并把进度转给指定接收方。
+     *
+     * @param uid       用户标识，可为 null
+     * @param call      调用
+     * @param timeoutMs 等待上限（毫秒），非正数使用默认值
+     * @param sink      进度接收方（通常是工具调用的 {@code ToolJob}），可为 null
+     * @return 结果
+     */
+    public CompletableFuture<ModelGenerationResult> send(String uid, LocalModelCall<?> call, long timeoutMs,
+            Consumer<ToolProgress> sink) {
         if (call == null || call.type == null) {
             return CompletableFuture.failedFuture(new IOException("本地模型调用缺少类型"));
         }
@@ -1510,7 +1561,7 @@ public class LocalModelHandshaker implements WebsocketEvents {
         } catch (RuntimeException ex) {
             return CompletableFuture.failedFuture(ex);
         }
-        return require(uid, call.type, call.reqid, request, timeoutMs)
+        return require(uid, call.type, call.reqid, request, timeoutMs, sink)
                 .whenComplete((result, error) -> LocalModelAttachments.shared().release(call.reqid));
     }
 
@@ -1558,7 +1609,21 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * @return 包含合成音频数据的 {@link CompletableFuture}
      */
     public CompletableFuture<ModelGenerationResult> requireSvs(String reqid, String url, SvsOptions options) {
-        return requireSvs(reqid, url, null, options);
+        return requireSvs(reqid, url, options, null);
+    }
+
+    /**
+     * 请求 SVS（歌声合成）音频数据，不带输出名，并接收进度。
+     *
+     * @param reqid   请求唯一 ID
+     * @param url     音源地址（待转换/演唱的歌曲）
+     * @param options SVS 参数，见 {@link SvsOptions}
+     * @param sink    进度接收方，可为 null
+     * @return 包含合成音频数据的 {@link CompletableFuture}
+     */
+    public CompletableFuture<ModelGenerationResult> requireSvs(String reqid, String url, SvsOptions options,
+            Consumer<ToolProgress> sink) {
+        return requireSvs(reqid, url, null, options, sink);
     }
 
     /**
@@ -1571,10 +1636,25 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * @return 包含合成音频数据的 {@link CompletableFuture}
      */
     public CompletableFuture<ModelGenerationResult> requireSvs(String reqid, String url, String name, SvsOptions options) {
+        return requireSvs(reqid, url, name, options, null);
+    }
+
+    /**
+     * 请求 SVS（歌声合成）音频数据，并把排队/执行进度转给指定接收方。
+     *
+     * @param reqid   请求唯一 ID
+     * @param url     音源地址（待转换/演唱的歌曲），不可为空
+     * @param name    音源名称，可为 null（为空时不写入请求）
+     * @param options SVS 参数，见 {@link SvsOptions}
+     * @param sink    进度接收方（通常是工具调用的 {@code ToolJob}），可为 null
+     * @return 包含合成音频数据的 {@link CompletableFuture}
+     */
+    public CompletableFuture<ModelGenerationResult> requireSvs(String reqid, String url, String name, SvsOptions options,
+            Consumer<ToolProgress> sink) {
         try {
             SvsParams params = new SvsParams(url, name, options);
             params.validate();
-            return send(null, LocalModelCall.svs(reqid, params), DEFAULT_REQUEST_TIMEOUT_MS);
+            return send(null, LocalModelCall.svs(reqid, params), DEFAULT_REQUEST_TIMEOUT_MS, sink);
         } catch (LocalModelApiException ex) {
             return CompletableFuture.failedFuture(ex);
         }

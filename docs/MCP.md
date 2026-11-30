@@ -101,6 +101,10 @@ MCP 服务端由 `AIChatService#mcp` 转发到 `/aichat/mcp`（不再在 `AIServ
   `mcp_task_result`（参数 `task_id`）查询结果；任务保留 30 分钟，单次查询最多等待 20 秒。
   任务完成时立即结算内部用量，查询只读取结果，因此并发查询不会重复扣费。
   如果本地模型服务不在线、异步工具立即返回失败，则不会创建任务，直接返回失败并免基础调用费。
+- 20 秒自动转异步：**所有**工具（不只 `async()` 工具）的 `tools/call` 最多等待 20 秒（从收到请求
+  开始计）；到时仍未完成就立即转为异步任务、返回 `task_id`，工具在后台继续执行，
+  结果与内部用量在任务真正完成时才结算，之后用 `mcp_task_result` 查询。
+  内置的 `mcp_task_result` 查询本身不参与自动转异步，避免把一次查询再转成任务。
 
 ### 2.3 注册要暴露的工具
 
@@ -207,6 +211,7 @@ mcp_tool_call_log(id, token_id, uid, tool, cost, call_cost, usage_cost,
 | `POST` | `/aichat/mcp/token/revoke?uid=` | 停用令牌，请求体 `{id}` |
 | `POST` | `/aichat/mcp/token/delete?uid=` | 删除令牌及其调用记录，请求体 `{id}` |
 | `GET` | `/aichat/mcp/usage?uid=&tokenId=&limit=` | 消费记录 + 汇总统计 |
+| `GET` | `/aichat/mcp/usage/charts?uid=&days=` | 消费图表聚合：按工具类型 + 按日（默认最近 30 天，最多 365 天） |
 | `GET` | `/aichat/mcp/status` | 统计信息 |
 | `GET` | `/aichat/mcp/tools?uid=` | 当前暴露的工具列表 |
 | `GET` | `/aichat/mcp/media?file_id=` | MCP 生成内容的统一访问入口（图片、语音等） |
@@ -326,7 +331,7 @@ http://127.0.0.1:8999/aichat/mcptoken
 - 令牌存在 `save/multi/mcp.db`，使用免费模式，不读写网页的 `user_paid_balance`、
   `paid_usage_record` 等计费表。
 - 只通过 MCP 工具 `mcp_token_create` / `mcp_token_delete` 管理令牌，**不提供管理页面**：
-  `/token`、`/usage`、`/status`、`/tools`、`/whoami` 一律 404，只保留 `/media`。
+  `/token`、`/usage`、`/usage/charts`、`/status`、`/tools`、`/whoami` 一律 404，只保留 `/media`。
 - 详细配置和客户端示例见 [multi-agent.md](multi-agent.md) 的「MCP 服务端」。
 
 ### 2.8 角色设定工具

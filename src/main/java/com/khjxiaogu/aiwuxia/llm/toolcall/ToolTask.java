@@ -2,6 +2,7 @@ package com.khjxiaogu.aiwuxia.llm.toolcall;
 
 import java.util.concurrent.CompletableFuture;
 
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 
 /**
@@ -24,18 +25,21 @@ public final class ToolTask {
 	private final ToolCallDisplay display;
 	private final long createdAt;
 	private final CompletableFuture<ToolResult> future;
+	/** 工具返回的 job；没有时为 null。任务帧用它显示进度。 */
+	private final ToolJob<?> job;
 	private volatile State state = State.RUNNING;
 	private volatile ToolResult result;
 	private volatile Throwable error;
 	private volatile long completedAt;
 
 	ToolTask(String id, String toolName, String toolCallId, ToolCallDisplay display,
-			CompletableFuture<ToolResult> future) {
+			CompletableFuture<ToolResult> future, ToolJob<?> job) {
 		this.id = id;
 		this.toolName = toolName;
 		this.toolCallId = toolCallId;
 		this.display = display == null ? ToolCallDisplay.EMPTY : display;
 		this.future = future;
+		this.job = job;
 		this.createdAt = System.currentTimeMillis();
 	}
 
@@ -87,6 +91,15 @@ public final class ToolTask {
 	/** 底层 future。 */
 	public CompletableFuture<ToolResult> getFuture() {
 		return future;
+	}
+
+	/**
+	 * 工具返回的 job，可用于读取最近一次上报的进度；工具没有返回 job 时为 null。
+	 *
+	 * @return job 或 null
+	 */
+	public ToolJob<?> getJob() {
+		return job;
 	}
 
 	/** 是否仍在执行。 */

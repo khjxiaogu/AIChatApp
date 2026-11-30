@@ -255,6 +255,21 @@ public interface ChatAdapter {
 	}
 
 	/**
+	 * 查询群成员角色：{@code owner}（群主）/ {@code admin}（管理员）/ {@code member}（普通成员）。
+	 * <p>
+	 * 可选能力：协议不支持或查不到时以 {@code null} 完成，不要抛异常。实现应自行缓存结果，
+	 * 避免每次消息都发起网络请求。
+	 * </p>
+	 *
+	 * @param groupId  群 id
+	 * @param memberId 群成员 id
+	 * @return 角色 future
+	 */
+	default CompletableFuture<String> getGroupMemberRole(String groupId, String memberId) {
+		return CompletableFuture.completedFuture(null);
+	}
+
+	/**
 	 * 查询用户显示名：{@code groupId} 非空时优先群内显示名，再退回全局昵称。
 	 *
 	 * @param userId  用户 id

@@ -116,7 +116,7 @@ public class AgentPingMcp implements ToolProvider {
 	@Override
 	public Collection<ToolData> getTools() {
 		List<ToolData> tools = new ArrayList<>(2);
-		tools.add(new ToolData.Builder("online_character", "获取现在在本群在线的角色。")
+		tools.add(new ToolData.Builder("online_character", "获取现在在本群在线的角色。").sessionOnly()
 				.tool((data) -> {
 					StringBuilder ret = new StringBuilder();
 					synchronized (AGENTS) {
@@ -135,7 +135,7 @@ public class AgentPingMcp implements ToolProvider {
 		tools.add(new ToolData.Builder("ping_character", "呼叫本群的其他角色。")
 				.putParam("character", "角色全名，要与online_character里的一致。", "角色")
 				.putParam("message", "给对应角色发送的信息，包含呼叫原因等内容。", "消息")
-				.orderSensitive()
+				.orderSensitive().sessionOnly()
 				.tool((data) -> {
 					JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 					String chara = jo.get("character").getAsString().trim();

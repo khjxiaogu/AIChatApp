@@ -4,6 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI智能体主页</title>
+  <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
+  <script src="theme.js"></script>
   <!-- 引入 Vue 2 (完整版，支持 template) -->
     <script src="vue.js"></script>
   <style>
@@ -37,6 +39,32 @@
       margin: 0 0 12px 8px;
       border-left: 6px solid #f97316;
       padding-left: 20px;
+    }
+    .page-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin: 0 8px 12px 8px;
+    }
+    .page-head .page-title {
+      margin: 0;
+    }
+    .theme-toggle {
+      flex: none;
+      padding: 6px 14px;
+      border: 1px solid #f97316;
+      border-radius: 999px;
+      background: transparent;
+      color: #f97316;
+      font-size: 13px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .theme-toggle:hover {
+      background: rgba(249, 115, 22, 0.1);
     }
     .category {
       position: relative;
@@ -96,7 +124,7 @@
       object-fit: contain;
       border-radius: 16px;
       margin-bottom: 4px;
-      background: #f8fafc;
+      background: #ffffff;
       padding: 6px;
     }
 
@@ -222,6 +250,67 @@
     body.modal-open {
       overflow: hidden;
     }
+
+    /* ===== 黑夜模式：与对话/绘画页共用 aiwuxia_theme ===== */
+    html:not(.day-mode) body {
+      background: #10141a;
+      color: #dfe6ef;
+    }
+    html:not(.day-mode) .menu-page {
+      background-color: #1b212a;
+      box-shadow: 0 20px 35px -8px rgba(0, 0, 0, 0.5);
+    }
+    html:not(.day-mode) h2.page-title {
+      color: #e6edf6;
+      border-left-color: #fb923c;
+    }
+    html:not(.day-mode) .theme-toggle {
+      border-color: #fb923c;
+      color: #fb923c;
+    }
+    html:not(.day-mode) .theme-toggle:hover {
+      background: rgba(251, 146, 60, 0.12);
+    }
+    html:not(.day-mode) .category {
+      background: #1b212a;
+      border-color: #2b333e;
+    }
+    html:not(.day-mode) .category-title {
+      background-color: #1b212a;
+      color: #e6edf6;
+      border-color: #2b333e;
+      box-shadow: none;
+    }
+    html:not(.day-mode) .menu-item {
+      background: #232b35;
+      box-shadow: 0 8px 18px -8px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.02) inset;
+    }
+    html:not(.day-mode) .menu-item:hover {
+      box-shadow: 0 18px 25px -12px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+    }
+    html:not(.day-mode) .menu-item .item-label {
+      background: transparent;
+      color: #dfe6ef;
+    }
+    html:not(.day-mode) .modal-container {
+      background: #1b212a;
+    }
+    html:not(.day-mode) .modal-title {
+      color: #e6edf6;
+      border-bottom-color: #2b333e;
+    }
+    html:not(.day-mode) .modal-content {
+      background: #232b35;
+      border-color: #2b333e;
+      color: #c2ccd9;
+    }
+    html:not(.day-mode) .modal-btn.reject {
+      background: #2b333e;
+      color: #dfe6ef;
+    }
+    html:not(.day-mode) .modal-btn.reject:hover {
+      background: #33404e;
+    }
   </style>
 </head>
 <body>
@@ -237,7 +326,11 @@
       el: '#app',
       template: `
         <div class="menu-page">
-          <h2 class="page-title">AI智能体列表</h2>
+          <div class="page-head">
+            <h2 class="page-title">AI智能体列表</h2>
+            <button class="theme-toggle" type="button" @click="toggleTheme"
+                    :aria-pressed="isDay ? 'true' : 'false'">{{ isDay ? '☀️ 白天' : '🌙 黑夜' }}</button>
+          </div>
           <div v-for="(category, catIndex) in categories" :key="catIndex" class="category">
             <div class="category-title">{{ category.name }}</div>
             <div class="menu-grid">
@@ -252,6 +345,8 @@
         </div>
       `,
       data: {	
+        // 天黑/白天：与对话、绘画页共用同一个偏好（aiwuxia_theme）
+        isDay: window.AIWuxiaTheme ? AIWuxiaTheme.isDay() : true,
         categories: [
           {
             name: '真恋~寄语枫秋',
@@ -269,6 +364,12 @@
             ]
           }
         ]
+      },
+      methods: {
+        // 白天/黑夜切换：写入与对话页共用的 aiwuxia_theme
+        toggleTheme() {
+          if (window.AIWuxiaTheme) this.isDay = AIWuxiaTheme.toggle();
+        }
       }
     })
   </script>

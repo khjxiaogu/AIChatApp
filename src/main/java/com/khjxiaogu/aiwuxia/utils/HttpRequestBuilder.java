@@ -34,6 +34,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -209,6 +210,22 @@ public class HttpRequestBuilder {
 		 */
 		public int getResponseCode() {
 			return lastResponseCode;
+		}
+		/**
+		 * 响应是否是 SSE 事件流（{@code Content-Type: text/event-stream}）。
+		 * <p>
+		 * 给“流式可选”的接口用：对端支持流式就按 SSE 逐帧读，不支持时（例如旧版本把
+		 * {@code stream} 参数当未知参数忽略）退回 {@link #readString()} 读取一次性响应。
+		 * 调用会把响应状态码读出来缓存，之后仍可正常调用 {@link #readString()} / {@link #readSSE}。
+		 * </p>
+		 *
+		 * @return true 表示响应类型是 {@code text/event-stream}
+		 * @throws IOException 读取响应头失败
+		 */
+		public boolean isEventStream() throws IOException {
+			lastResponseCode = huc.getResponseCode();
+			String type = huc.getContentType();
+			return type != null && type.toLowerCase(Locale.ROOT).contains("text/event-stream");
 		}
 		public JsonObject readJson() throws IOException {
 			closeOutput();

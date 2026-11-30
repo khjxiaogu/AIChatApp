@@ -8,6 +8,8 @@ import java.util.concurrent.CompletableFuture;
 
 import com.khjxiaogu.aiwuxia.llm.Tool;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
+import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallManager;
 import com.khjxiaogu.aiwuxia.llm.toolcall.UrlFileResolver;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
@@ -74,9 +76,25 @@ public final class McpUrlAttachmentTool {
 				.setFileResolver(new UrlFileResolver(storage, true));
 		Tool wrapped = (params, output, context) -> {
 			if (tool.async) {
-				return CompletableFuture.supplyAsync(
-						() -> resolverManager.resolveToolArguments(urlTool, params))
-						.thenCompose(resolved -> original.run(resolved, output, context));
+				// 外层 supplyAsync 是普通 future，派生阶段不会自动变成 job，
+				// 这里用代理 job 把内层工具的进度转发出去
+				ToolJob<ToolResult> job = ToolJob.create();
+				CompletableFuture.supplyAsync(() -> resolverManager.resolveToolArguments(urlTool, params))
+						.thenCompose(resolved -> {
+							CompletableFuture<ToolResult> raw = original.run(resolved, output, context);
+							if (raw instanceof ToolJob) {
+								((ToolJob<?>) raw).listen(job::accept);
+							}
+							return raw;
+						})
+						.whenComplete((result, error) -> {
+							if (error != null) {
+								job.completeExceptionally(error);
+							} else {
+								job.complete(result);
+							}
+						});
+				return job;
 			}
 			String resolved = resolverManager.resolveToolArguments(urlTool, params);
 			return original.run(resolved, output, context);

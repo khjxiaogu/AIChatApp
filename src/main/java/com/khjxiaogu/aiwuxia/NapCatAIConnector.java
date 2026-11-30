@@ -273,7 +273,7 @@ public class NapCatAIConnector implements GroupChatHost {
 	 * </p>
 	 */
 	private static final long ATTACHMENT_ACK_WAIT_MS = 5_000L;
-	private final ResourceLock resourceLock = new ResourceLock(12);
+	private final ResourceLock resourceLock = new ResourceLock(14);
 	/**
 	 * 本机模型网关：把本地模型部署通道开在回环端口，供 {@code LocalModelConnectionService} 接入。
 	 * <p>

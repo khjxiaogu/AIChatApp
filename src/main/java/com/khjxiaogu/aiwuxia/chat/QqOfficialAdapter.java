@@ -900,8 +900,34 @@ public class QqOfficialAdapter implements ChatAdapter {
 			if (!name.isEmpty() || !avatar.isEmpty()) {
 				rememberMemberProfile(groupId, memberId, JsonConfig.getStringOrEmpty(info, "union_openid"), name, avatar);
 			}
+			// 成员信息接口会返回 member_role（owner/admin/member），顺手缓存
+			profileCache.rememberMemberRole(groupId, memberId,
+					JsonConfig.getStringOrEmpty(info, "member_role"));
 			return name.isEmpty() ? cached : name;
 		}).exceptionally(t -> cached);
+	}
+
+	@Override
+	public CompletableFuture<String> getGroupMemberRole(String groupId, String memberId) {
+		if (groupId == null || groupId.isEmpty() || memberId == null || memberId.isEmpty()) {
+			return CompletableFuture.completedFuture(null);
+		}
+		String cached = profileCache.memberRole(groupId, memberId);
+		if (cached != null) {
+			// 空串表示已经查过但接口没给角色，不再重复请求
+			return CompletableFuture.completedFuture(cached.isEmpty() ? null : cached);
+		}
+		return fetchMemberInfo(groupId, memberId).thenApply(info -> {
+			if (info == null) {
+				// 查询失败（无权限/网络异常）也记一次空结果，避免每条消息都阻塞重试；
+				// 进程重启或成员资料重新拉取时会再次尝试。
+				profileCache.rememberMemberRole(groupId, memberId, "");
+				return null;
+			}
+			String role = JsonConfig.getStringOrEmpty(info, "member_role");
+			profileCache.rememberMemberRole(groupId, memberId, role);
+			return role.isEmpty() ? null : role;
+		}).exceptionally(t -> null);
 	}
 
 	@Override
@@ -1815,12 +1841,15 @@ public class QqOfficialAdapter implements ChatAdapter {
 		String senderName = JsonConfig.getStringOrEmpty(author, "username");
 		rememberMemberProfile(chatId, senderId, JsonConfig.getStringOrEmpty(author, "union_openid"), senderName,
 				JsonConfig.getStringOrEmpty(author, "avatar"));
+		// 成员角色来自成员信息接口，命中缓存时消息直接带上，供群管理标记使用
+		String senderRole = profileCache.memberRole(chatId, senderId);
 		String refIdx = sceneRefIdx(data);
 		IncomingMessage.Builder builder = IncomingMessage.builder()
 				.chatId(chatId)
 				.selfId(appId)
 				.senderId(senderId)
 				.senderName(senderName)
+				.senderRole(senderRole == null ? "" : senderRole)
 				.messageId(JsonConfig.getStringOrEmpty(data, "id"))
 				.replyToMessageId(refIdx.isEmpty() ? null : refIdx)
 				.raw(data);

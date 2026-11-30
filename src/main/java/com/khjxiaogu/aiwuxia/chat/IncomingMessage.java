@@ -22,6 +22,8 @@ public final class IncomingMessage {
 	private final String senderId;
 	/** 发送者显示名（群名片/昵称），可能为空。 */
 	private final String senderName;
+	/** 发送者在群里的角色（owner/admin/member 等），协议不提供时为空串。 */
+	private final String senderRole;
 	/** 消息 id。 */
 	private final String messageId;
 	/** 被 @ 的用户 id 列表（不含 @全体）。 */
@@ -46,6 +48,7 @@ public final class IncomingMessage {
 		this.selfId = builder.selfId;
 		this.senderId = builder.senderId;
 		this.senderName = builder.senderName;
+		this.senderRole = builder.senderRole;
 		this.messageId = builder.messageId;
 		this.mentionedIds = Collections.unmodifiableList(new ArrayList<>(builder.mentionedIds));
 		this.mentionsBot = builder.mentionsBot;
@@ -68,6 +71,17 @@ public final class IncomingMessage {
 
 	public String getSenderName() {
 		return senderName;
+	}
+
+	/** 发送者在群里的角色（owner/admin/member 等），协议不提供时为空串。 */
+	public String getSenderRole() {
+		return senderRole;
+	}
+
+	/** 发送者是否群主/管理员（owner/admin）；协议不提供角色时返回 false。 */
+	public boolean isSenderGroupAdmin() {
+		String role = senderRole == null ? "" : senderRole.trim();
+		return "owner".equalsIgnoreCase(role) || "admin".equalsIgnoreCase(role);
 	}
 
 	public String getMessageId() {
@@ -123,6 +137,7 @@ public final class IncomingMessage {
 		private String selfId = "";
 		private String senderId = "";
 		private String senderName = "";
+		private String senderRole = "";
 		private String messageId = "";
 		private String replyToMessageId;
 		private boolean mentionsBot;
@@ -147,6 +162,11 @@ public final class IncomingMessage {
 
 		public Builder senderName(String senderName) {
 			this.senderName = senderName == null ? "" : senderName;
+			return this;
+		}
+
+		public Builder senderRole(String senderRole) {
+			this.senderRole = senderRole == null ? "" : senderRole;
 			return this;
 		}
 

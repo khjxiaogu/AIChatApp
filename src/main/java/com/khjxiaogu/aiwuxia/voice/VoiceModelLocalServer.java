@@ -132,6 +132,24 @@ public class VoiceModelLocalServer extends AbstractServiceClass {
     }
 
     /**
+     * 公开 TTS 串联链路的中间音频，供 localemp 合成器下载。
+     * <p>
+     * ming-TTS 按句合成、拼接后的整段 WAV 写在这里，localemp 通过
+     * {@code url=http://<本机>:8998/aichat/tts/cache?file=...} 下载后做变声；
+     * 请求结束（无论成败）文件会立即删除，这里只负责下载期间可访问。
+     * </p>
+     *
+     * @param file 文件名（不含路径）
+     * @return 文件内容
+     */
+    @HttpMethod("GET")
+    @HttpPath(MingSvsTtsHandler.CACHE_PATH)
+    @Adapter
+    public ResultDTO ttsCache(@Query("file") String file) {
+        return safeFile(MingSvsTtsHandler.CACHE_DIR, file, "tts-cache");
+    }
+
+    /**
      * 公开原曲目录中的文件，供 SVS 合成器下载。
      *
      * @param file 文件名（不含路径）
@@ -159,21 +177,34 @@ public class VoiceModelLocalServer extends AbstractServiceClass {
 
     /** 安全地返回 {@code save/music} 下的单个文件，拒绝路径穿越。 */
     private ResultDTO musicFile(String folder, String file) {
+        File base = new File("save/music");
+        if ("output".equals(folder)) {
+            base = new File(base, folder);
+        }
+        return safeFile(base.getPath(), file, "music/" + folder);
+    }
+
+    /**
+     * 安全地返回指定目录下的单个文件，拒绝路径穿越与非文件名参数。
+     *
+     * @param folder 相对工作目录的目录（例如 {@code save/tts-cache}）
+     * @param file   文件名（不含路径）
+     * @param tag    日志标签
+     * @return 文件内容
+     */
+    private ResultDTO safeFile(String folder, String file, String tag) {
         if (file == null || file.trim().isEmpty() || file.contains("/") || file.contains("\\")
                 || file.contains("..")) {
             return new ResultDTO(400, "非法文件名");
         }
-        File base = new File("save/music");
-        if ("output".equals(folder)) {
-            base = new File(base, "output");
-        }
+        File base = new File(folder);
         File target = new File(base, file);
         if (!target.isFile() && file.indexOf('+') >= 0) {
             // 兼容少数未把查询串里的 '+' 还原成空格的框架
             target = new File(base, file.replace('+', ' '));
         }
         if (!target.isFile()) {
-            System.out.println("[Music] 404 folder=" + folder + " file=" + file + " base=" + base.getAbsolutePath());
+            System.out.println("[LocalAudio] 404 folder=" + tag + " file=" + file + " base=" + base.getAbsolutePath());
             return new ResultDTO(404, "文件不存在");
         }
         return new ResultDTO(200, target);

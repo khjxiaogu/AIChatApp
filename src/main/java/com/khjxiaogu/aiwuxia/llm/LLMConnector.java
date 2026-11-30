@@ -31,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.khjxiaogu.aiwuxia.llm.providers.arkplan.AgentPlanModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.deepseek.DeepseekModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.grok.GrokModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.mimo.MimoModelProvider;
@@ -66,6 +67,7 @@ public class LLMConnector {
      * 该方法检查系统属性，并根据属性是否存在添加对应的模型提供商：
      * <ul>
      *   <li>如果系统属性 "deepseektoken" 存在，则添加 {@link DeepseekModelProvider}。</li>
+     *   <li>如果系统属性 "agentplantoken" 存在，则添加 {@link AgentPlanModelProvider}（方舟 Agent Plan 订阅）。</li>
      *   <li>如果系统属性 "volcmodeltoken" 存在，则添加 {@link VolcanoModelProvider}。</li>
      * </ul>
      * 然后使用 {@link DefaultModelRouter} 包装这些提供商作为默认路由器。
@@ -77,6 +79,10 @@ public class LLMConnector {
             providers.add(new DeepseekModelProvider());
         if (hasToken("mimotoken"))
             providers.add(new MimoModelProvider());
+        // 套餐 Key 配了就把 volces 提示排在按量调用前面：路由器取第一个匹配的提供商，
+        // 这样订阅额度先被消耗；要强制走按量调用时不配 agentplantoken 即可
+        if (hasToken(AgentPlanModelProvider.TOKEN_PROPERTY))
+            providers.add(new AgentPlanModelProvider());
         if (hasToken("volcmodeltoken"))
             providers.add(new VolcanoModelProvider());
         if (hasToken("groktoken"))

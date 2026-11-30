@@ -656,6 +656,13 @@
         return error && error.message ? error.message : String(error);
     }
 
+    /** 附件拉取失败时补充处理提示：改用图片 id 或可直接 GET 获取的 URL 重新发起。 */
+    function attachmentErrorText(reason) {
+        var hint = '文件无法获取，请返回图片id或者可直接GET获取的url';
+        var text = reason ? String(reason) : '';
+        return text.indexOf(hint) >= 0 ? text : (text ? text + '；' + hint : hint);
+    }
+
     function shortId(id) {
         var s = String(id == null ? '' : id);
         return s.length > 12 ? s.slice(0, 8) + '…' : s;
@@ -1332,13 +1339,13 @@
         var ws = run.ws;
         return new Promise(function (resolve, reject) {
             if (!ws || ws.readyState !== WebSocket.OPEN) {
-                reject(new Error('连接已断开，无法拉取附件'));
+                reject(new Error(attachmentErrorText('连接已断开，无法拉取附件')));
                 return;
             }
             var key = attachmentKey(reqid, id);
             var timer = setTimeout(function () {
                 delete pendingAttachments[key];
-                reject(new Error('拉取附件超时'));
+                reject(new Error(attachmentErrorText('拉取附件超时')));
             }, 60000);
             pendingAttachments[key] = {
                 chunks: [], received: 0, total: 0, resolve: resolve, reject: reject, timer: timer
@@ -1414,7 +1421,7 @@
         if (entry) {
             clearTimeout(entry.timer);
             delete pendingAttachments[key];
-            entry.reject(new Error(msg.error || '附件拉取失败'));
+            entry.reject(new Error(attachmentErrorText(msg.error || '附件拉取失败')));
         }
         return true;
     }

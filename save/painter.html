@@ -134,6 +134,64 @@
             white-space: pre-wrap;
             line-height: 1.4;
         }
+        /* 思维链整体折叠：标题行 + 链内逐条思考的折叠头 */
+        .thinking-chain-head {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 1px 0 8px;
+            cursor: pointer;
+            user-select: none;
+            color: #475569;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }
+        .thinking-chain-head:hover {
+            color: #1e40af;
+        }
+        .thinking-chain-title {
+            flex: none;
+        }
+        .thinking-chevron {
+            flex: none;
+            color: #94a3b8;
+            transition: transform 0.15s ease;
+        }
+        .thinking-chevron.is-open {
+            transform: rotate(90deg);
+        }
+        /* 链内各段（思考/工具）之间留一点间距；折叠时只显示一行摘要 */
+        .thinking-chain-body > div + div {
+            margin-top: 6px;
+        }
+        .thinking-seg-head {
+            display: flex;
+            align-items: baseline;
+            gap: 6px;
+            padding: 2px 0;
+            cursor: pointer;
+            user-select: none;
+            color: #64748b;
+            font-size: 0.75rem;
+        }
+        .thinking-seg-head:hover {
+            color: #1e40af;
+        }
+        .thinking-seg-title {
+            flex: none;
+            font-weight: 600;
+        }
+        .thinking-seg-preview {
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            color: #94a3b8;
+        }
+        .thinking-seg .thinking-text {
+            padding-left: 18px;
+        }
         .tool-call-item {
             background: #eef2ff;
             display: inline-block;
@@ -382,54 +440,6 @@
         }
         .video-link:hover {
             text-decoration: underline;
-        }
-        /* 异步长任务（视频生成）提示：输入框上方常驻，避免用户以为没反应 */
-        .pending-tasks {
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-            padding: 8px 12px 0;
-        }
-        .pending-task {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            width: fit-content;
-            max-width: 100%;
-            padding: 5px 12px;
-            border-radius: 999px;
-            background: #f1f5f9;
-            font-size: 0.75rem;
-            color: #5b6e8c;
-        }
-        .pending-task .pending-spinner {
-            flex: none;
-            width: 10px;
-            height: 10px;
-            border: 2px solid #cbd5e1;
-            border-top-color: #1e6fdf;
-            border-radius: 50%;
-            animation: historySpin 0.8s linear infinite;
-        }
-        .pending-task .pending-queue-dot {
-            flex: none;
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-            background: #f59e0b;
-            margin: 0 1px;
-        }
-        .pending-task .pending-name {
-            font-weight: 600;
-            color: #334155;
-        }
-        .pending-task .pending-elapsed {
-            color: #8196b0;
-            font-variant-numeric: tabular-nums;
-        }
-        .pending-task .pending-remaining {
-            color: #8196b0;
-            font-variant-numeric: tabular-nums;
         }
 
         /* 输入区域 */
@@ -1005,6 +1015,18 @@
         html:not(.day-mode) .thinking-text {
             color: #c2ccd9;
         }
+        html:not(.day-mode) .thinking-chain-head,
+        html:not(.day-mode) .thinking-seg-head {
+            color: #9fb0c4;
+        }
+        html:not(.day-mode) .thinking-chain-head:hover,
+        html:not(.day-mode) .thinking-seg-head:hover {
+            color: #9dc0ff;
+        }
+        html:not(.day-mode) .thinking-seg-preview,
+        html:not(.day-mode) .thinking-chevron {
+            color: #8b9bb0;
+        }
         html:not(.day-mode) .tool-call-label {
             background: #1d2837;
             color: #9dc0ff;
@@ -1043,23 +1065,6 @@
         }
         html:not(.day-mode) .video-link {
             color: #9dc0ff;
-        }
-        html:not(.day-mode) .pending-task {
-            background: #1d242d;
-            color: #93a3b8;
-        }
-        html:not(.day-mode) .pending-task .pending-name {
-            color: #dbe8ff;
-        }
-        html:not(.day-mode) .pending-task .pending-elapsed {
-            color: #8b9bb0;
-        }
-        html:not(.day-mode) .pending-task .pending-remaining {
-            color: #8b9bb0;
-        }
-        html:not(.day-mode) .pending-task .pending-spinner {
-            border-color: #33404e;
-            border-top-color: #9dc0ff;
         }
         html:not(.day-mode) .quote-block,
         html:not(.day-mode) .quote-preview {
@@ -1227,7 +1232,7 @@
                 </div>
                 <div class="chat-item-actions">
                     <button class="chat-action" title="重命名" @click.stop="renameChat(chat)">✎</button>
-                    <button class="chat-action danger" title="归档（归档后不再显示，可在存档管理中恢复）" @click.stop="archiveChat(chat)">⊘</button>
+                    <button class="chat-action danger" title="归档" @click.stop="archiveChat(chat)">⊘</button>
                 </div>
             </div>
         </div>
@@ -1259,54 +1264,80 @@
                         <div v-if="part.type === 'text'" style="white-space: pre-wrap;">{{ part.content }}</div>
                         <painter-media v-if="part.type === 'image' || part.type === 'video'" :part="part"></painter-media>
                     </div>
-                    <button v-if="!aiGenerating&&idx==messages.length-1" class="btn-generate" @click="triggerGenerate" :disabled="!aiConnected" :title="aiConnected ? '按当前对话生成' : '连接断开，暂时无法生成'">生成</button>
+                    <button v-if="!aiGenerating&&idx==messages.length-1" class="btn-generate" @click="triggerGenerate" :disabled="!aiConnected" :title="aiConnected ? '生成' : '连接断开'">生成</button>
                     <div class="message-quote-bar">
-                        <button v-if="canQuoteMessage(msg, idx)" class="quote-message-btn" @click="startQuote(msg)" title="引用这条消息">引用</button>
+                        <button v-if="canQuoteMessage(msg, idx)" class="quote-message-btn" @click="startQuote(msg)" title="引用">引用</button>
                     </div>
                 </div>
 
                 <!-- AI 消息：支持思维链 + 按顺序排列的内容 -->
                 <div v-if="msg.role === 'assistant'">
-                    <!-- 思维链区块 (包含思考文本和工具调用) -->
+                    <!-- 思维链区块 (包含思考文本和工具调用；总体折叠时整轮折叠，展开后链内逐条再折叠) -->
                     <div v-if="msg.thinkingSegments && msg.thinkingSegments.length" class="thinking-chain">
-                        <div v-for="(seg, sIdx) in msg.thinkingSegments" :key="sIdx">
-                            <div v-if="seg.type === 'text'" class="thinking-text">{{ seg.content }}</div>
-                            <!-- 工具调用：概要 + 详情；仅当工具有详情时才出现无文本的展开/收缩按钮 -->
-                            <div v-if="seg.type === 'tool'" class="tool-call">
-                                <div class="tool-call-label">
-                                    &#x1F527; 调用工具：<span class="tool-call-item">{{ seg.toolName }}</span>
-                                    <button v-if="hasToolDetail(seg)" type="button" class="tool-detail-toggle"
-                                            :class="{ 'is-open': seg.expanded }"
-                                            :title="seg.expanded ? '收起工具详情' : '展开工具详情'"
-                                            :aria-label="seg.expanded ? '收起工具详情' : '展开工具详情'"
-                                            :aria-expanded="seg.expanded ? 'true' : 'false'"
-                                            @click.stop="toggleToolDetail(seg)">
-                                        <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor"
+                        <div v-if="thinkingFoldMode === 'all'" class="thinking-chain-head"
+                             :title="msg.thinkingCollapsed ? '展开本轮思考过程' : '折叠本轮思考过程'"
+                             @click.stop="toggleThinkingChain(msg)">
+                            <svg class="thinking-chevron" :class="{ 'is-open': !msg.thinkingCollapsed }"
+                                 viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor"
+                                 stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <polyline points="9 6 15 12 9 18"></polyline>
+                            </svg>
+                            <span class="thinking-chain-title">思考过程</span>
+                        </div>
+                        <div v-show="thinkingFoldMode !== 'all' || !msg.thinkingCollapsed" class="thinking-chain-body">
+                            <div v-for="(seg, sIdx) in msg.thinkingSegments" :key="sIdx">
+                                <div v-if="seg.type === 'text'" class="thinking-seg">
+                                    <!-- 链内的每段思考同样默认折叠，点标题逐条展开 -->
+                                    <div v-if="thinkingFoldMode === 'all'" class="thinking-seg-head"
+                                         :title="seg.collapsed ? '展开这段思考' : '折叠这段思考'"
+                                         @click.stop="toggleThinkingSeg(seg)">
+                                        <svg class="thinking-chevron" :class="{ 'is-open': !seg.collapsed }"
+                                             viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor"
                                              stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                             <polyline points="9 6 15 12 9 18"></polyline>
                                         </svg>
-                                    </button>
-                                </div>
-                                <div v-if="toolStatusVisible(seg)" class="tool-status-line">
-                                    <span class="tool-status" :class="'is-' + seg.toolStatus.state">
-                                        <span v-if="seg.toolStatus.state === 'running'"
-                                              class="tool-status-spinner"></span>
-                                        <span v-else class="tool-status-dot"></span>
-                                        {{ toolStatusText(seg) }}
-                                    </span>
-                                    <span v-if="toolRemainingText(seg)" class="tool-status-time">{{ toolRemainingText(seg) }}</span>
-                                </div>
-                                <div v-if="toolProgressVisible(seg)" class="tool-progress">
-                                    <div class="tool-progress-track">
-                                        <div class="tool-progress-fill"
-                                             :style="{ width: toolProgressPercent(seg) + '%' }"></div>
+                                        <span class="thinking-seg-title">思考</span>
+                                        <span v-if="seg.collapsed" class="thinking-seg-preview">{{ thinkingSegPreview(seg) }}</span>
                                     </div>
-                                    <span class="tool-progress-text">{{ toolProgressPercent(seg) }}%</span>
+                                    <div v-show="thinkingFoldMode !== 'all' || !seg.collapsed" class="thinking-text">{{ seg.content }}</div>
                                 </div>
-                                <div v-if="seg.expanded && hasToolDetail(seg)" class="tool-detail">
-                                    <div v-for="(part, dIdx) in seg.detail" :key="'d' + dIdx">
-                                        <div v-if="part.type === 'text'" class="tool-detail-text">{{ part.content }}</div>
-                                        <painter-media v-else-if="part.type === 'image' || part.type === 'video'" :part="part"></painter-media>
+                                <!-- 工具调用：概要 + 详情；仅当工具有详情时才出现无文本的展开/收缩按钮 -->
+                                <div v-if="seg.type === 'tool'" class="tool-call">
+                                    <div class="tool-call-label">
+                                        &#x1F527; <span class="tool-call-item">{{ seg.toolName }}</span>
+                                        <button v-if="hasToolDetail(seg)" type="button" class="tool-detail-toggle"
+                                                :class="{ 'is-open': seg.expanded }"
+                                                :title="seg.expanded ? '收起工具详情' : '展开工具详情'"
+                                                :aria-label="seg.expanded ? '收起工具详情' : '展开工具详情'"
+                                                :aria-expanded="seg.expanded ? 'true' : 'false'"
+                                                @click.stop="toggleToolDetail(seg)">
+                                            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor"
+                                                 stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                <polyline points="9 6 15 12 9 18"></polyline>
+                                            </svg>
+                                        </button>
+                                    </div>
+                                    <div v-if="toolStatusVisible(seg)" class="tool-status-line">
+                                        <span class="tool-status" :class="'is-' + seg.toolStatus.state">
+                                            <span v-if="seg.toolStatus.state === 'running'"
+                                                  class="tool-status-spinner"></span>
+                                            <span v-else class="tool-status-dot"></span>
+                                            {{ toolStatusText(seg) }}
+                                        </span>
+                                        <span v-if="toolTimingText(seg)" class="tool-status-time">{{ toolTimingText(seg) }}</span>
+                                    </div>
+                                    <div v-if="toolProgressVisible(seg)" class="tool-progress">
+                                        <div class="tool-progress-track">
+                                            <div class="tool-progress-fill"
+                                                 :style="{ width: toolProgressPercent(seg) + '%' }"></div>
+                                        </div>
+                                        <span class="tool-progress-text">{{ toolProgressPercent(seg) }}%</span>
+                                    </div>
+                                    <div v-if="seg.expanded && hasToolDetail(seg)" class="tool-detail">
+                                        <div v-for="(part, dIdx) in seg.detail" :key="'d' + dIdx">
+                                            <div v-if="part.type === 'text'" class="tool-detail-text">{{ part.content }}</div>
+                                            <painter-media v-else-if="part.type === 'image' || part.type === 'video'" :part="part"></painter-media>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
@@ -1324,20 +1355,20 @@
                     <!-- 本轮配额用量：历史记录随消息下发 token_cost，实时轮次由 done.tokens 补到本条 -->
                     <div v-if="msg.tokenCost > 0" class="turn-tokens" title="本轮对话消耗的配额">本轮配额 {{ formatTurnTokens(msg.tokenCost) }}</div>
                     <div class="message-quote-bar">
-                        <button v-if="canQuoteMessage(msg, idx)" class="quote-message-btn" @click="startQuote(msg)" title="引用这条消息">引用</button>
+                        <button v-if="canQuoteMessage(msg, idx)" class="quote-message-btn" @click="startQuote(msg)" title="引用">引用</button>
                     </div>
                 </div>
             </div>
             <!-- 撤回/重新生成：跟随最新一条消息；生成中或连接断开时不显示 -->
             <div class="msg-actions" v-if="idx === messages.length - 1 && aiConnected && !aiGenerating">
-                <button class="btn-action" @click="aiSendRevert" title="撤回最后一轮对话">撤回</button>
-                <button class="btn-action" v-if="!lastMessageIsUser" @click="triggerRegen" title="重新生成最后一条回复">重新生成</button>
+                <button class="btn-action" @click="aiSendRevert" title="撤回">撤回</button>
+                <button class="btn-action" v-if="!lastMessageIsUser" @click="triggerRegen" title="重新生成">重新生成</button>
             </div>
         </div>
 
         <!-- 加载状态: AI正在思考/调用工具；已请求停止时显示"停止中"，等服务端结束本轮 -->
         <div v-if="aiGenerating" class="loading-indicator" style="align-self: flex-start; margin-left: 12px;">
-            <span>{{ aiStopping ? '停止中，等待本轮结束…' : '思考中' }}</span>
+            <span>{{ aiStopping ? '收尾中' : (genStatusText || '思考中') }}</span>
         </div>
 
 </div>
@@ -1349,27 +1380,8 @@
             </div>
             <div class="quote-preview-body">{{ quoteMessage.text }}</div>
         </div>
-        <!-- 工具状态：只显示排队中/执行中（含进度），完成时整条消失 -->
-        <div v-if="aiToolCalls && aiToolCalls.length" class="pending-tasks">
-            <div v-for="tool in aiToolCalls" :key="tool.call_id" class="pending-task">
-                <span v-if="tool.state === 'running'" class="pending-spinner"></span>
-                <span v-else class="pending-queue-dot"></span>
-                <span><span class="pending-name">{{ tool.name }}</span>
-                    {{ tool.state === 'queued' ? '排队中…' : (aiToolProgressText(tool) ? '执行中 ' + aiToolProgressText(tool) : '执行中…') }}
-                </span>
-                <span v-if="aiToolRemainingText(tool)" class="pending-remaining">{{ aiToolRemainingText(tool) }}</span>
-            </div>
-        </div>
-        <!-- 异步长任务（视频生成）：本轮回复已结束也继续显示，完成后由服务端补发视频消息 -->
-        <div v-if="aiTasks && aiTasks.length" class="pending-tasks">
-            <div v-for="task in aiTasks" :key="task.id" class="pending-task">
-                <span class="pending-spinner"></span>
-                <span><span class="pending-name">{{ aiTaskName(task) }}</span> 生成中…</span>
-                <span class="pending-elapsed">{{ aiTaskElapsed(task) }}</span>
-            </div>
-        </div>
         <div class="input-row">
-            <textarea v-model="inputText" rows="1" placeholder="输入消息..." @keydown.ctrl.enter="sendTextMessage" @keydown.meta.enter="sendTextMessage"></textarea>
+            <textarea v-model="inputText" rows="1" placeholder="输入消息..." @keydown.enter.exact="onInputEnter"></textarea>
             <!-- 连接断开时发送/停止/图片一律禁用；设置属于本地功能，始终可用 -->
             <button @click="sendTextMessage" v-if="!aiGenerating" :disabled="!aiConnected || (!inputText.trim() && !quoteMessage)">发送</button>
 			<!-- 停止：点击后进入"停止中"，等服务端本轮结束（done/status）才恢复，期间禁止重复点击 -->
@@ -1389,10 +1401,10 @@
         <div v-if="fullscreenMedia.description" class="fullscreen-caption">{{ fullscreenMedia.description }}</div>
         <a class="fullscreen-download" :href="fullscreenMedia.url"
            :download="mediaDownloadName(fullscreenMedia.description, fullscreenMedia.kind, '', fullscreenMedia.url)"
-           @click.stop>下载{{ fullscreenMedia.kind === 'video' ? '视频' : '图片' }}</a>
+           @click.prevent.stop="downloadMedia(fullscreenMedia.url, fullscreenMedia.description, fullscreenMedia.kind)">下载{{ fullscreenMedia.kind === 'video' ? '视频' : '图片' }}</a>
     </div>
 
-    <!-- 设置弹窗：主题 / 图片安全 / 模型 -->
+    <!-- 设置弹窗：主题 / 图片安全 / 思维链折叠 / 模型 -->
     <div class="url-modal-overlay" v-if="showSettings" @click.self="closeSettings">
         <div class="url-modal">
             <h3>设置</h3>
@@ -1408,7 +1420,12 @@
                     <span class="setting-switch-knob"></span>
                 </button>
             </div>
-            <p>图片安全模式开启后，对话中的图片和视频会被深度模糊，点击图片/视频全屏查看原图。</p>
+            <div class="setting-row">
+                <span class="setting-row-label">思维链总体折叠</span>
+                <button class="setting-switch" :class="{ 'is-on': thinkingFoldMode === 'all' }" @click.stop="setThinkingFold(thinkingFoldMode !== 'all')" :aria-pressed="thinkingFoldMode === 'all' ? 'true' : 'false'">
+                    <span class="setting-switch-knob"></span>
+                </button>
+            </div>
             <!-- 模型切换要经服务端生效，连接断开时整块置灰 -->
             <div class="setting-model" :class="{ 'is-disabled': !aiConnected }">
                 <h4 class="setting-subtitle">选择模型</h4>
@@ -1528,11 +1545,13 @@ const MAX_UPLOAD_VIDEO_BYTES = 200 * 1024 * 1024;
 // 站点前缀来自 site-config.js（aiSiteHttpBase()，未配置时自动跟随当前页面），
 // 这样无论从哪个入口域名打开页面，图片都指向同一个规范地址；查询串只带内容哈希，
 // 地址稳定，浏览器可以直接按 URL 命中 HTTP 缓存。
+// 跨域地址的下载由 downloadMedia() 先 fetch 成 Blob 再保存（服务端返回 CORS 头），
+// 不依赖 <a download>（浏览器会忽略跨域链接上的该属性）。
 function fetchImageById(imageId) {
     return `${aiSiteHttpBase()}/aichat/painter/image?image_id=${encodeURIComponent(imageId)}`;
 }
 
-// 视频仍走同源相对地址：视频卡片带 <a download>，跨域链接会被浏览器直接打开而不是下载。
+// 视频同样走同源相对地址：视频卡片带 <a download>，跨域链接会被浏览器直接打开而不是下载。
 function fetchVideoById(videoId) {
     return `/aichat/painter/video?video_id=${encodeURIComponent(videoId)}`;
 }
@@ -1575,7 +1594,7 @@ Vue.component('painter-media', {
                     <span class="video-actions">
                         <a v-if="part.video_url" class="video-link" :href="part.video_url"
                            :download="$root.mediaDownloadName(part.description, 'video', '', part.video_url)"
-                           title="下载视频" @click.stop>下载</a>
+                           title="下载视频" @click.prevent.stop="$root.downloadMedia(part.video_url, part.description, 'video')">下载</a>
                         <a v-if="part.video_url" class="video-link" href="#" title="全屏查看视频" @click.prevent="openVideo">全屏</a>
                     </span>
                 </div>
@@ -1629,12 +1648,18 @@ var main=new Vue({
         showSidebar: false,
         chatList: [],
         pinnedToBottom: true,      // 用户当前是否停留在底部（不在底部时不自动滚动，避免翻阅历史时被拽回）
-        // 设置弹窗：模型 / 主题 / 图片安全
+        // 设置弹窗：模型 / 主题 / 图片安全 / 思维链折叠
         showSettings: false,       // 设置弹窗显隐
         isDayMode: !!(window.AIWuxiaTheme && AIWuxiaTheme.isDay()),   // 白天/黑夜模式
         imageSafeMode: (function () {                                  // 图片安全模式：图片在对话中深度模糊
             try { return localStorage.getItem('aiwuxia_image_safe') === '1'; } catch (e) { return false; }
         })(),
+        // 思维链折叠：'all' = 总体折叠（默认，链内每段思考也逐条折叠）；'none' = 不折叠
+        thinkingFoldMode: (function () {
+            try { return localStorage.getItem('aiwuxia_thinking_fold') === '0' ? 'none' : 'all'; } catch (e) { return 'all'; }
+        })(),
+        // 生成中的阶段文案：思考中 / 排队中 / 执行中 / 制作中（收尾中由 aiStopping 直接显示）
+        genStatusText: '',
     },
     async mounted() {
         this._onKeydown = (e) => {
@@ -1647,10 +1672,24 @@ var main=new Vue({
     },
     beforeDestroy() {
         document.removeEventListener('keydown', this._onKeydown);
+        this.stopGenerationStatus();
     },
     watch: {
         messages: {
             handler() { this.scrollToBottom(); },
+            deep: true
+        },
+        // 生成中按实际阶段切换文案；短暂跳变用延迟合并，避免来回闪
+        aiGenerating(val) {
+            if (val) this.scheduleGenerationStatus(0);
+            else this.stopGenerationStatus();
+        },
+        aiToolCalls: {
+            handler() { this.scheduleGenerationStatus(); },
+            deep: true
+        },
+        aiTasks: {
+            handler() { this.scheduleGenerationStatus(); },
             deep: true
         }
     },
@@ -1661,6 +1700,47 @@ var main=new Vue({
                 this.conversationId = cid;
                 this.aiConnect();
             });
+        },
+        // ---- 生成状态文案：思考中 / 排队中 / 执行中 / 制作中 ----
+        pickGenerationStatus() {
+            const tools = this.aiToolCalls || [];
+            if (tools.some(t => t.state === 'running')) return '执行中';
+            if (tools.some(t => t.state === 'queued')) return '排队中';
+            if ((this.aiTasks || []).length) return '制作中';
+            return '思考中';
+        },
+        // delay 毫秒后按最新状态更新；期间状态再变会重新计时，短暂跳变不会来回闪
+        scheduleGenerationStatus(delay) {
+            if (!this.aiGenerating) return;
+            const next = this.pickGenerationStatus();
+            if (next === this.genStatusText) {
+                // 状态没变（例如只是进度刷新）：取消待执行的切换
+                if (this._genStatusTimer) {
+                    clearTimeout(this._genStatusTimer);
+                    this._genStatusTimer = null;
+                }
+                return;
+            }
+            if (this._genStatusTimer) {
+                clearTimeout(this._genStatusTimer);
+                this._genStatusTimer = null;
+            }
+            const wait = typeof delay === 'number' ? delay : 260;
+            if (wait <= 0) {
+                this.genStatusText = next;
+                return;
+            }
+            this._genStatusTimer = setTimeout(() => {
+                this._genStatusTimer = null;
+                if (this.aiGenerating) this.genStatusText = this.pickGenerationStatus();
+            }, wait);
+        },
+        stopGenerationStatus() {
+            if (this._genStatusTimer) {
+                clearTimeout(this._genStatusTimer);
+                this._genStatusTimer = null;
+            }
+            this.genStatusText = '';
         },
         loadChatList() {
             fetch("querychat?appid="+PAINTER_APP+"&uid="+encodeURIComponent(aiUid()))
@@ -1829,6 +1909,49 @@ var main=new Vue({
             }
             return base + ext;
         },
+        // 下载媒体：同源 / data: / blob: 直接带 download 保存；跨域地址先 fetch 成 Blob 再保存。
+        // 服务端（/painter/image、/painter/video、/mcp/media）都会返回 CORS 头，
+        // 因此站点配置成其它 host 时也能正常下载；第三方不允许 CORS 的地址退化为新标签打开。
+        async downloadMedia(url, description, kind) {
+            if (!url) return;
+            let sameOrigin = false;
+            try {
+                sameOrigin = new URL(url, window.location.href).origin === window.location.origin;
+            } catch (e) {
+                sameOrigin = false;
+            }
+            if (sameOrigin || /^(data:|blob:)/i.test(url)) {
+                this.saveDownloadUrl(url, this.mediaDownloadName(description, kind, '', url), false, false);
+                return;
+            }
+            try {
+                const resp = await fetch(url, { credentials: 'same-origin' });
+                if (resp.ok) {
+                    const blob = await resp.blob();
+                    const objectUrl = URL.createObjectURL(blob);
+                    this.saveDownloadUrl(objectUrl, this.mediaDownloadName(description, kind, blob.type, url), true, false);
+                    return;
+                }
+            } catch (err) {
+                // 跨域未开启 CORS 或网络失败：走下面的退化路径
+            }
+            this.saveDownloadUrl(url, this.mediaDownloadName(description, kind, '', url), false, true);
+        },
+        // 用临时 <a> 触发保存。blobUrl 为 true 时 href 是 object URL，用完回收；
+        // crossOriginFallback 为 true 时在新标签打开，避免把当前页面导航成图片。
+        saveDownloadUrl(href, name, blobUrl, crossOriginFallback) {
+            const a = document.createElement('a');
+            a.href = href;
+            a.download = name;
+            if (crossOriginFallback) {
+                a.target = '_blank';
+                a.rel = 'noopener';
+            }
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            if (blobUrl) setTimeout(() => URL.revokeObjectURL(href), 10000);
+        },
         // 关闭并消费掉压入的历史记录，避免历史栈里残留多余条目
         closeFullscreen() {
             if (!this.fullscreenMedia) return;
@@ -1860,6 +1983,54 @@ var main=new Vue({
             this.imageSafeMode = on;
             try { localStorage.setItem('aiwuxia_image_safe', on ? '1' : '0'); } catch (e) { }
         },
+        // 思维链折叠：on = 总体折叠（默认），off = 始终完整显示
+        setThinkingFold(on) {
+            this.thinkingFoldMode = on ? 'all' : 'none';
+            try { localStorage.setItem('aiwuxia_thinking_fold', on ? '1' : '0'); } catch (e) { }
+            if (!on) return;
+            // 切回折叠模式：历史默认全部收起；正在生成的那一轮保持展开并露出最后一段思考
+            const live = this.aiGenerating ? this.messages.length - 1 : -1;
+            this.messages.forEach((msg, idx) => {
+                this.$set(msg, 'thinkingCollapsed', idx !== live);
+                (msg.thinkingSegments || []).forEach(seg => {
+                    if (seg.type === 'text') this.$set(seg, 'collapsed', true);
+                });
+            });
+            if (live >= 0) {
+                const segs = this.messages[live].thinkingSegments || [];
+                for (let i = segs.length - 1; i >= 0; i--) {
+                    if (segs[i].type === 'text') { this.$set(segs[i], 'collapsed', false); break; }
+                }
+            }
+        },
+        // ---- 思维链折叠 ----
+        // 总体折叠：整轮思考（含工具）折叠/展开
+        toggleThinkingChain(msg) {
+            if (!msg || this.thinkingFoldMode !== 'all') return;
+            this.$set(msg, 'thinkingCollapsed', !msg.thinkingCollapsed);
+        },
+        // 链内单段思考单独折叠/展开（总体折叠模式下才可用）
+        toggleThinkingSeg(seg) {
+            if (!seg || this.thinkingFoldMode !== 'all') return;
+            this.$set(seg, 'collapsed', !seg.collapsed);
+        },
+        thinkingSegPreview(seg) {
+            const text = String((seg && seg.content) || '').replace(/\s+/g, ' ').trim();
+            return text.length > 48 ? text.slice(0, 48) + '…' : text;
+        },
+        // 本轮仍在生成：思考过程保持展开，方便看到最新内容
+        expandThinkingChain(msg) {
+            if (!msg || this.thinkingFoldMode !== 'all') return;
+            if (msg.thinkingCollapsed !== false) this.$set(msg, 'thinkingCollapsed', false);
+        },
+        // 本轮思考结束：整块与链内各段一起自动收起（DeepSeek 式）
+        foldThinkingMessage(msg) {
+            if (!msg || this.thinkingFoldMode !== 'all') return;
+            if (msg.thinkingCollapsed !== true) this.$set(msg, 'thinkingCollapsed', true);
+            (msg.thinkingSegments || []).forEach(seg => {
+                if (seg.type === 'text' && seg.collapsed !== true) this.$set(seg, 'collapsed', true);
+            });
+        },
         // 重新生成最后一条回复
         triggerRegen() {
             if (this.aiGenerationBusy) return;
@@ -1876,23 +2047,44 @@ var main=new Vue({
                 if (last && last.role === 'assistant') target = last;
             }
             if (!target) {
-                target = { _id: id || null, _key: this.aiMessageKey(id), role: 'assistant', thinkingSegments: [], contentItems: [] };
+                target = {
+                    _id: id || null,
+                    _key: this.aiMessageKey(id),
+                    role: 'assistant',
+                    thinkingSegments: [],
+                    contentItems: [],
+                    thinkingCollapsed: false,   // 流式输出中的这一轮默认展开
+                    _thinkingFolded: false,     // 本轮正文是否已触发过“思考结束自动收起”
+                };
                 this.messages.push(target);
             } else if (id && !target._id) {
                 target._id = id;
             }
             return target;
         },
-        // 思考过程增量
+        // 思考过程增量：最新的这一段保持展开，之前已经出完的思考自动收起
         aiOnThinking(frame) {
             const target = this.painterTargetMessage(frame.id);
             target.thinkingSegments = target.thinkingSegments || [];
             const lastSeg = target.thinkingSegments.length ? target.thinkingSegments[target.thinkingSegments.length - 1] : null;
             if (lastSeg && lastSeg.type === 'text') {
                 lastSeg.content += frame.content;
+                // 正在流式输出的这一段必须展开（手动收起会被下一段增量重新打开）
+                if (this.thinkingFoldMode === 'all' && lastSeg.collapsed)
+                    this.$set(lastSeg, 'collapsed', false);
             } else {
-                target.thinkingSegments.push({ type: 'text', content: frame.content });
+                // 新的一段思考开始：把之前出完的段落收起来
+                if (this.thinkingFoldMode === 'all') {
+                    for (const seg of target.thinkingSegments) {
+                        if (seg.type === 'text' && seg.collapsed !== true)
+                            this.$set(seg, 'collapsed', true);
+                    }
+                }
+                target.thinkingSegments.push({ type: 'text', content: frame.content, collapsed: false });
             }
+            // 又产生了新的思考：允许本轮的正文再次触发自动收起
+            target._thinkingFolded = false;
+            this.expandThinkingChain(target);
             this.scrollToBottom();
         },
         // 工具调用提示：概要与详情（详情仅在有内容时下发，没有详情就不给展开按钮）
@@ -1927,6 +2119,15 @@ var main=new Vue({
                     toolStatus: callId ? this.aiToolStatus(callId) : null
                 });
             }
+            // 工具开始调用：本轮思考整块保持展开，链内已经出完的思考段落自动收起
+            if (this.thinkingFoldMode === 'all') {
+                for (const item of target.thinkingSegments) {
+                    if (item.type === 'text' && item.collapsed !== true)
+                        this.$set(item, 'collapsed', true);
+                }
+            }
+            target._thinkingFolded = false;
+            this.expandThinkingChain(target);
             this.resolveAllPartUrls();
             this.scrollToBottom();
         },
@@ -1942,7 +2143,7 @@ var main=new Vue({
                     continue;
                 for (const seg of segs) {
                     if (seg.type === 'tool' && seg.callId === frame.call_id) {
-                        // 用公共层归一化后的状态（etaMs/startedAt），不要直接存原始帧
+                        // 用公共层归一化后的状态（剩余/已执行秒数的计时基准），不要直接存原始帧
                         seg.toolStatus = terminal ? null : this.aiToolStatus(frame.call_id);
                     }
                 }
@@ -1977,11 +2178,17 @@ var main=new Vue({
             const pct = this.toolProgressPercent(seg);
             return pct === null ? '执行中' : '执行中 ' + pct + '%';
         },
-        // 预计剩余时间（按 ETA/开始时间/百分比估算，每秒平滑递减）
+        // 预计剩余时间（服务端下发剩余秒数，前端每秒递减）
         toolRemainingText(seg) {
             if (!seg || !seg.toolStatus || seg.toolStatus.state !== 'running')
                 return '';
             return this.aiToolRemainingText(seg.toolStatus);
+        },
+        // 工具状态行右侧的计时：已用 X · 预计剩余 Y
+        toolTimingText(seg) {
+            if (!seg || !seg.toolStatus || seg.toolStatus.state !== 'running')
+                return '';
+            return this.aiToolTimingText(seg.toolStatus);
         },
         // 当前进度（0~1），没有真实进度和预计时间时返回 null
         toolProgressValue(seg) {
@@ -2013,8 +2220,10 @@ var main=new Vue({
             const target = this.painterTargetMessage(frame.id);
             const raw = frame.content;
             target.contentItems = target.contentItems || [];
+            let gotText = false;
             const appendText = (text) => {
                 if (!text) return;
+                gotText = true;
                 const lastItem = target.contentItems.length ? target.contentItems[target.contentItems.length - 1] : null;
                 if (lastItem && lastItem.type === 'text') {
                     lastItem.content += text;
@@ -2029,6 +2238,11 @@ var main=new Vue({
                 }
             } else {
                 appendText(raw || '');
+            }
+            // 正文开始输出：本轮思考结束，整块自动收起（之后再产生思考会重新展开）
+            if (gotText && target.thinkingSegments && target.thinkingSegments.length && !target._thinkingFolded) {
+                target._thinkingFolded = true;
+                this.foldThinkingMessage(target);
             }
             this.resolveAllPartUrls();
             this.scrollToBottom();
@@ -2049,6 +2263,8 @@ var main=new Vue({
                     existing._id = frame.id;
                     existing.contentItems = parsed.contentItems;
                     if (tokenCost > 0) existing.tokenCost = tokenCost;
+                    // 整条助手消息落地 = 本轮思考已经结束，自动收起
+                    this.foldThinkingMessage(existing);
                 }
             } else {
                 this.messages.push({
@@ -2057,7 +2273,10 @@ var main=new Vue({
                     role: isUser ? 'user' : 'assistant',
                     thinkingSegments: [],
                     contentItems: parsed.contentItems,
-                    tokenCost: isUser ? 0 : tokenCost
+                    tokenCost: isUser ? 0 : tokenCost,
+                    // 已完成的助手消息默认收起思考过程
+                    thinkingCollapsed: !isUser,
+                    _thinkingFolded: !isUser,
                 });
             }
             this.resolveAllPartUrls();
@@ -2073,6 +2292,13 @@ var main=new Vue({
                 for (const seg of segs) {
                     if (seg.type === 'tool')
                         seg.toolStatus = null;
+                }
+            }
+            // 本轮思考结束：最后一条助手回复的思考过程整个收起
+            for (let i = this.messages.length - 1; i >= 0; i--) {
+                if (this.messages[i].role === 'assistant') {
+                    this.foldThinkingMessage(this.messages[i]);
+                    break;
                 }
             }
             const cost = Number(frame && frame.tokens) || 0;
@@ -2106,9 +2332,10 @@ var main=new Vue({
                 if (!isUser && Array.isArray(item.thinking)) {
                     for (const seg of item.thinking) {
                         if (typeof seg === 'string') {
-                            thinkingSegs.push({ type: 'text', content: seg });
+                            thinkingSegs.push({ type: 'text', content: seg, collapsed: true });
                         } else if (seg && seg.type === 'tool_call') {
-                            // 详情（工具参数等）随历史一起下发，没有内容时不给展开按钮
+                            // 详情（工具参数等）随历史一起下发，没有内容时不给展开按钮；
+                            // 重连/刷新时直接接上公共层的工具状态快照，进度按真实开始时间继续
                             thinkingSegs.push({
                                 type: 'tool',
                                 callId: seg.call_id || '',
@@ -2116,7 +2343,7 @@ var main=new Vue({
                                 tool: seg.tool || '',
                                 detail: this.parseContentArray(seg.content).contentItems,
                                 expanded: false,
-                                toolStatus: null
+                                toolStatus: seg.call_id ? this.aiToolStatus(seg.call_id) : null
                             });
                         } else if (seg && seg.type === 'tool_result') {
                             // 工具结果同样按“工具 + 可展开详情”展示，默认收起
@@ -2130,7 +2357,7 @@ var main=new Vue({
                                 toolStatus: null
                             });
                         } else if (seg && seg.content != null) {
-                            thinkingSegs.push({ type: 'text', content: this.aiContentToText(seg.content) });
+                            thinkingSegs.push({ type: 'text', content: this.aiContentToText(seg.content), collapsed: true });
                         }
                     }
                 }
@@ -2141,7 +2368,10 @@ var main=new Vue({
                     thinkingSegments: thinkingSegs,
                     contentItems: this.parseContentArray(item.content).contentItems,
                     // 该条记录所属轮次的配额用量（公共层已把 token_cost 标准化为 tokenCost）
-                    tokenCost: isUser ? 0 : (Number(item.tokenCost) || 0)
+                    tokenCost: isUser ? 0 : (Number(item.tokenCost) || 0),
+                    // 历史消息默认收起思考过程（总体折叠模式下）
+                    thinkingCollapsed: true,
+                    _thinkingFolded: true,
                 };
             };
             if (meta.prepend) {
@@ -2413,6 +2643,12 @@ var main=new Vue({
                 };
             }
             return { text: text, extras: null };
+        },
+        // 输入框回车发送：输入法组词确认时不发送，也不拦截换行
+        onInputEnter(e) {
+            if (e.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            this.sendTextMessage();
         },
         // 发送文本消息（通过websocket）— 只添加到历史，不触发生成
         // 发送成功后由公共层清空输入框并暂存到 Outbox；失败/断线时按条件恢复，不再本地无条件清空

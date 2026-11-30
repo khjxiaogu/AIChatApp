@@ -24,9 +24,12 @@
  *   sendbox{action:"refill",content,msgId?,requestId?}（有条件回填，不再表示清空）
  *   message{id,title,content[]} / content{id,content[]} / remove{id} / batch_messages{messages[],prepend,hasMore,oldestId,newestId}
  *   thinking{content} / tool_call{call_id,tool_name} / audio{id,audioId} / done{price,tokens} / scene{scene,scene_data}
- *   tool_status{call_id,state:"queued"|"running"|"succeeded"|"failed"|"cancelled"|"rejected",tool,name,time,startedAt[,eta][,progress][,message]}
- *   （只展示 queued=排队中、running=执行中；其余状态仅用于清理显示，不显示“完成”）
- *   task{state:"created"|"done"|"failed",id,tool,name,time[,message]}（异步工具任务，即梦视频等长任务；H3 已改为同步）
+ *   tool_status{call_id,state:"queued"|"running"|"succeeded"|"failed"|"cancelled"|"rejected",tool,name[,elapsed][,eta][,remaining][,progress][,message]}
+ *   （只展示 queued=排队中、running=执行中；其余状态仅用于清理显示，不显示“完成”；
+ *    执行中不再下发开始/当前时间：有预计总耗时 eta 时给 remaining（剩余秒数），否则给 elapsed（已执行秒数），
+ *    前端按本地时钟逐秒计数，服务端每 5 秒重发一次状态快照校准）
+ *   task{state:"created"|"done"|"failed",id,tool,name[,elapsed][,eta][,remaining][,progress][,stage][,message]}
+ *   （异步工具任务，即梦视频等长任务；H3 已改为同步。计时字段含义同 tool_status）
  *   input{input,prompt} / toolApproval{...} / toolApprovalResult{...} / local_request{...} / pong{id}
  * 其中 content[] 为结构化内容数组：
  *   {type:"text",text}
@@ -36,11 +39,14 @@
  *   （本地 H3 生成，绘画页通过 /aichat/painter/video?video_id= 播放）；
  * 异步任务：
  *   task 帧用于增量通知；status.tasks[] 是重连/刷新后的全量快照
- *   （每项 {id,tool,name,time}），页面据此显示“视频生成中”。
+ *   （每项 {id,tool,name,elapsed[,remaining][,eta]}），页面据此显示“视频生成中”。
  * 工具状态：
  *   tool_status 帧增量更新；status.toolCalls[] 是重连/刷新后的全量快照（只含排队/执行中）。
- *   没有真实 progress 时，公共层按 startedAt + eta 做合成进度：每 10% 一档，到 eta 时 90%，
- *   之后保持 90%，直到终态帧或 done 清掉状态。
+ *   服务端不再下发开始时间/当前时间：执行中直接下发剩余秒数（有 eta 时）或已执行秒数（无 eta 时），
+ *   前端以收到帧的时刻为锚点按本地时钟逐秒累加/递减，服务端每 5 秒重发一次快照做校准；
+ *   有 eta 时“已用”按 eta − 剩余 推导；
+ *   没有真实 progress 时按“已运行时间 / 预计总耗时”合成（每 10% 一档，到 eta 时 90%），
+ *   同一工具的进度只增不减，避免服务端重发旧进度时进度条往回跳。
  * tokens 为本轮新增的配额用量（当轮累计 getEquivantTokens 的增加值，只有数值、不带明细）；
  * 历史记录（batch_messages 的每一项）另带 token_cost，表示该条记录所属轮次的配额用量
  * （标准化后为 aiOnBatch 收到的 items[].tokenCost），实时轮次的同一个值由 done.tokens 下发。
@@ -184,10 +190,12 @@
 				aiModel: '',               // 当前生效模型标识（status.model / model.model，空为默认模型）
 				aiModelTree: [],           // 可用模型目录树（status.modelTree）
 				// ---- 异步工具任务（视频生成等长任务）：由 task 帧增量维护，status.tasks 恢复全量 ----
-				aiTasks: [],               // [{id,tool,name,time,message}]，空数组表示没有运行中的任务
-				aiTaskClock: 0,            // 任务计时用的节拍（每秒更新，页面用 aiTaskElapsed 显示已等待时长）
+				// [{id,tool,name,elapsedBaseMs,remainingBaseMs,etaMs,progress,stage,receivedAt}]，空数组表示没有运行中的任务
+				aiTasks: [],
+				aiTaskClock: 0,            // 计时节拍（每秒更新）：页面据此在两次服务端推送之间逐秒刷新已执行/剩余时间
 				// ---- 工具调用状态：只展示排队中/执行中（含进度），终态帧只用于清理 ----
-				aiToolCalls: [],           // [{call_id,tool,name,state,time,startedAt,etaMs,progress,message}]
+				// 服务端只下发秒数：elapsedBaseMs/remainingBaseMs 是收到帧时的计时基准，receivedAt 是锚点时刻
+				aiToolCalls: [],           // [{call_id,tool,name,state,elapsedBaseMs,remainingBaseMs,etaMs,progress,receivedAt}]
 				// ---- 场景图片：地址 + 加载状态都由公共层维护，模板直接绑定 aiImages / aiImageLists ----
 				aiImages: images,          // 各槽位首图 {front:'', side:'', back:''}，单图场景直接绑定这个
 				aiImageLists: imageLists,  // 各槽位完整图片列表 {front:[...], ...}，多角色站位等场景绑定这个
@@ -2006,12 +2014,43 @@
 					this.aiModel = frame.model || '';
 				if (frame.modelTree)
 					this.aiModelTree = frame.modelTree;
-				// 重连/刷新后的运行中任务全量快照（增量由 task 帧维护）
+				// 重连/刷新后的运行中任务全量快照（增量由 task 帧维护）。
+				// 帧里直接带最新剩余/已执行秒数，收到即作为逐秒计数的基准。
 				if (Array.isArray(frame.tasks))
 					this.aiApplyTaskSnapshot(frame.tasks);
 				// 重连/刷新后的工具调用状态全量快照（增量由 tool_status 帧维护）
 				if (Array.isArray(frame.toolCalls))
 					this.aiApplyToolSnapshot(frame.toolCalls);
+			},
+			/**
+			 * 从帧里的计时字段换算出逐秒计时用的毫秒基准。
+			 * <p>
+			 * 服务端不再下发开始时间/当前时间：有预计总耗时（eta）时下发 remaining（剩余秒数），
+			 * 否则下发 elapsed（已执行秒数）。收到帧的时刻即计时锚点：已执行从 elapsedBaseMs
+			 * 起继续累加，剩余从 remainingBaseMs 起逐秒递减；有 eta 时“已用”按 eta − 剩余 推导。
+			 * </p>
+			 *
+			 * @param {Object} frame 下行帧（tool_status / task / 快照项）
+			 * @return {{elapsedBaseMs:Number|null, remainingBaseMs:Number|null, etaMs:Number}} 计时基准
+			 */
+			aiTimingFromFrame: function (frame) {
+				var eta = Number(frame.eta) || 0;
+				var remainingSec = (frame.remaining === undefined || frame.remaining === null
+					|| isNaN(Number(frame.remaining))) ? null : Math.max(0, Number(frame.remaining));
+				var elapsedSec = (frame.elapsed === undefined || frame.elapsed === null
+					|| isNaN(Number(frame.elapsed))) ? null : Math.max(0, Number(frame.elapsed));
+				var remainingBaseMs = remainingSec === null ? null : remainingSec * 1000;
+				var elapsedBaseMs = null;
+				if (remainingBaseMs !== null && eta > 0) {
+					elapsedBaseMs = Math.max(0, eta - remainingBaseMs);
+				} else if (elapsedSec !== null) {
+					elapsedBaseMs = elapsedSec * 1000;
+				}
+				return {
+					elapsedBaseMs: elapsedBaseMs,
+					remainingBaseMs: remainingBaseMs,
+					etaMs: eta > 0 ? eta : 0,
+				};
 			},
 			/**
 			 * 把一条 task 帧合并进 {@code aiTasks}。
@@ -2040,12 +2079,23 @@
 					if (index >= 0)
 						this.aiTasks.splice(index, 1);
 				} else {
+					var previous = index >= 0 ? this.aiTasks[index] : null;
+					var progress = (frame.progress === undefined || frame.progress === null)
+						? null : Number(frame.progress);
+					// 服务端只下发秒数：收到帧时换算成毫秒基准，之后按本地时钟逐秒计数
+					var timing = this.aiTimingFromFrame(frame);
 					var item = {
 						id: frame.id,
 						tool: frame.tool || '',
 						name: frame.name || frame.tool || '任务',
-						time: Number(frame.time) || Date.now(),
+						elapsedBaseMs: timing.elapsedBaseMs,
+						remainingBaseMs: timing.remainingBaseMs,
+						etaMs: timing.etaMs,
+						// 同一任务的进度只增不减
+						progress: this.aiMergeProgress(previous, progress),
+						receivedAt: Date.now(),
 						message: frame.message || '',
+						stage: frame.stage || frame.message || '',
 					};
 					if (index >= 0)
 						this.aiTasks.splice(index, 1, item);
@@ -2056,21 +2106,41 @@
 			},
 			/**
 			 * 用 status.tasks 全量替换运行中的任务列表。
+			 * <p>
+			 * 快照项直接带最新剩余/已执行秒数，收到即作为逐秒计数的基准。
+			 * </p>
 			 *
 			 * @param {Array} tasks 任务数组
 			 */
 			aiApplyTaskSnapshot: function (tasks) {
 				var list = [];
+				var receivedAt = Date.now();
+				var existingList = this.aiTasks || [];
 				for (var i = 0; i < tasks.length; i++) {
 					var task = tasks[i];
 					if (!task || !task.id)
 						continue;
+					var existing = null;
+					for (var k = 0; k < existingList.length; k++) {
+						if (existingList[k].id === task.id) {
+							existing = existingList[k];
+							break;
+						}
+					}
+					var progress = (task.progress === undefined || task.progress === null)
+						? null : Number(task.progress);
+					var timing = this.aiTimingFromFrame(task);
 					list.push({
 						id: task.id,
 						tool: task.tool || '',
 						name: task.name || task.tool || '任务',
-						time: Number(task.time) || Date.now(),
+						elapsedBaseMs: timing.elapsedBaseMs,
+						remainingBaseMs: timing.remainingBaseMs,
+						etaMs: timing.etaMs,
+						progress: this.aiMergeProgress(existing, progress),
+						receivedAt: receivedAt,
 						message: task.message || '',
+						stage: task.stage || task.message || '',
 					});
 				}
 				this.aiTasks = list;
@@ -2104,31 +2174,24 @@
 					if (index >= 0)
 						this.aiToolCalls.splice(index, 1);
 				} else {
+					var previous = index >= 0 ? this.aiToolCalls[index] : null;
 					var progress = (frame.progress === undefined || frame.progress === null)
 						? null : Number(frame.progress);
-					var previous = index >= 0 ? this.aiToolCalls[index] : null;
-					var progressAt = 0;
-					if (progress !== null) {
-						if (previous && previous.progress !== null && previous.progress !== undefined
-							&& Number(previous.progress) === progress && previous.progressAt) {
-							// 心跳/重复上报没有改变进度：保留上次变化时间，剩余时间才能平滑减少
-							progressAt = previous.progressAt;
-						} else {
-							progressAt = Date.now();
-						}
-					}
+					// 进度只增不减：服务端重发旧进度/切换阶段时，进度条不往回跳
+					var shownProgress = this.aiMergeProgress(previous, progress);
+					// 服务端只下发秒数：收到帧时换算成毫秒基准，之后再按本地时钟逐秒计数。
+					// 服务端每 5 秒重发一次快照校准，刷新/重连后也不会从 0 重新开始。
+					var timing = this.aiTimingFromFrame(frame);
 					var item = {
 						call_id: frame.call_id,
 						tool: frame.tool || '',
 						name: frame.name || frame.tool || '工具',
 						state: state,
-						time: Number(frame.time) || Date.now(),
-						startedAt: Number(frame.startedAt) || 0,
-						etaMs: Number(frame.eta) || 0,
-						progress: progress,
-						progressAt: progressAt,
-						// 服务器事件时间和本地时间的差，用来把 startedAt 换算到本地时钟
-						serverOffset: (Number(frame.time) || Date.now()) - Date.now(),
+						elapsedBaseMs: timing.elapsedBaseMs,
+						remainingBaseMs: timing.remainingBaseMs,
+						etaMs: timing.etaMs,
+						progress: shownProgress,
+						receivedAt: Date.now(),
 						message: frame.message || '',
 					};
 					if (index >= 0)
@@ -2140,11 +2203,15 @@
 			},
 			/**
 			 * 用 status.toolCalls 全量替换运行中的工具状态（重连/刷新时恢复）。
+			 * <p>
+			 * 快照项直接带最新剩余/已执行秒数，收到即作为逐秒计数的基准。
+			 * </p>
 			 *
 			 * @param {Array} list 状态数组
 			 */
 			aiApplyToolSnapshot: function (list) {
 				var result = [];
+				var receivedAt = Date.now();
 				if (Array.isArray(list)) {
 					for (var i = 0; i < list.length; i++) {
 						var frame = list[i];
@@ -2156,25 +2223,49 @@
 							continue;
 						var progress = (frame.progress === undefined || frame.progress === null)
 							? null : Number(frame.progress);
-						var startedAt = Number(frame.startedAt) || 0;
-						var frameTime = Number(frame.time) || 0;
+						// 同一调用的旧状态：快照里的进度更旧时不要把进度条拉回去
+						var existing = null;
+						for (var k = 0; k < this.aiToolCalls.length; k++) {
+							if (this.aiToolCalls[k].call_id === frame.call_id) {
+								existing = this.aiToolCalls[k];
+								break;
+							}
+						}
+						var timing = this.aiTimingFromFrame(frame);
 						result.push({
 							call_id: frame.call_id,
 							tool: frame.tool || '',
 							name: frame.name || frame.tool || '工具',
 							state: state,
-							time: frameTime || Date.now(),
-							startedAt: startedAt,
-							etaMs: Number(frame.eta) || 0,
-							progress: progress,
-							progressAt: progress !== null ? Date.now() : 0,
-							serverOffset: frameTime ? frameTime - Date.now() : 0,
+							elapsedBaseMs: timing.elapsedBaseMs,
+							remainingBaseMs: timing.remainingBaseMs,
+							etaMs: timing.etaMs,
+							progress: this.aiMergeProgress(existing, progress),
+							receivedAt: receivedAt,
 							message: frame.message || '',
 						});
 					}
 				}
 				this.aiToolCalls = result;
 				this.aiSyncTaskClock();
+			},
+			/**
+			 * 合并同一调用/任务上的进度：只取较大的值，避免进度条往回跳。
+			 *
+			 * @param {Object|null} previous 上一次的对象
+			 * @param {Number|null} progress 本次进度（0~1）
+			 * @return {Number|null} 合并后的进度
+			 */
+			aiMergeProgress: function (previous, progress) {
+				var value = (progress === null || progress === undefined || isNaN(Number(progress)))
+					? null : Math.max(0, Math.min(1, Number(progress)));
+				var old = previous && previous.progress !== null && previous.progress !== undefined
+					&& !isNaN(Number(previous.progress)) ? Number(previous.progress) : null;
+				if (value === null)
+					return old;
+				if (old === null)
+					return value;
+				return Math.max(old, value);
 			},
 			/** 取某个 call_id 当前的状态，没有时返回 null。 */
 			aiToolStatus: function (callId) {
@@ -2192,7 +2283,29 @@
 				this.aiSyncTaskClock();
 			},
 			/**
-			 * 取工具进度：有真实 progress 用真实值；否则按预计时间每 10% 推进，到 ETA 时 90%。
+			 * 工具已经运行了多久（毫秒）。
+			 * <p>
+			 * 以收到帧时的秒数为基准（elapsedBaseMs），之后按本地时钟继续累加；
+			 * 有 eta 时服务端只下发剩余秒数，已执行时间由 eta − 剩余 推导。
+			 * 排队中（帧里没有计时字段）返回 null。
+			 * </p>
+			 *
+			 * @param {Object} tool 工具状态
+			 * @return {Number|null} 已运行毫秒数
+			 */
+			aiToolElapsedMs: function (tool) {
+				if (!tool)
+					return null;
+				var base = tool.elapsedBaseMs;
+				if (base === null || base === undefined)
+					return null;
+				var clientNow = this.aiTaskClock || Date.now();
+				var delta = Math.max(0, clientNow - (Number(tool.receivedAt) || clientNow));
+				return Math.max(0, Number(base) + delta);
+			},
+			/**
+			 * 取工具进度：有真实 progress 用真实值；否则按“已运行时间 / 预计总耗时”合成，
+			 * 每 10% 一档、到预计时间时 90%。
 			 * <p>
 			 * 没有预计时间也没有真实进度时返回 null（页面只显示“执行中”）。
 			 * </p>
@@ -2206,11 +2319,9 @@
 				if (tool.progress !== null && tool.progress !== undefined && !isNaN(Number(tool.progress)))
 					return Math.max(0, Math.min(1, Number(tool.progress)));
 				var eta = Number(tool.etaMs) || 0;
-				var started = Number(tool.startedAt) || 0;
-				if (eta <= 0 || started <= 0)
+				var elapsed = this.aiToolElapsedMs(tool);
+				if (eta <= 0 || elapsed === null)
 					return null;
-				var now = (this.aiTaskClock || Date.now()) + (Number(tool.serverOffset) || 0);
-				var elapsed = Math.max(0, now - started);
 				// 10% 一档：eta/9 一档，到预计时间时正好 90%
 				var step = Math.floor(elapsed / (eta / 9));
 				return Math.min(0.9, Math.max(0, step) * 0.1);
@@ -2223,9 +2334,8 @@
 			/**
 			 * 估算工具剩余时间（毫秒）。
 			 * <p>
-			 * 用预计总耗时 {@code eta}、开始时间和当前百分比一起估算：
-			 * 一路按“eta − 已用时间”兜底，另一路按“eta × (1 − 百分比)”从收到进度起倒数，
-			 * 取较小值，避免百分比粗跳时时间反而变长。时间每秒平滑减少，进度更新时才重新校准。
+			 * 以收到帧时的剩余秒数为基准（remainingBaseMs），之后按本地时钟逐秒递减；
+			 * 没有预计总耗时（帧里没有 remaining）时返回 null。
 			 * </p>
 			 *
 			 * @param {Object} tool 工具状态
@@ -2234,30 +2344,12 @@
 			aiToolRemainingMs: function (tool) {
 				if (!tool)
 					return null;
-				var started = Number(tool.startedAt) || 0;
-				if (started <= 0)
+				var base = tool.remainingBaseMs;
+				if (base === null || base === undefined)
 					return null;
 				var clientNow = this.aiTaskClock || Date.now();
-				var now = clientNow + (Number(tool.serverOffset) || 0);
-				var elapsed = Math.max(0, now - started);
-				var eta = Number(tool.etaMs) || 0;
-				var progress = (tool.progress === null || tool.progress === undefined
-					|| isNaN(Number(tool.progress))) ? null : Math.max(0, Math.min(1, Number(tool.progress)));
-				var remaining = null;
-				if (eta > 0) {
-					var byEta = eta - elapsed;
-					if (progress !== null && tool.progressAt) {
-						var byPercent = eta * (1 - progress)
-							- Math.max(0, clientNow - Number(tool.progressAt));
-						remaining = Math.min(byEta, byPercent);
-					} else {
-						remaining = byEta;
-					}
-					remaining = Math.min(remaining, eta);
-				}
-				if (remaining === null || !isFinite(remaining))
-					return null;
-				return Math.max(0, remaining);
+				var delta = Math.max(0, clientNow - (Number(tool.receivedAt) || clientNow));
+				return Math.max(0, Number(base) - delta);
 			},
 			/** 毫秒数 → “x 分 y 秒”。 */
 			aiDurationText: function (ms) {
@@ -2282,6 +2374,34 @@
 				return '预计剩余 ' + this.aiDurationText(ms);
 			},
 			/**
+			 * 工具已运行时间文案，例如“已用 1 分 05 秒”；不足 1 秒或无法计算时返回空串。
+			 *
+			 * @param {Object} tool 工具状态
+			 * @return {String} 文案
+			 */
+			aiToolElapsedText: function (tool) {
+				var ms = this.aiToolElapsedMs(tool);
+				if (ms === null || ms < 1000)
+					return '';
+				return '已用 ' + this.aiDurationText(ms);
+			},
+			/**
+			 * 工具状态行右侧的计时文案：“已用 X · 预计剩余 Y”。
+			 *
+			 * @param {Object} tool 工具状态
+			 * @return {String} 文案，没有可显示内容时为空串
+			 */
+			aiToolTimingText: function (tool) {
+				var parts = [];
+				var elapsed = this.aiToolElapsedText(tool);
+				var remaining = this.aiToolRemainingText(tool);
+				if (elapsed)
+					parts.push(elapsed);
+				if (remaining)
+					parts.push(remaining);
+				return parts.join(' · ');
+			},
+			/**
 			 * 按需启停任务计时器：有任务或工具状态时每秒刷新 {@code aiTaskClock}，都没有时停止。
 			 */
 			aiSyncTaskClock: function () {
@@ -2298,14 +2418,79 @@
 					this._aiTaskTimer = null;
 				}
 			},
+			/**
+			 * 任务已经运行了多久（毫秒）。
+			 * <p>
+			 * 以收到帧时的秒数为基准（elapsedBaseMs），之后按本地时钟逐秒累加；
+			 * 任务帧始终带已执行秒数，没有计时字段（例如刚创建）时返回 0。
+			 * </p>
+			 */
+			aiTaskElapsedMs: function (task) {
+				if (!task)
+					return 0;
+				var base = task.elapsedBaseMs;
+				if (base === null || base === undefined)
+					return 0;
+				var clientNow = this.aiTaskClock || Date.now();
+				var delta = Math.max(0, clientNow - (Number(task.receivedAt) || clientNow));
+				return Math.max(0, Number(base) + delta);
+			},
 			/** 任务已等待时长（配合 aiTaskClock 每秒刷新），例如“1 分 05 秒”。 */
 			aiTaskElapsed: function (task) {
-				var started = task && task.time ? Number(task.time) : (this.aiTaskClock || Date.now());
-				var seconds = Math.max(0, Math.floor(((this.aiTaskClock || Date.now()) - started) / 1000));
-				var minutes = Math.floor(seconds / 60);
-				var rest = seconds % 60;
-				return minutes > 0 ? minutes + ' 分 ' + (rest < 10 ? '0' + rest : rest) + ' 秒'
-					: rest + ' 秒';
+				return this.aiDurationText(this.aiTaskElapsedMs(task));
+			},
+			/**
+			 * 任务进度：有真实 progress 用真实值；否则按“已运行时间 / 预计总耗时”合成。
+			 *
+			 * @param {Object} task 任务
+			 * @return {Number|null} 0~1 的进度
+			 */
+			aiTaskProgress: function (task) {
+				if (!task)
+					return null;
+				if (task.progress !== null && task.progress !== undefined && !isNaN(Number(task.progress)))
+					return Math.max(0, Math.min(1, Number(task.progress)));
+				var eta = Number(task.etaMs) || 0;
+				if (eta <= 0)
+					return null;
+				var step = Math.floor(this.aiTaskElapsedMs(task) / (eta / 9));
+				return Math.min(0.9, Math.max(0, step) * 0.1);
+			},
+			/** 任务进度的百分比文本，没有进度时返回空串。 */
+			aiTaskProgressText: function (task) {
+				var value = this.aiTaskProgress(task);
+				return value === null ? '' : Math.round(value * 100) + '%';
+			},
+			/**
+			 * 任务剩余时间（毫秒）：以收到帧时的剩余秒数为基准，按本地时钟逐秒递减。
+			 * 没有预计总耗时（帧里没有 remaining）时返回 null。
+			 */
+			aiTaskRemainingMs: function (task) {
+				if (!task)
+					return null;
+				var base = task.remainingBaseMs;
+				if (base === null || base === undefined)
+					return null;
+				var clientNow = this.aiTaskClock || Date.now();
+				var delta = Math.max(0, clientNow - (Number(task.receivedAt) || clientNow));
+				return Math.max(0, Number(base) - delta);
+			},
+			/** 任务剩余时间文案，无法估算时为空串。 */
+			aiTaskRemainingText: function (task) {
+				var ms = this.aiTaskRemainingMs(task);
+				if (ms === null)
+					return '';
+				if (ms <= 1000)
+					return '即将完成';
+				return '预计剩余 ' + this.aiDurationText(ms);
+			},
+			/** 任务条右侧的计时文案：“已用 X · 预计剩余 Y”。 */
+			aiTaskTimingText: function (task) {
+				var parts = ['已用 ' + this.aiTaskElapsed(task)];
+				var remaining = this.aiTaskRemainingText(task);
+				if (remaining)
+					parts.push(remaining);
+				return parts.join(' · ');
 			},
 			/** 任务的展示名称（优先用服务端下发的用户友好简述）。 */
 			aiTaskName: function (task) {
@@ -2419,8 +2604,9 @@
 				this._aiDraftMsgId = null;
 				this._aiDraftText = null;
 				this._aiPendingRefill = null;
-				// 异步任务属于旧会话：切换后不能再显示
+				// 异步任务与工具状态都属于旧会话：切换后不能再显示
 				this.aiTasks = [];
+				this.aiToolCalls = [];
 				this.aiSyncTaskClock();
 				this.aiHideRefillChip();
 			},

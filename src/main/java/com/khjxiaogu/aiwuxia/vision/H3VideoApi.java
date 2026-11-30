@@ -79,8 +79,10 @@ public class H3VideoApi {
 	public static final int SIZE_MULTIPLE = 32;
 	/** H3 的最低资源要求：少于这个份数不允许开始生成（H3 权重约 19.5GB）。 */
 	public static final int MIN_RESOURCE_AMOUNT = 8;
+	/** int8 档运行时固定占用的资源份数。 */
+	public static final int INT8_RESOURCE_AMOUNT = 14;
 	/** NVFP4 档运行时固定占用的资源份数。 */
-	public static final int NVFP4_RESOURCE_AMOUNT = 10;
+	public static final int NVFP4_RESOURCE_AMOUNT = 14;
 	/** 稀疏注意力默认按“保留 10% block + 3% sink”。 */
 	public static final double SPARSE_FACTOR = 0.13;
 	/** 序列小于该 token 数时稀疏注意力自动退回稠密。 */
@@ -93,12 +95,13 @@ public class H3VideoApi {
 	 * </p>
 	 * <ul>
 	 *   <li>{@link #INT8}：19.53GB 主模型，单步 a=4.94e-4、b=3.86e-8，默认 8 步；</li>
-	 *   <li>{@link #NVFP4}：10.86GB 主模型，单步 a=6.10e-4、b=4.80e-8，默认 6 步，运行时占 10 份资源。</li>
+	 *   <li>{@link #NVFP4}：10.86GB 主模型，单步 a=6.10e-4、b=4.80e-8，默认 6 步。</li>
 	 * </ul>
+	 * 两档运行时都固定占用 {@value #INT8_RESOURCE_AMOUNT} 份资源（默认总容量 14 份，即独占）。
 	 */
 	public enum ModelTier {
 		/** int8 主模型（H3 视频制作）。 */
-		INT8("int8", DEFAULT_UNET, 4.94e-4, 3.86e-8, 38.42, 8, 0),
+		INT8("int8", DEFAULT_UNET, 4.94e-4, 3.86e-8, 38.42, 8, INT8_RESOURCE_AMOUNT),
 		/** NVFP4 主模型（简单动图）。 */
 		NVFP4("nvfp4", NVFP4_UNET, 6.10e-4, 4.80e-8, 30.55, 6, NVFP4_RESOURCE_AMOUNT);
 

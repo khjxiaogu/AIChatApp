@@ -4,29 +4,39 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MCP 访问令牌</title>
+<script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
+<script src="theme.js"></script>
+<script src="echarts.min.js"></script>
+<script>
+  // 本机 echarts.min.js 不可用时退回 CDN（同步加载，保证后续脚本能用）
+  if (!window.echarts) {
+    document.write('<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"><\/script>');
+  }
+</script>
 <style>
   :root {
-    color-scheme: light dark;
-    --bg: #f5f6f8;
+    color-scheme: dark;
+    --bg: #f5f7fb;
     --card: #ffffff;
-    --text: #202124;
-    --muted: #6b7280;
-    --line: #e5e7eb;
-    --primary: #2563eb;
+    --text: #1e2a3e;
+    --muted: #5b6e8c;
+    --line: #e9ecef;
+    --primary: #1e6fdf;
     --danger: #dc2626;
     --ok: #059669;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #14161a;
-      --card: #1d2026;
-      --text: #e8eaed;
-      --muted: #9aa0a6;
-      --line: #2f333b;
-      --primary: #60a5fa;
-      --danger: #f87171;
-      --ok: #34d399;
-    }
+  html.day-mode {
+    color-scheme: light;
+  }
+  html:not(.day-mode) {
+    --bg: #10141a;
+    --card: #1b212a;
+    --text: #dfe6ef;
+    --muted: #93a3b8;
+    --line: #2b333e;
+    --primary: #60a5fa;
+    --danger: #f87171;
+    --ok: #34d399;
   }
   * { box-sizing: border-box; }
   body {
@@ -45,6 +55,12 @@
     gap: 12px;
     flex-wrap: wrap;
   }
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
   .button-link {
     display: inline-block;
     padding: 7px 12px;
@@ -56,12 +72,22 @@
     white-space: nowrap;
   }
   .button-link:hover { background: color-mix(in srgb, var(--primary) 10%, transparent); }
+  .theme-toggle {
+    background: transparent;
+    border: 1px solid var(--primary);
+    border-radius: 8px;
+    color: var(--primary);
+    padding: 7px 12px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .theme-toggle:hover { background: color-mix(in srgb, var(--primary) 10%, transparent); }
   .wrap { max-width: 980px; margin: 0 auto; }
   .sub { color: var(--muted); margin-bottom: 20px; }
   .card {
     background: var(--card);
     border: 1px solid var(--line);
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 16px;
     margin-bottom: 16px;
   }
@@ -160,6 +186,21 @@
   .tts-try select { min-width: 160px; max-width: 100%; }
   .tts-try audio { width: 100%; }
   .tts-hint { color: var(--muted); font-size: 12px; }
+  /* 消费图表：按工具类型 + 按时间 */
+  .chart-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px;
+  }
+  .chart-box {
+    min-width: 0;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--card);
+  }
+  .chart-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .chart-dom { width: 100%; height: 300px; }
   @media (max-width: 720px) {
     body { padding: 14px; }
     .card { padding: 12px; }
@@ -172,6 +213,7 @@
     .token-form { grid-template-columns: minmax(0, 1fr); gap: 12px; }
     .token-form .field-action button { width: 100%; }
     .prompt-head button { width: 100%; }
+    .chart-dom { height: 260px; }
   }
 </style>
 </head>
@@ -179,7 +221,10 @@
 <div class="wrap">
   <div class="page-head">
     <h1>MCP 访问令牌</h1>
-    <a class="button-link" id="quotaLink">查看配额</a>
+    <div class="head-actions">
+      <button class="theme-toggle" id="themeToggle" type="button">🌙 黑夜</button>
+      <a class="button-link" id="quotaLink">查看配额</a>
+    </div>
   </div>
   <p class="sub">
     访问令牌用于让外部 MCP 客户端（如 Claude、VS Code、自建脚本）调用本服务的工具。
@@ -233,6 +278,42 @@
       </div>
       <pre id="exampleBox" class="mono" style="display:none; overflow:auto; background:var(--bg); padding:10px; border-radius:8px"></pre>
     </div>
+  </div>
+
+  <div class="card">
+    <h2>我的令牌</h2>
+    <div id="tokens"></div>
+  </div>
+
+  <div class="card">
+    <h2>消费图表</h2>
+    <div class="row" style="margin-bottom:8px; justify-content:space-between">
+      <button id="refreshUsage">刷新</button>
+      <span class="muted" id="usageSummary"></span>
+    </div>
+    <div class="chart-grid" id="chartGrid" style="display:none">
+      <div class="chart-box">
+        <div class="chart-title">按工具类型</div>
+        <div class="chart-dom" id="toolChart"></div>
+      </div>
+      <div class="chart-box">
+        <div class="chart-title">按时间（最近 30 天）</div>
+        <div class="chart-dom" id="timeChart"></div>
+      </div>
+    </div>
+    <div id="usageEmpty" class="empty" style="display:none">暂无消费记录。</div>
+  </div>
+
+  <div class="card">
+    <h2>最近流水明细</h2>
+    <div class="row" style="margin-bottom:8px">
+      <label for="recordLimit">最近条数</label>
+      <input id="recordLimit" type="number" min="1" max="500" value="10" style="width:100px"
+             title="最多显示最近多少条调用记录">
+      <button id="refreshRecords">刷新</button>
+      <span class="muted" id="recordsSummary"></span>
+    </div>
+    <div id="usageRecords"><div class="empty">加载中…</div></div>
   </div>
 
   <div class="card">
@@ -333,21 +414,6 @@
       <textarea id="ttsText" placeholder="输入要朗读的文本">你好，欢迎来到江湖。</textarea>
       <audio id="ttsPlayer" controls style="display:none"></audio>
     </div>
-  </div>
-
-  <div class="card">
-    <h2>我的令牌</h2>
-    <div id="tokens"></div>
-  </div>
-
-  <div class="card">
-    <h2>消费记录</h2>
-    <div class="row" style="margin-bottom:8px">
-      <label for="limit">最近条数</label>
-      <input id="limit" type="number" min="1" max="500" value="50" style="width:100px">
-      <button id="refreshUsage">刷新</button>
-    </div>
-    <div id="usage"></div>
   </div>
 
   <div id="error" class="error"></div>
@@ -620,26 +686,274 @@
         revokeToken(button.getAttribute('data-revoke'), button.textContent === '删除');
       });
     });
-    await loadUsage(tokens);
+    tokenNameMap = {};
+    tokens.forEach(function (token) {
+      tokenNameMap[token.id] = token.name || token.tokenPrefix;
+    });
+    await loadUsage();
+    await loadUsageRecords();
   }
 
-  async function loadUsage(tokens) {
-    var limit = Math.max(1, Math.min(500, Number(document.getElementById('limit').value) || 50));
-    var data = await api('/usage?limit=' + limit);
-    var stats = data.statistics || {};
-    document.getElementById('callTotal').textContent = stats.callTotal || 0;
-    document.getElementById('costTotal').textContent = stats.costTotal || 0;
-    var tokenNames = {};
-    (tokens || []).forEach(function (token) { tokenNames[token.id] = token.name || token.tokenPrefix; });
+  var usageRecords = [];
+  var tokenNameMap = {};
+  var lastChartData = null;
+  var lastChartSummary = '';
+  var toolChart = null;
+  var timeChart = null;
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function round2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+  function dayKey(date) {
+    return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate());
+  }
+
+  // 图表配色跟随白天/黑夜（与页面主题共用 aiwuxia_theme）
+  function chartTheme() {
+    var day = window.AIWuxiaTheme ? AIWuxiaTheme.isDay() : true;
+    return day ? {
+      text: '#1e2a3e', muted: '#5b6e8c', axis: '#cbd5e1', split: '#e2e8f0',
+      tooltipBg: 'rgba(255,255,255,0.96)', tooltipBorder: '#cbd5e6', pieBorder: '#ffffff'
+    } : {
+      text: '#e6edf6', muted: '#93a3b8', axis: '#33404e', split: '#2b333e',
+      tooltipBg: 'rgba(27,33,42,0.96)', tooltipBorder: '#2b333e', pieBorder: '#1b212a'
+    };
+  }
+
+  var CHART_COLORS = ['#3b82f6', '#f97316', '#10b981', '#a855f7', '#ef4444', '#eab308', '#06b6d4', '#ec4899'];
+
+  // 把“工具汇总 + 按日明细”整理成图表数据；工具过多时合并为“其他”
+  function assembleChartData(toolCost, toolCalls, dayTool, days) {
+    var tools = Object.keys(toolCost).sort(function (a, b) { return toolCost[b] - toolCost[a]; });
+    var MAX = 8;
+    var top = tools.slice(0, MAX);
+    var others = tools.slice(MAX);
+    var series = top.map(function (tool) {
+      return { name: tool, data: days.map(function (d) { return round2(dayTool[d][tool] || 0); }) };
+    });
+    if (others.length) {
+      series.push({
+        name: '其他',
+        data: days.map(function (d) {
+          var sum = 0;
+          others.forEach(function (tool) { sum += dayTool[d][tool] || 0; });
+          return round2(sum);
+        })
+      });
+    }
+    var pie = top.map(function (tool) { return { name: tool, value: round2(toolCost[tool]) }; });
+    if (others.length) {
+      var otherCost = 0;
+      others.forEach(function (tool) { otherCost += toolCost[tool]; });
+      pie.push({ name: '其他', value: round2(otherCost) });
+    }
+    return { days: days, series: series, pie: pie, toolCalls: toolCalls };
+  }
+
+  // 旧接口回退：从最近记录汇总
+  function buildUsageCharts(records) {
+    var toolCost = {}, toolCalls = {}, dayTool = {}, daySet = {};
+    records.forEach(function (record) {
+      var cost = Number(record.cost) || 0;
+      var tool = record.tool || '未知工具';
+      toolCost[tool] = (toolCost[tool] || 0) + cost;
+      toolCalls[tool] = (toolCalls[tool] || 0) + 1;
+      var date = new Date(Number(record.createdAt));
+      if (!isFinite(date.getTime())) return;
+      var key = dayKey(date);
+      if (!dayTool[key]) { dayTool[key] = {}; daySet[key] = true; }
+      dayTool[key][tool] = (dayTool[key][tool] || 0) + cost;
+    });
+    var days = Object.keys(daySet).sort();
+    if (days.length > 30) days = days.slice(-30);
+    return assembleChartData(toolCost, toolCalls, dayTool, days);
+  }
+
+  // 新聚合接口：直接用后端汇总结果
+  function buildUsageChartsFromAggregate(payload) {
+    var toolCost = {}, toolCalls = {}, dayTool = {}, daySet = {};
+    (payload.tools || []).forEach(function (item) {
+      var tool = item.tool || '未知工具';
+      toolCost[tool] = Number(item.cost) || 0;
+      toolCalls[tool] = Number(item.calls) || 0;
+    });
+    (payload.daily || []).forEach(function (item) {
+      var day = item.date;
+      if (!day) return;
+      var tool = item.tool || '未知工具';
+      if (!dayTool[day]) { dayTool[day] = {}; daySet[day] = true; }
+      dayTool[day][tool] = (dayTool[day][tool] || 0) + (Number(item.cost) || 0);
+    });
+    var days = Object.keys(daySet).sort();
+    if (days.length > 30) days = days.slice(-30);
+    return assembleChartData(toolCost, toolCalls, dayTool, days);
+  }
+
+  function disposeUsageCharts() {
+    if (toolChart) { toolChart.dispose(); toolChart = null; }
+    if (timeChart) { timeChart.dispose(); timeChart = null; }
+  }
+
+  function drawUsageCharts(data) {
+    if (!data || !window.echarts) return;
+    var t = chartTheme();
+
+    if (toolChart) toolChart.dispose();
+    toolChart = echarts.init(document.getElementById('toolChart'));
+    toolChart.setOption({
+      color: CHART_COLORS,
+      tooltip: {
+        trigger: 'item',
+        backgroundColor: t.tooltipBg,
+        borderColor: t.tooltipBorder,
+        borderWidth: 1,
+        textStyle: { color: t.text, fontSize: 12 },
+        formatter: function (p) {
+          var calls = data.toolCalls[p.name];
+          return p.marker + p.name + '<br/>消费: ' + p.value + '（' + p.percent + '%）' +
+            (calls ? '<br/>调用: ' + calls + ' 次' : '');
+        }
+      },
+      legend: {
+        type: 'scroll', bottom: 0, icon: 'circle', itemWidth: 8, itemHeight: 8,
+        textStyle: { color: t.muted, fontSize: 11 }
+      },
+      series: [{
+        type: 'pie',
+        radius: ['38%', '64%'],
+        center: ['50%', '42%'],
+        avoidLabelOverlap: true,
+        itemStyle: { borderColor: t.pieBorder, borderWidth: 2, borderRadius: 4 },
+        label: { show: false },
+        data: data.pie
+      }]
+    }, true);
+
+    if (timeChart) timeChart.dispose();
+    timeChart = echarts.init(document.getElementById('timeChart'));
+    timeChart.setOption({
+      color: CHART_COLORS,
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        backgroundColor: t.tooltipBg,
+        borderColor: t.tooltipBorder,
+        borderWidth: 1,
+        textStyle: { color: t.text, fontSize: 12 },
+        formatter: function (params) {
+          if (!params || !params.length) return '';
+          var lines = [params[0].axisValue];
+          params.forEach(function (p) {
+            if (Number(p.value)) lines.push(p.marker + p.seriesName + ': ' + p.value);
+          });
+          return lines.join('<br/>');
+        }
+      },
+      legend: {
+        type: 'scroll', top: 0, icon: 'circle', itemWidth: 8, itemHeight: 8,
+        textStyle: { color: t.muted, fontSize: 11 }
+      },
+      grid: { left: 8, right: 12, top: 34, bottom: 8, containLabel: true },
+      xAxis: {
+        type: 'category', data: data.days, axisTick: { show: false },
+        axisLine: { lineStyle: { color: t.axis } },
+        axisLabel: {
+          color: t.muted, fontSize: 10, hideOverlap: true,
+          formatter: function (value) { return String(value).slice(5); }
+        }
+      },
+      yAxis: {
+        type: 'value', name: '消费', nameTextStyle: { color: t.muted, fontSize: 11 },
+        splitLine: { lineStyle: { type: 'dashed', color: t.split } },
+        axisLabel: { color: t.muted, fontSize: 10 }
+      },
+      series: data.series.map(function (s) {
+        return {
+          name: s.name, type: 'bar', stack: 'total', barMaxWidth: 26,
+          data: s.data, itemStyle: { borderRadius: [2, 2, 0, 0] }
+        };
+      })
+    }, true);
+  }
+
+  function showUsageCharts(data, summary) {
+    lastChartData = data;
+    lastChartSummary = summary || '';
+    var grid = document.getElementById('chartGrid');
+    var empty = document.getElementById('usageEmpty');
+    var summaryEl = document.getElementById('usageSummary');
+    var hasData = !!(data && data.pie && data.pie.length);
+    if (!hasData) {
+      disposeUsageCharts();
+      if (grid) grid.style.display = 'none';
+      if (empty) empty.style.display = 'block';
+      if (summaryEl) summaryEl.textContent = '';
+      return;
+    }
+    if (!window.echarts) {
+      disposeUsageCharts();
+      if (grid) grid.style.display = 'none';
+      if (empty) { empty.style.display = 'block'; empty.textContent = '图表组件加载失败。'; }
+      return;
+    }
+    if (grid) grid.style.display = 'grid';
+    if (empty) empty.style.display = 'none';
+    if (summaryEl) summaryEl.textContent = lastChartSummary;
+    drawUsageCharts(data);
+  }
+
+  async function loadUsage() {
+    var data = null;
+    try {
+      data = await api('/usage/charts?days=30');
+    } catch (ignored) {
+      // 旧后端没有聚合接口：退回最近 500 条记录，在前端汇总
+    }
+    if (data) {
+      var stats = data.statistics || {};
+      document.getElementById('callTotal').textContent = stats.callTotal || 0;
+      document.getElementById('costTotal').textContent = stats.costTotal || 0;
+      var summary = '近 30 天 · 调用 ' + (data.rangeCalls || 0) + ' 次 · 消费 ' + (data.rangeCost || 0);
+      showUsageCharts(buildUsageChartsFromAggregate(data), summary);
+      return;
+    }
+    data = await api('/usage?limit=500');
+    var fallbackStats = data.statistics || {};
+    document.getElementById('callTotal').textContent = fallbackStats.callTotal || 0;
+    document.getElementById('costTotal').textContent = fallbackStats.costTotal || 0;
+    usageRecords = data.records || [];
+    var chartData = usageRecords.length ? buildUsageCharts(usageRecords) : null;
+    showUsageCharts(chartData, chartData
+      ? ('最近 ' + usageRecords.length + ' 条 · ' + chartData.days.length + ' 天') : '');
+  }
+
+  /** 最近流水明细：默认显示最近 10 条，条数可在输入框调整。 */
+  async function loadUsageRecords() {
+    var input = document.getElementById('recordLimit');
+    var limit = Math.max(1, Math.min(500, Number(input && input.value) || 10));
+    if (input) {
+      input.value = limit;
+    }
+    var box = document.getElementById('usageRecords');
+    var summary = document.getElementById('recordsSummary');
+    var data;
+    try {
+      data = await api('/usage?limit=' + limit);
+    } catch (ex) {
+      if (summary) summary.textContent = '';
+      if (box) box.innerHTML = '<div class="empty">读取消费记录失败：' + esc(ex.message) + '</div>';
+      return;
+    }
     var records = data.records || [];
+    if (summary) summary.textContent = records.length ? ('共 ' + records.length + ' 条') : '';
     if (!records.length) {
-      document.getElementById('usage').innerHTML = '<div class="empty">暂无消费记录。</div>';
+      if (box) box.innerHTML = '<div class="empty">暂无消费记录。</div>';
       return;
     }
     var rows = records.map(function (record) {
+      var tokenName = tokenNameMap[record.tokenId] || ('#' + record.tokenId);
       return '<tr>' +
         '<td class="muted">' + esc(record.createdAtText || fmtTime(record.createdAt)) + '</td>' +
-        '<td>' + esc(tokenNames[record.tokenId] || ('#' + record.tokenId)) + '</td>' +
+        '<td>' + esc(tokenName) + '</td>' +
         '<td class="mono">' + esc(record.tool) + '</td>' +
         '<td title="调用费 ' + esc(record.callCost) + ' + 内部用量 ' + esc(record.usageCost) + '">' +
         esc(record.cost) + '</td>' +
@@ -648,10 +962,11 @@
         '<td class="muted wrap-cell">' + esc(record.error || '') + '</td>' +
         '</tr>';
     }).join('');
-    document.getElementById('usage').innerHTML = '<div class="table-wrap"><table><thead><tr><th>时间</th><th>令牌</th><th>工具</th>' +
-      '<th>消费</th><th>结果</th><th>耗时</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+    if (box) {
+      box.innerHTML = '<div class="table-wrap"><table><thead><tr><th>时间</th><th>令牌</th><th>工具</th>' +
+        '<th>消费</th><th>结果</th><th>耗时</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+    }
   }
-
   async function revokeToken(id, remove) {
     var action = remove ? '删除' : '停用';
     if (!confirm('确认要' + action + '该令牌吗？')) {
@@ -714,6 +1029,12 @@
   document.getElementById('refreshUsage').addEventListener('click', function () {
     loadTokens().catch(function (ex) { showError(ex.message); });
   });
+  document.getElementById('refreshRecords').addEventListener('click', function () {
+    loadUsageRecords().catch(function (ex) { showError(ex.message); });
+  });
+  document.getElementById('recordLimit').addEventListener('change', function () {
+    loadUsageRecords().catch(function (ex) { showError(ex.message); });
+  });
   document.getElementById('copy').addEventListener('click', function () {
     var input = document.getElementById('createdToken');
     input.select();
@@ -737,6 +1058,25 @@
     event.preventDefault();
     var box = document.getElementById('exampleBox');
     box.style.display = box.style.display === 'none' ? 'block' : 'none';
+  });
+
+  function refreshThemeButton() {
+    var button = document.getElementById('themeToggle');
+    if (!button || !window.AIWuxiaTheme) return;
+    var day = AIWuxiaTheme.isDay();
+    button.textContent = day ? '☀️ 白天' : '🌙 黑夜';
+    button.title = day ? '切换到黑夜模式' : '切换到白天模式';
+  }
+  document.getElementById('themeToggle').addEventListener('click', function () {
+    if (window.AIWuxiaTheme) AIWuxiaTheme.toggle();
+    refreshThemeButton();
+    // 图表配色跟随主题，切换后重绘
+    if (lastChartData) drawUsageCharts(lastChartData);
+  });
+  refreshThemeButton();
+  window.addEventListener('resize', function () {
+    if (toolChart) toolChart.resize();
+    if (timeChart) timeChart.resize();
   });
 
   document.getElementById('quotaLink').href = withPageQuery(PAGE_BASE + '/usage');

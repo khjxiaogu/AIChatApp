@@ -36,7 +36,7 @@ public class FetchMcp {
 	 */
 	public static ToolData createWebView(ObjectStorageProvider tos) {
 		return new ToolData.Builder("web_view", "获取链接指定的内容，只支持ftp/http/https链接，对于图片会下载并产生图片id，对于文本或者网页会生成总结").putParam("url", "网页链接", "网页链接")
-				.presenter(ToolCallPresenter.ofArgument("查看网页", "url"))
+				.presenter(ToolCallPresenter.ofArgument("查看网页", "url")).sessionOnly()
 				.toolText((data, output, manager) -> {
 					try {
 						JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
@@ -61,7 +61,7 @@ public class FetchMcp {
 	 */
 	public static ToolData createMoegirlSearch(ObjectStorageProvider tos) {
 		return new ToolData.Builder("moegirl_search", "搜索萌娘百科，如果有不知道的人物、角色或作品在这搜索。").putParam("keyword", "关键词", "关键词")
-				.presenter(ToolCallPresenter.ofArgument("搜索萌娘百科", "keyword"))
+				.presenter(ToolCallPresenter.ofArgument("搜索萌娘百科", "keyword")).sessionOnly()
 				.toolText((data, output, manager) -> {
 					try {
 						JsonObject jo = JsonParser.parseString(data).getAsJsonObject();

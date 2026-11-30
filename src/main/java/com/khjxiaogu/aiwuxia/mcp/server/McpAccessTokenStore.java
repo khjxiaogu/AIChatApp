@@ -13,8 +13,11 @@ import java.sql.Types;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpException;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpProtocol;
@@ -1026,6 +1029,121 @@ public class McpAccessTokenStore {
         } catch (SQLException ex) {
             ex.printStackTrace();
         }
+        return json;
+    }
+
+    /**
+     * 消费图表聚合：按工具类型与按日汇总最近若干天的调用。
+     * <p>
+     * 供管理页图表使用，避免把大量明细记录下发到前端再汇总。
+     * 返回的 {@code daily} 是“日期 × 工具”的汇总行，前端可直接堆叠成按时间的柱状图；
+     * 日期分组使用 JVM 时区，与记录里的 {@code createdAtText} 保持一致。
+     * </p>
+     *
+     * @param uid  用户 ID，null 表示统计全部用户
+     * @param days 统计天数（1..365）
+     * @return {@code spanDays/from/to/rangeCalls/rangeCost/tools[]/daily[]}
+     */
+    public synchronized JsonObject usageCharts(String uid, int days) {
+        int span = Math.max(1, Math.min(365, days));
+        long now = System.currentTimeMillis();
+        long from = now - span * 24L * 60 * 60 * 1000L;
+        String userFilter = uid == null || uid.trim().isEmpty() ? null : uid.trim();
+        String userClause = userFilter == null ? "" : " AND uid = ?";
+        JsonObject json = new JsonObject();
+        json.addProperty("spanDays", span);
+        json.addProperty("from", from);
+        json.addProperty("to", now);
+        JsonArray tools = new JsonArray();
+        JsonArray daily = new JsonArray();
+        long rangeCalls = 0;
+        long rangeCost = 0;
+        try {
+            // 区间汇总
+            String totalsSql = "SELECT COUNT(*) AS calls, SUM(cost) AS cost"
+                    + " FROM mcp_tool_call_log WHERE created_at >= ?" + userClause;
+            try (PreparedStatement ps = database.prepareStatement(totalsSql)) {
+                ps.setLong(1, from);
+                if (userFilter != null) {
+                    ps.setString(2, userFilter);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        rangeCalls = rs.getLong("calls");
+                        rangeCost = rs.getLong("cost");
+                    }
+                }
+            }
+            // 按工具类型
+            String toolSql = "SELECT tool, COUNT(*) AS calls, SUM(cost) AS cost,"
+                    + " SUM(call_cost) AS callCost, SUM(usage_cost) AS usageCost"
+                    + " FROM mcp_tool_call_log WHERE created_at >= ?" + userClause
+                    + " GROUP BY tool ORDER BY cost DESC";
+            try (PreparedStatement ps = database.prepareStatement(toolSql)) {
+                ps.setLong(1, from);
+                if (userFilter != null) {
+                    ps.setString(2, userFilter);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        JsonObject item = new JsonObject();
+                        item.addProperty("tool", rs.getString("tool"));
+                        item.addProperty("calls", rs.getLong("calls"));
+                        item.addProperty("cost", rs.getLong("cost"));
+                        item.addProperty("callCost", rs.getLong("callCost"));
+                        item.addProperty("usageCost", rs.getLong("usageCost"));
+                        tools.add(item);
+                    }
+                }
+            }
+            // 日期 × 工具：用 JVM 时区分组，避免 SQLite localtime 与记录文本不一致
+            Map<String, Map<String, long[]>> grouped = new LinkedHashMap<>();
+            String dailySql = "SELECT created_at, tool, cost"
+                    + " FROM mcp_tool_call_log WHERE created_at >= ?" + userClause
+                    + " ORDER BY created_at ASC";
+            SimpleDateFormat dayFormat = new SimpleDateFormat("yyyy-MM-dd");
+            try (PreparedStatement ps = database.prepareStatement(dailySql)) {
+                ps.setLong(1, from);
+                if (userFilter != null) {
+                    ps.setString(2, userFilter);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String day = dayFormat.format(new Date(rs.getLong("created_at")));
+                        String tool = rs.getString("tool");
+                        long cost = rs.getLong("cost");
+                        Map<String, long[]> byTool = grouped.get(day);
+                        if (byTool == null) {
+                            byTool = new LinkedHashMap<>();
+                            grouped.put(day, byTool);
+                        }
+                        long[] agg = byTool.get(tool);
+                        if (agg == null) {
+                            agg = new long[2];
+                            byTool.put(tool, agg);
+                        }
+                        agg[0]++;
+                        agg[1] += cost;
+                    }
+                }
+            }
+            for (Map.Entry<String, Map<String, long[]>> dayEntry : grouped.entrySet()) {
+                for (Map.Entry<String, long[]> toolEntry : dayEntry.getValue().entrySet()) {
+                    JsonObject item = new JsonObject();
+                    item.addProperty("date", dayEntry.getKey());
+                    item.addProperty("tool", toolEntry.getKey());
+                    item.addProperty("calls", toolEntry.getValue()[0]);
+                    item.addProperty("cost", toolEntry.getValue()[1]);
+                    daily.add(item);
+                }
+            }
+        } catch (SQLException ex) {
+            ex.printStackTrace();
+        }
+        json.add("tools", tools);
+        json.add("daily", daily);
+        json.addProperty("rangeCalls", rangeCalls);
+        json.addProperty("rangeCost", rangeCost);
         return json;
     }
 

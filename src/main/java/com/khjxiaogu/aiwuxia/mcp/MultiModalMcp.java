@@ -97,7 +97,7 @@ public class MultiModalMcp {
 						+ "描述中的分析仅供参考，你需要独立判断是否正确。")
 				.putUrlParam("video_id", "输入视频", "视频ID")
 				.putParam("prompt", "要从视频里确认的内容或关注点，不允许为空；视频理解必须靠它辅助识别", "提示词")
-				.presenter(ToolCallPresenter.ofBrief(call -> "观看视频"))
+				.presenter(ToolCallPresenter.ofBrief(call -> "观看视频")).sessionOnly()
 				.tool((data, output, manager) -> {
 					try {
 						JsonObject jo = JsonParser.parseString(data).getAsJsonObject();

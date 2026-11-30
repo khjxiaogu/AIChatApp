@@ -123,6 +123,8 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
     private static final long PUBLIC_BATCH_MAX_INTERVAL_MS = 20000L;
     /** @ 消息统一等待 2 秒再回复；期间再次 @ 不重复触发。 */
     private static final long PUBLIC_AT_DEBOUNCE_MS = 2000L;
+    /** 协议消息没带群成员角色时，向适配器查询的最长等待。 */
+    private static final long MEMBER_ROLE_TIMEOUT_MS = 1500L;
     private final ScheduledExecutorService publicDebounce = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "multi-public-debounce");
         thread.setDaemon(true);
@@ -314,6 +316,55 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         return false;
     }
 
+    /**
+     * 发言者是否群管理：协议给出的群主/管理员角色优先，其次看该群会话配置的 {@code adminId}。
+     * <p>QQ 官方机器人事件不提供群成员角色，此时只能靠配置里的 adminId 标记。</p>
+     *
+     * @param groupId 群 id
+     * @param msg     入站消息
+     * @return true 表示按群管理处理
+     */
+    private boolean isGroupAdmin(String groupId, IncomingMessage msg) {
+        if (msg == null) {
+            return false;
+        }
+        String role = msg.getSenderRole();
+        if (role == null || role.trim().isEmpty()) {
+            // 协议消息没带角色时向适配器查询：QQ 官方会调成员信息接口并缓存 member_role
+            role = queryGroupMemberRole(groupId, msg.getSenderId());
+        }
+        if ("owner".equalsIgnoreCase(role) || "admin".equalsIgnoreCase(role)) {
+            return true;
+        }
+        String senderId = msg.getSenderId();
+        if (senderId == null || senderId.trim().isEmpty()) {
+            return false;
+        }
+        for (MultiAgentConfig.Session session : multi.publicSessions) {
+            if (session.id.equals(groupId) && session.adminIds.contains(senderId.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 查询群成员角色，带短超时；查不到返回空串。
+     * <p>结果由适配器自行缓存（QQ 官方写进 profile-cache.json），同一成员不会每条消息都请求。</p>
+     */
+    private String queryGroupMemberRole(String groupId, String memberId) {
+        if (groupId == null || memberId == null || memberId.trim().isEmpty()) {
+            return "";
+        }
+        try {
+            String role = getAdapter().getGroupMemberRole(groupId, memberId.trim())
+                    .get(MEMBER_ROLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            return role == null ? "" : role.trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     private boolean isPrivateUser(String userId) {
         for (MultiAgentConfig.Session session : multi.privateSessions) {
             if (session.enabled && session.id.equals(userId)) {
@@ -339,6 +390,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         String text = buildBody(msg);
         recordGroup(groupId, msg.getMessageId(), msg.getSenderId(), msg.getSenderName(), text);
         MultiAgentSession target = findPublicAgent(groupId);
+        String adminAttr = isGroupAdmin(groupId, msg) ? " admin=\"true\"" : "";
         for (AIGroupSession session : getSessions()) {
             if (!(session instanceof MultiAgentSession)) {
                 continue;
@@ -349,7 +401,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
             }
             String line = groupUpdateNotice(agent, groupId) + "<message senderName=\""
                     + escape(msg.getSenderName()) + "\" senderId=\"" + escape(msg.getSenderId())
-                    + "\" id=\"" + escape(msg.getMessageId()) + "\">"
+                    + "\" id=\"" + escape(msg.getMessageId()) + "\"" + adminAttr + ">"
                     + text + "</message>";
             agent.addMessage(msg.getMessageId(),
                     Collections.singletonList(() -> new PlainText(line)), false);

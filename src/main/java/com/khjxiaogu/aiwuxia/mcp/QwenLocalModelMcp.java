@@ -27,13 +27,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
@@ -45,6 +46,7 @@ import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
 import com.khjxiaogu.aiwuxia.modelproxy.api.QwenParams;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 import com.khjxiaogu.aiwuxia.vision.QwenImageApi;
 
 /**
@@ -118,33 +120,28 @@ public class QwenLocalModelMcp implements ToolProvider {
 		if (async) {
 			builder.async();
 		}
-		return builder.tool((data, output, manager) -> {
-			CompletableFuture<ToolResult> future = CompletableFuture.supplyAsync(() -> {
-				try {
-					JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
-					String prompt = JsonConfig.getNonBlankString(jo, "prompt", "");
-					if (prompt.isEmpty()) {
-						return ToolResult.text("参数错误：缺少提示词 prompt。");
-					}
-					boolean fast = JsonConfig.getBool(jo, "fast", false);
-					int[] size = QwenImageMcp.dimensions(JsonConfig.getNonBlankString(jo, "resolution", "3:4"), fast);
-					String reqid = UUID.randomUUID().toString();
-					QwenParams params = new QwenParams(QwenParams.TEXT2IMAGE, prompt,
-							JsonConfig.getNonBlankString(jo, "negative", ""), size[0], size[1],
-							fast ? QwenImageApi.FAST_STEPS : QwenImageApi.DEFAULT_STEPS, QwenImageApi.DEFAULT_CFG,
-							QwenImageApi.randomSeed(), fast, List.of());
-					List<QwenImageApi.ImageResult> images = generate(
-							LocalModelCall.qwen(reqid, params, null));
-					return QwenImageMcp.uploadResults(tos, images, "图片生成成功", output);
-				} catch (IllegalArgumentException ex) {
-					return ToolResult.text("参数错误：" + ex.getMessage());
-				} catch (Throwable ex) {
-					return ToolResult.failure("Qwen Image 生成失败：" + failureMessage(ex));
+		return builder.tool((data, output, manager) -> ToolJob.supply(job -> {
+			try {
+				JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
+				String prompt = JsonConfig.getNonBlankString(jo, "prompt", "");
+				if (prompt.isEmpty()) {
+					return ToolResult.text("参数错误：缺少提示词 prompt。");
 				}
-			});
-			// 同步工具直接等待结果，异步工具由 ToolCallManager 登记为后台任务
-			return async ? future : CompletableFuture.completedFuture(future.join());
-		}).build();
+				boolean fast = JsonConfig.getBool(jo, "fast", false);
+				int[] size = QwenImageMcp.dimensions(JsonConfig.getNonBlankString(jo, "resolution", "3:4"), fast);
+				String reqid = UUID.randomUUID().toString();
+				QwenParams params = new QwenParams(QwenParams.TEXT2IMAGE, prompt,
+						JsonConfig.getNonBlankString(jo, "negative", ""), size[0], size[1],
+						fast ? QwenImageApi.FAST_STEPS : QwenImageApi.DEFAULT_STEPS, QwenImageApi.DEFAULT_CFG,
+						QwenImageApi.randomSeed(), fast, List.of());
+				List<QwenImageApi.ImageResult> images = generate(LocalModelCall.qwen(reqid, params, null), job);
+				return QwenImageMcp.uploadResults(tos, images, "图片生成成功", output);
+			} catch (IllegalArgumentException ex) {
+				return ToolResult.text("参数错误：" + ex.getMessage());
+			} catch (Throwable ex) {
+				return ToolResult.failure("Qwen Image 生成失败：" + failureMessage(ex));
+			}
+		})).build();
 	}
 
 	private ToolData createEditTool() {
@@ -158,7 +155,7 @@ public class QwenLocalModelMcp implements ToolProvider {
 				.putParam("fast", "是否使用 8 步加速 LoRA，默认 false。", "极速草稿")
 				.presenter(ToolCallPresenter.ofArgument("Qwen 改图", "prompt"))
 				.async()
-				.tool((data, output, manager) -> CompletableFuture.supplyAsync(() -> {
+				.tool((data, output, manager) -> ToolJob.supply(job -> {
 					try {
 						JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 						String prompt = JsonConfig.getNonBlankString(jo, "prompt", "");
@@ -198,7 +195,7 @@ public class QwenLocalModelMcp implements ToolProvider {
 								fast ? QwenImageApi.FAST_STEPS : QwenImageApi.DEFAULT_STEPS,
 								QwenImageApi.DEFAULT_CFG, QwenImageApi.randomSeed(), fast, imageIds);
 						List<QwenImageApi.ImageResult> results = generate(
-								LocalModelCall.qwen(reqid, params, attachments));
+								LocalModelCall.qwen(reqid, params, attachments), job);
 						return QwenImageMcp.uploadResults(tos, results, "图片生成成功", output);
 					} catch (IllegalArgumentException ex) {
 						return ToolResult.text("参数错误：" + ex.getMessage());
@@ -216,10 +213,11 @@ public class QwenLocalModelMcp implements ToolProvider {
 	 * @return 生成的图片
 	 * @throws Exception 本地模型离线、超时或生成失败
 	 */
-	static List<QwenImageApi.ImageResult> generate(LocalModelCall<QwenParams> call) throws Exception {
+	static List<QwenImageApi.ImageResult> generate(LocalModelCall<QwenParams> call,
+			Consumer<ToolProgress> sink) throws Exception {
 		long timeoutMillis = TimeUnit.MINUTES.toMillis(GENERATE_TIMEOUT_MINUTES);
-		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis).get(timeoutMillis,
-				TimeUnit.MILLISECONDS);
+		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink)
+				.get(timeoutMillis, TimeUnit.MILLISECONDS);
 		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
 			throw new IllegalStateException("本地 Qwen 模型没有返回图片");
 		}

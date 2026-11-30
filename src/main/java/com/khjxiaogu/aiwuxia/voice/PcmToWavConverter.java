@@ -40,6 +40,21 @@ public class PcmToWavConverter {
     }
 
     /**
+     * 直接追加一段裸 PCM16 音频（16 位有符号、小端、单声道）。
+     * <p>
+     * 与 {@link #addAudioChunk(String)} 的区别是不走 Base64：TTS 串联链路把多句 WAV 解码后
+     * 的 PCM 直接拼起来，再一次性写成整段 WAV。
+     * </p>
+     *
+     * @param pcmBytes PCM16 小端字节
+     */
+    public void addPcm(byte[] pcmBytes) {
+        if (pcmBytes != null && pcmBytes.length > 0) {
+            pcmBuffer.writeBytes(pcmBytes);
+        }
+    }
+
+    /**
      * 将所有累积的 PCM 数据保存为 WAV 文件
      * @param filePath 输出文件路径（例如 "tmp/output.wav"）
      * @return 

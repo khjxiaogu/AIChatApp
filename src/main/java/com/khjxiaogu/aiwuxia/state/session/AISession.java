@@ -581,6 +581,11 @@ public class AISession implements ISaveData,AutoCloseable{
 			}
 
 			@Override
+			public void onToolTaskProgress(ToolTask task) {
+				handleToolTaskProgress(task);
+			}
+
+			@Override
 			public void onToolTaskCompleted(ToolTask task) {
 				handleToolTaskCompleted(task);
 			}
@@ -651,6 +656,18 @@ public class AISession implements ISaveData,AutoCloseable{
 	 * @param task 新任务
 	 */
 	protected void handleToolTaskCreated(ToolTask task) {
+	}
+
+	/**
+	 * 异步任务执行中上报进度的会话钩子。
+	 * <p>
+	 * 只有工具返回了 {@link com.khjxiaogu.aiwuxia.llm.ToolJob} 时才会回调；默认空实现，
+	 * 需要展示任务进度的会话（例如绘画页）覆盖本方法。
+	 * </p>
+	 *
+	 * @param task 有进度更新的任务
+	 */
+	protected void handleToolTaskProgress(ToolTask task) {
 	}
 
 	/**
@@ -1344,6 +1361,16 @@ public class AISession implements ISaveData,AutoCloseable{
 	public String getModelHint() {
 		String hint = getExtraData().modelHint;
 		return hint == null ? "" : hint;
+	}
+
+	/**
+	 * 每次构造 AI 请求时，需要放在请求历史最开头的系统提示词。
+	 * <p>默认空串；多 agent 会话用它注入会话设定，避免写进持久化历史。</p>
+	 *
+	 * @return 系统提示词，空字符串表示不注入
+	 */
+	public String getLeadingSystemPrompt() {
+		return "";
 	}
 
 	Map<String,Consumer<String>> pendingInputs=new ConcurrentHashMap<>();

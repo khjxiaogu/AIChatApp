@@ -315,9 +315,15 @@ public class AIRequest {
      * @return Builder 对象
      */
     public static Builder builder(AISession session) {
-        return new Builder(session.user).modelHint(session.getModelHint())
+        Builder builder = new Builder(session.user).modelHint(session.getModelHint())
                 .toolCallManager(session.getToolCallManager())
                 .storage(session.getObjectStorage());
+        // 会话级系统提示词：放在请求历史最开头，不写进持久化历史
+        String leading = session.getLeadingSystemPrompt();
+        if (leading != null && !leading.trim().isEmpty()) {
+            builder.addHistoryItem(Role.SYSTEM, leading);
+        }
+        return builder;
     }
 	public static Builder builder(String user) {
 		return new Builder(user);

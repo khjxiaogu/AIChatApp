@@ -93,6 +93,7 @@
 │  │  ModelRouter.java              # 路由接口
 │  └─providers
 │         DeepseekModelProvider.java   # Deepseek API实现
+│         AgentPlanModelProvider.java  # 方舟 Agent Plan 订阅实现（复用火山逻辑，换套餐数据面）
 │         VolcanoModelProvider.java    # 火山引擎API实现
 │
 ├─respscheme                  # 响应方案（AI结构化输出）
@@ -169,6 +170,7 @@
 |-------------------|--------------------------------|
 | `deepseektoken`   | Deepseek API 的 Token，若存在则启用 Deepseek 模型提供商，并启用联网搜索（`deepseek-flash` 走官方服务端工具 `deepseek_web_search`，`deepseek-v4-pro` 与其它模型走 MCP 工具 `web_search`） |
 | `volcmodeltoken`  | 火山引擎模型 Token，若存在则启用火山模型提供商           |
+| `agentplantoken`  | 方舟 Agent Plan 套餐专属 API Key，若存在则启用 Agent Plan 订阅提供商：与火山共用 `volces` 提示，数据面换成 `/api/plan/v3`，计费按模型公示原价 |
 | `localVoiceToken` | 本地语音模型的 Bearer Token，用于验证 WebSocket 连接 |
 | `site_host`       | 站点对外域名的临时覆盖（一般不用传，改 `save/site.json` 即可） |
 
@@ -176,6 +178,35 @@
 ```bash
 java -Ddeepseektoken=your_token -DlocalVoiceToken=voice_token -jar aichat.jar
 ```
+
+#### Agent Plan 订阅模型
+
+`agentplantoken` 启用的是方舟 **Agent Plan 订阅**数据面
+（`https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions`），
+模型提示、流式解析、多模态与推理强度参数与现有火山提供商完全一致，无需改前端或协议：
+
+| 提示 | 默认模型 |
+|---|---|
+| `volces/lite` | `doubao-seed-2-1-lite-260915` |
+| `volces/pro` | `doubao-seed-2-1-pro-260915` |
+| `volces/code` | `doubao-seed-evolving` |
+| `volces/mini` | `doubao-seed-2-0-mini-260428` |
+
+- 计费按**模型公示原价**折算等效 token（不按订阅价、AFP 额度或活动折扣），见
+  `AgentPlanPricing`；套餐内外、以及与按量提供商之间的扣费规则一致。
+  默认单价取官方《模型价格》的“在线推理（常规）”公示价：
+
+  | 档位 | 输入 / 缓存命中 / 输出（元/百万 token） | 长上下文 |
+  |---|---|---|
+  | `lite` | 0.8 / 0.16 / 2.7 | Seed 2.1 单一档（≤1024K），不另加价 |
+  | `pro`、`code` | 6.0 / 1.2 / 30.0 | Seed 2.1、Seed-Evolving 单一档（≤1024K），不另加价 |
+  | `mini` | 0.2 / 0.04 / 2.0 | Seed 2.0 mini 分段：>32K 乘 2、>128K 乘 4 |
+
+- 需要换模型或单价时用系统属性覆盖：`-DagentPlanModelLite` / `-DagentPlanModelPro` /
+  `-DagentPlanModelCode` / `-DagentPlanModelMini`，以及 `-DagentPlanPriceLite` /
+  `-DagentPlanPricePro` / `-DagentPlanPriceMini`（格式 `输入,缓存命中,输出`，元/百万 token）。
+- 同时配置 `agentplantoken` 与 `volcmodeltoken` 时，`volces` 提示会优先落在套餐上
+  （订阅额度先消耗）；要强制走按量调用时不配 `agentplantoken` 即可。
 
 #### 站点域名：`save/site.json`
 
@@ -656,14 +687,14 @@ java -Ddeepseektoken=your_token -jar aichat.jar   # 同时启用 Deepseek 对话
 
 | `type` | 字段 | 说明 |
 |---|---|---|
-| `status` | `generating`, `tokens`, `price`, `conversation_id`, `isVoice*`, `models`, `modelTree`, `model`, `tasks[]`, `toolCalls[]` | 状态快照；重连后据此纠正生成状态并恢复异步任务/工具状态提示 |
+| `status` | `generating`, `time`, `tokens`, `price`, `conversation_id`, `isVoice*`, `models`, `modelTree`, `model`, `tasks[]`, `toolCalls[]` | 状态快照；`time` 为服务端当前时间，重连后据此纠正生成状态，并按真实开始时间恢复异步任务/工具进度 |
 | `message` | `id`, `role`, `title`, `content[]` | 整条消息（首次下发/历史重放） |
 | `content` | `id`, `content[]` | 流式追加内容 |
 | `remove` | `id` | 删除一条消息 |
 | `batch_messages` | `messages[]`, `prepend`, `hasMore`, `oldestId`, `newestId` | 历史分页；每条另带 `token_cost` |
 | `thinking` / `tool_call` | `content` / `call_id`, `tool_name`, `tool`, `content[]` | 思维链与工具调用展示；`call_id` 用于关联工具状态 |
-| `tool_status` | `call_id`, `state`(`queued`/`running`/`succeeded`/`failed`/`cancelled`/`rejected`), `tool`, `name`, `time`, `startedAt`, `eta?`, `progress?`, `message?` | 工具调用状态：前端只展示 `queued`（排队中）与 `running`（执行中/进度），其余状态只用于清理显示 |
-| `task` | `state`(`created`/`done`/`failed`), `id`, `tool`, `name`, `time`, `message?` | 异步长任务（视频生成等）状态变化 |
+| `tool_status` | `call_id`, `state`(`queued`/`running`/`succeeded`/`failed`/`cancelled`/`rejected`), `tool`, `name`, `time`, `startedAt`, `eta?`, `progress?`, `message?` | 工具调用状态：前端只展示 `queued`（排队中）与 `running`（执行中/进度）；进度与剩余时间以 `startedAt`（真实开始时间）为锚点计算，其余状态只用于清理显示 |
+| `task` | `state`(`created`/`done`/`failed`), `id`, `tool`, `name`, `time`, `progress?`, `eta?`, `stage?`, `message?` | 异步长任务（视频生成等）状态变化；`time` 为任务真正开始的时刻，进度/剩余时间据此推算 |
 | `done` | `price`, `tokens` | 本轮结束；`tokens` 是本轮新增配额用量 |
 | `notice` / `sendResult` / `sendbox` | — | 轻提示 / 发送 ACK / 有条件回填输入框 |
 | `audio` / `scene` / `voice` / `model` / `pong` | — | 语音完成、场景切换、语音开关、模型回执、心跳应答 |
@@ -720,6 +751,9 @@ java -Ddeepseektoken=your_token -jar aichat.jar   # 同时启用 Deepseek 对话
 1. 实现 `ModelProvider` 接口，实现 `supports`、`supportsHinted`、`budget` 和 `execute` 方法；
    `budget` 返回该请求在当前提供商下的消费倍率（DeepSeek Flash = 1）。
 2. 在 `LLMConnector.initDefault()` 中根据条件（如系统属性）将提供商加入列表。
+3. 若与火山方舟协议相同、只是数据面/模型不同（例如 Agent Plan），可直接继承
+   `VolcanoModelProvider`，覆盖 `getTokenProperty()`、`getEndpointPath()`、
+   `getModelType()`、`getModelUsage()`、`budget()` 即可复用请求构造、SSE 解析与计费上报。
 
 ### 自定义场景选择器
 
@@ -778,7 +812,7 @@ SceneSelector selector = builder.build();
 | `qwen`  | Qwen-Image 2.1 生图 | `action`（`text2image` / `edit`）, `prompt`, `negative`, `width`, `height`, `steps`, `cfg`, `seed`, `fast`, `images` |
 | `h3`    | MiniMax H3 生视频（无声） | `action`（`video`）, `model`（`int8` / `nvfp4`）, `steps`, `sparse`, `audio`（固定 false）, `prompt`, `width`, `height`, `seconds` / `frames`, `seed`, `first_frame`, `last_frame` |
 
-### 独立模型服务进程（sdxl / svs / qwen / h3 / 可选 tts）
+### 独立模型服务进程（sdxl / svs / qwen / h3 / tts）
 
 `LocalModelConnectionService` 是模型侧的独立进程：在本机执行 SDXL、SVS、Qwen-Image、MiniMax H3，
 结果通过本地模型通道回传。它**同时**接入两条部署通道：
@@ -846,7 +880,11 @@ SceneSelector selector = builder.build();
   API/动作还可以单独覆盖，属性名是“模型 + 动作 + `EtaMs`”，例如 `-DsdxlTxt2imgEtaMs`、
   `-DsdxlImg2imgEtaMs`、`-DsdxlInterrogateEtaMs`、`-DqwenText2imageEtaMs`、`-DqwenEditEtaMs`、
   `-Dh3VideoEtaMs`、`-Dh3ExtractFrameEtaMs`、`-Dh3VideoDurationEtaMs`、`-Dh3FoleySegmentEtaMs`；
-  没有单独配置时沿用原来的 ETA 属性或内置默认值；
+  没有单独配置时沿用原来的 ETA 属性或内置默认值。H3 视频生成的默认值不是固定常量，而是按计费口径的
+  理论计算时间（`H3VideoUsage.estimateSeconds`：权重加载 + 文本编码 + 采样 + VAE 解码，随分辨率/时长/
+  步数/档位变化）乘 1.15 动态算出；SVS 则直接采用 localemp 流式 `stage` 帧里的 `eta_total_seconds`，
+  任务中途可被修正；SDXL 分区绘图（`regional`，Regional Prompter）要分两个区域计算，ETA 按普通生图的
+  双倍上报（显式 `-DsdxlRegionalEtaMs` 仍优先，不再乘倍率）；
   服务端收到后把该任务（含 `registerTask` 注册的外部任务）的超时延长到“当前时间 + 3 分钟”
   （`-DlocalModelProgressTimeoutMs` 可调）；如果空闲超过一个心跳间隔（默认 20 秒），连接器会补一条心跳
   （`-DlocalModelProgressIntervalMs` 可调），避免服务端因为长时间没有进度而判超时；
@@ -865,12 +903,29 @@ SceneSelector selector = builder.build();
   达到后转为优先调度：资源够时先分给它，资源不够时其它任务也不许抢占，等资源归还。
   实现见 `tools.ResourceLock` + `tools.TaskPriority`，日志里会打印各任务的实际排队时长。
 
-**语音合成（audio）**：只有显式配置了 `-DttsUrl`（或 `TTS_URL`）时，模型服务才会注册 `audio`
-处理器，把聊天进程下发的朗读请求原样 POST 给本机 TTS（路径 `-DttsPath`，默认 `/`；回传格式
-`-DttsFormat`，默认 `mp3`），响应可以是原始音频，也可以是 JSON 里的
-`data` / `audio` / `audio_base64` / `audioBase64` / `base64`（支持 `data:audio/...;base64,` 前缀）。
-不配置 `ttsUrl` 时没有 audio 能力，语音仍可由外部 `model_type=audio` 连接器直连本机网关或
-MiMo / 火山提供；都没有时回复会自动退回文本。
+**语音合成（audio）**：`audio` 处理器与健康检查**始终注册**（与 SDXL/SVS/QWEN/H3 一致），
+本机有两种提供方式，请求到来时按下面的顺序取用：
+
+1. **TTS 客户端主动接入本机**（推荐，例如 GPT-SoVITS 的 `localemp.py`）：客户端以
+   `model_type=audio` 连到**本机模型服务进程**（`LocalModelConnectionService`，它启动的
+   `VoiceModelLocalServer` 监听 `8998`）的部署通道
+   `ws://<本机>:8998/aichat/kh$localModelDeploy`，收到朗读请求后自己合成，再把音频 `POST` 回
+   `http://<本机>:8998/aichat/kh$localModelDeployData?reqid=...&type=mp3`
+   （`localemp.py` 会按 `empconfig.json` 里的 `url` 自动拼出这个回调地址）。
+   模型服务把服务器下发的请求按同一 `reqid` 转给这条连接并等回调，再把音频回传远端。
+   转发时强制 `stream=false`（整段合成）：分段回调会把同一 `reqid` 发多次，而服务端只认第一份结果。
+   注意：能力转发只在**模型服务进程**里生效，因此 TTS 客户端要连到模型服务的 `8998`，
+   而不是聊天进程的本机网关 `8997`（那是给同机聊天直接用的）；
+2. **本机 TTS HTTP 服务**：显式配置 `-DttsUrl`（或 `TTS_URL`）时，把请求原样 POST 给本机 TTS
+   （路径 `-DttsPath`，默认 `/`；回传格式 `-DttsFormat`，默认 `mp3`），响应可以是原始音频，
+   也可以是 JSON 里的 `data` / `audio` / `audio_base64` / `audioBase64` / `base64`
+   （支持 `data:audio/...;base64,` 前缀）。
+
+能力上报规则：连接建立时只有“本机已有 `audio` 客户端接入”或“已配置 `-DttsUrl`”才向服务器声明
+`audio`；两者都没有时先不声明，等本机 TTS 上线后由健康检查自动补报（`{"type":"capabilities"}`），
+下线后连续失败 3 次再从能力集合移除。因此远端服务器看到的语音能力始终跟随本机真实状态；
+本机完全没有 TTS 时，语音仍由外部 `model_type=audio` 连接器直连服务器，或 MiMo / 火山提供，
+都没有时回复会自动退回文本。
 
 `NapCatAIConnector` 侧的 `sdxl` / `sdxl-nsfw` / `sdxl-agent` / `svs` / `qwen` / `h3video` 工具都通过
 `LocalModel` 通道调用这些模型，**不直接访问** SD WebUI / localemp / ComfyUI，也**不持有资源锁**；
