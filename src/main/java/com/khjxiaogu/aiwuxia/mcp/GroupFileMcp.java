@@ -13,6 +13,7 @@ import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
 import com.khjxiaogu.aiwuxia.objectstorage.LocalStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 
 /**
  * 群文件工具：下载群里上传的文件，保存到对象存储并返回文件 id。
@@ -23,8 +24,8 @@ import com.khjxiaogu.aiwuxia.utils.JsonConfig;
  * {@link ChatAdapter#supportsGroupFileDownload()} 为 true 的协议才应注册本工具。
  * </p>
  * <p>
- * 下载的文件按内容哈希保存：对象键是 72 位十六进制 id（远端存储可能再带一个扩展名），
- * 返回给模型的就是这个 id，后续识别、转存、发送等工具可以直接使用。
+ * 下载的文件按内容哈希保存：磁盘/TOS 键是内容哈希（远端存储可能再带一个扩展名），
+ * 结果文本里给模型看的是短 id（后续工具都接受），后续识别、转存、发送等工具可以直接使用。
  * </p>
  */
 public final class GroupFileMcp {
@@ -91,7 +92,7 @@ public final class GroupFileMcp {
 			if (id == null || id.isEmpty()) {
 				return ToolResult.failure("下载群文件失败：对象存储没有返回文件 id。");
 			}
-			return ToolResult.text("群文件已保存，文件id：" + id + "（大小：" + bytes.length + " 字节）。");
+			return ToolResult.text("群文件已保存，文件id：" + ObjectId.shortId(id) + "（大小：" + bytes.length + " 字节）。");
 		} catch (Throwable t) {
 			t.printStackTrace();
 			return ToolResult.failure("下载群文件失败：" + describe(t));

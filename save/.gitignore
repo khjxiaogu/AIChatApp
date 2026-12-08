@@ -1,6 +1,9 @@
 # ---- 运行时数据 ----
 /saveData/
 /messages.db
+/localmodel.db
+/localmodel.db-wal
+/localmodel.db-shm
 /resource/
 /voice/
 /multi/

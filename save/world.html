@@ -1,0 +1,2066 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>枫夕世界</title>
+	<script src="site-config.js"></script>
+	<script src="feather.min.js"></script>
+    <script src="vue.js"></script>
+    <script src="modeltree.js"></script>
+    <script src="theme.js"></script>
+    <script src="heartbeat.js"></script>
+    <script src="ai-protocol.js"></script>
+    <link rel="stylesheet" href="chat-common.css">
+    <link rel="stylesheet" href="ai-ui.css">
+    <!-- 公共主题变量与返回主页按钮（page-common.css） -->
+    <link rel="stylesheet" href="page-common.css">
+    <style>
+        .front-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            overflow: hidden;
+        }
+        .front-layer img {
+            height: 100%;
+            width: auto;
+            display: block;
+            flex-shrink: 0;
+        }
+		@media (min-width: 769px) {
+		    .dialog-layer {
+		        flex-direction: row;
+		    }
+		    .button-group {
+		        display: flex;
+		        flex-direction: row;
+				flex-wrap: wrap;
+		        gap: 8px;
+		    }
+		}
+		.world-clock {
+			position: fixed;
+			top: 12px;
+			right: 12px;
+			/* 压在场景层（bg 0 / fg 1）之上、历史层（3）之下：打开历史时状态栏被盖住，
+			   关闭历史后仍浮在立绘上方 */
+			z-index: 2;
+			min-width: 148px;
+			max-width: min(260px, 62vw);
+			padding: 10px 14px;
+			border-radius: 12px;
+			background: rgba(20, 20, 30, .62);
+			color: #fff;
+			line-height: 1.45;
+			text-align: center;
+			backdrop-filter: blur(6px);
+			border: 1px solid rgba(255, 255, 255, .18);
+			pointer-events: none;
+			user-select: none;
+		}
+		.world-clock .wc-year { font-size: .72rem; opacity: .7; letter-spacing: .04em; }
+		.world-clock .wc-date { font-size: .95rem; font-weight: 600; }
+		.world-clock .wc-week { font-size: .78rem; font-weight: 400; opacity: .8; margin-left: 2px; }
+		.world-clock .wc-time { font-size: 1.5rem; font-weight: 700; letter-spacing: .06em; line-height: 1.2; }
+		.world-clock .wc-period { font-size: .76rem; opacity: .88; }
+		.world-clock .wc-place { margin-top: 7px; padding-top: 7px; border-top: 1px solid rgba(255, 255, 255, .15); font-size: .76rem; }
+		.world-clock .wc-links { margin-top: 2px; font-size: .72rem; opacity: .82; word-break: break-word; }
+		.world-clock .wc-links-label { opacity: .75; }
+		.world-clock .wc-raw { font-size: .82rem; white-space: nowrap; }
+		/* 移动端状态栏：减小内边距，年/日期并排，时间用更短格式 */
+		.mobile-layout .world-clock {
+			top: 8px;
+			right: 8px;
+			min-width: 0;
+			max-width: min(190px, 52vw);
+			padding: 5px 8px;
+			border-radius: 8px;
+			line-height: 1.25;
+		}
+		.mobile-layout .world-clock .wc-year {
+			display: inline;
+			margin-right: 3px;
+			font-size: .62rem;
+			letter-spacing: 0;
+		}
+		.mobile-layout .world-clock .wc-date {
+			display: inline;
+			font-size: .8rem;
+		}
+		.mobile-layout .world-clock .wc-week { font-size: .64rem; }
+		.mobile-layout .world-clock .wc-time {
+			font-size: 1.05rem;
+			letter-spacing: .02em;
+			line-height: 1.15;
+		}
+		.mobile-layout .world-clock .wc-period { font-size: .66rem; }
+		.mobile-layout .world-clock .wc-place {
+			margin-top: 4px;
+			padding-top: 4px;
+			font-size: .68rem;
+		}
+		.mobile-layout .world-clock .wc-links {
+			margin-top: 1px;
+			font-size: .64rem;
+			line-height: 1.3;
+		}
+
+		/* 白天模式：右上角状态栏与底部对话框改为淡粉色，跟随主题切换 */
+		html.day-mode .world-clock {
+			background: rgba(255, 244, 248, 0.92);
+			color: #4a2b38;
+			border-color: rgba(214, 150, 175, 0.45);
+			box-shadow: 0 6px 18px rgba(120, 60, 90, 0.14);
+		}
+		html.day-mode .world-clock .wc-place {
+			border-top-color: rgba(120, 60, 90, 0.18);
+		}
+		html.day-mode .dialog-layer {
+			background-color: rgba(255, 223, 235, 0.92);
+			color: #4a2b38;
+			box-shadow: 0 -2px 12px rgba(120, 60, 90, 0.14);
+		}
+		html.day-mode .bottom-input-bar {
+			background-color: rgba(255, 238, 245, 0.96);
+			border-top-color: rgba(214, 150, 175, 0.4);
+			box-shadow: 0 -4px 12px rgba(120, 60, 90, 0.1);
+		}
+		html.day-mode .auto-textarea {
+			background: #fff7fa;
+			border-color: #f0c6d5;
+			color: #4a2b38;
+		}
+		html.day-mode .auto-textarea:focus {
+			background: #fff;
+			border-color: #e9a3bd;
+		}
+		html.day-mode .auto-textarea::placeholder {
+			color: rgba(120, 60, 90, 0.45);
+		}
+
+		/* 横屏 / 屏幕高度不足：对话框最多占 1/3 屏高并内部滚动，输入框收紧为直角 */
+		@media (max-height: 540px) {
+			.dialog-layer {
+				flex-direction: row;
+				height: 33vh;
+				height: 33dvh;
+				min-height: 0;
+				max-height: 33vh;
+				max-height: 33dvh;
+				padding: 8px 12px 6px;
+			}
+			.messages-container {
+				flex: 1 1 auto;
+				min-height: 0;
+				margin-bottom: 0;
+				margin-right: 8px;
+				gap: 6px;
+				overflow-y: auto;
+			}
+			.dialog-sidebar {
+				width: 150px;
+				padding-left: 8px;
+				margin-left: 0;
+			}
+			.typing-area {
+				right: 144px;
+			}
+			.bottom-input-bar {
+				padding: 4px 8px;
+				gap: 6px;
+				min-height: 0;
+			}
+			.auto-textarea {
+				border-radius: 0;
+				padding: 3px 8px;
+				font-size: 0.85rem;
+				line-height: 1.3;
+				max-height: 44px;
+				overflow-y: auto;
+			}
+			.bottom-input-bar .send-btn {
+				height: 26px;
+				padding: 0 14px;
+				font-size: 0.82rem;
+				border-radius: 4px;
+			}
+		}
+		/* 对话框基准高度：桌面保持原值，移动端按横竖屏单独覆盖 */
+		:root {
+			--world-dialog-height: max(20vh, 200px);
+		}
+		#app.mobile-layout {
+			--world-dialog-height: max(20vh, 200px);
+		}
+		@media (max-width: 768px) {
+			#app.mobile-layout {
+				--world-dialog-height: 30vh;
+			}
+		}
+		@media (orientation: landscape) {
+			#app.mobile-layout {
+				/* 横屏至少占 1/3 屏，同时保证约 4 行台词的正文高度 */
+				--world-dialog-height: max(33vh, 120px);
+			}
+		}
+		.option-layer {
+			top: 0;
+			left: 0;
+			right: 0;
+			width: auto;
+			height: auto;
+			z-index: 5;
+			box-sizing: border-box;
+			display: flex;
+			align-items: center;
+			justify-content: center;
+			padding: 20px;
+			pointer-events: none;
+		}
+		.option-box {
+			width: 100%;
+			max-width: min(760px, 94vw);
+			max-height: 100%;
+			overflow-y: auto;
+			display: flex;
+			flex-direction: column;
+			gap: 8px;
+			padding: 6px 0;
+			pointer-events: auto;
+		}
+		.option-btn {
+			width: 100%;
+			padding: 10px 16px;
+			border-radius: 10px;
+			border: 1px solid rgba(255,255,255,.35);
+			background: rgba(20,20,30,.78);
+			color: #fff;
+			font-size: .95rem;
+			line-height: 1.45;
+			text-align: left;
+			cursor: pointer;
+			backdrop-filter: blur(4px);
+			transition: background .15s, border-color .15s, transform .1s;
+		}
+		.option-btn:hover { background: rgba(70,80,140,.9); border-color: #9fb0ff; }
+		.option-btn:active { transform: scale(.995); }
+		.option-btn:disabled { opacity: .55; cursor: default; }
+		html.day-mode .option-btn {
+			background: rgba(255,247,250,.96);
+			color: #4a2b38;
+			border-color: #f0c6d5;
+		}
+		html.day-mode .option-btn:hover { background: #fff; border-color: #e9a3bd; }
+		/* 移动端横屏全屏按钮：左上角，避开右上角状态栏 */
+		.mobile-fullscreen-btn {
+			position: fixed;
+			top: calc(12px + env(safe-area-inset-top, 0px));
+			left: calc(12px + env(safe-area-inset-left, 0px));
+			z-index: 6;
+			display: inline-flex;
+			align-items: center;
+			gap: 5px;
+			padding: 7px 11px;
+			border-radius: 999px;
+			border: 1px solid rgba(255,255,255,.35);
+			background: rgba(20,20,30,.62);
+			color: #fff;
+			font-size: .78rem;
+			line-height: 1;
+			backdrop-filter: blur(6px);
+			cursor: pointer;
+		}
+		.mobile-fullscreen-btn:active { transform: scale(.97); }
+		html.day-mode .mobile-fullscreen-btn {
+			background: rgba(255,244,248,.92);
+			color: #4a2b38;
+			border-color: rgba(214,150,175,.45);
+		}
+		/* 移动端右侧菜单收成纯图标，避免文字把按钮挤出可视区 */
+		.mobile-layout .toolbar-btn {
+			width: 34px;
+			height: 34px;
+			padding: 0;
+			max-width: none;
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+		}
+		.mobile-layout .toolbar-btn-label {
+			display: none;
+		}
+		.mobile-layout .button-group {
+			display: flex;
+			flex-wrap: nowrap;
+			gap: 8px;
+			justify-content: flex-end;
+			align-items: center;
+			margin-left: auto;
+			margin-top: 0;
+		}
+		/* 横屏时侧栏收窄，工具栏改为 2x2 网格；竖屏保持一行 */
+		@media (orientation: landscape) {
+			.mobile-layout .dialog-sidebar {
+				width: 84px;
+				padding-left: 8px;
+				margin-left: 0;
+			}
+			.mobile-layout .button-group {
+				display: grid;
+				grid-template-columns: repeat(2, 34px);
+				grid-auto-rows: 34px;
+				gap: 8px;
+				justify-content: end;
+				align-content: start;
+			}
+		}
+		/* 移动端去掉对话框文字与输入框下方多余的外填充 */
+		.mobile-layout .messages-container {
+			margin-bottom: 0;
+		}
+		.mobile-layout .bottom-input-bar {
+			padding-bottom: 0;
+		}
+		.mobile-layout .auto-textarea {
+			padding-bottom: 2px;
+		}
+		/* 兜底：移动端尺寸/触屏即使没拿到 mobile-layout 类也收紧下填充 */
+		@media (max-width: 900px), (pointer: coarse) {
+			.messages-container {
+				margin-bottom: 0 !important;
+			}
+			.bottom-input-bar {
+				padding-bottom: 0 !important;
+			}
+			.auto-textarea {
+				padding-bottom: 2px !important;
+			}
+		}
+		.naming-mask {
+			position: fixed;
+			inset: 0;
+			z-index: 99999;
+			background: rgba(0, 0, 0, .55);
+			display: flex;
+			align-items: center;
+			justify-content: center;
+			padding: 20px;
+		}
+		.naming-box {
+			width: min(92vw, 360px);
+			background: #fff;
+			color: #222;
+			border-radius: 14px;
+			padding: 22px;
+			box-shadow: 0 18px 48px rgba(0, 0, 0, .3);
+			display: flex;
+			flex-direction: column;
+			gap: 12px;
+		}
+		.naming-title {
+			font-size: 1.08rem;
+			font-weight: 600;
+			text-align: center;
+		}
+		.naming-tip {
+			font-size: .8rem;
+			color: #777;
+			text-align: center;
+		}
+		.naming-box input {
+			width: 100%;
+			box-sizing: border-box;
+			padding: 11px 13px;
+			border: 1px solid #d5d5d5;
+			border-radius: 9px;
+			font-size: 1rem;
+			outline: none;
+		}
+		.naming-box input:focus {
+			border-color: #7a8cff;
+			box-shadow: 0 0 0 3px rgba(122, 140, 255, .16);
+		}
+		.naming-box button {
+			width: 100%;
+			padding: 10px;
+			border: 0;
+			border-radius: 9px;
+			background: #5b6cff;
+			color: #fff;
+			font-size: .95rem;
+			cursor: pointer;
+		}
+		/* 连续重连失败时的退出提示 */
+		.conn-failed {
+			position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+			z-index: 60; display: flex; align-items: center; gap: 12px;
+			padding: 8px 16px; border-radius: 999px;
+			background: rgba(120, 32, 32, .82);
+			border: 1px solid rgba(255, 160, 160, .45);
+			font-size: .85rem; color: #fff;
+			backdrop-filter: blur(6px);
+			box-shadow: 0 6px 20px rgba(0, 0, 0, .4);
+		}
+		.conn-failed a { color: #ffe1e1; text-decoration: underline; }
+		/* ===== 主界面 / 读档界面（同一个页面内切换） ===== */
+		.screen-menu, .screen-load {
+			position: fixed; inset: 0; z-index: 50;
+			color: #f3f5fb;
+		}
+		.screen-menu { overflow: auto; }
+		/* 读档界面：标题固定，只有下面的列表滚动 */
+		.screen-load { overflow: hidden; display: flex; flex-direction: column; }
+		/* 背景固定，列表滚动时只滚动内容 */
+		.menu-bg {
+			position: fixed; inset: 0;
+			background: radial-gradient(ellipse at 50% 35%, #1c2740 0%, #0b101c 55%, #05070c 100%);
+			background-size: cover; background-position: center;
+		}
+		.menu-mask {
+			position: fixed; inset: 0;
+			background: linear-gradient(180deg, rgba(3,5,10,.25) 0%, rgba(3,5,10,.10) 45%, rgba(3,5,10,.72) 100%);
+		}
+		.menu-layers {
+			position: fixed; inset: 0;
+			display: flex; align-items: center; justify-content: center;
+			pointer-events: none;
+		}
+		.menu-layers img {
+			max-width: 92vw; max-height: 86vh; object-fit: contain;
+			filter: drop-shadow(0 18px 40px rgba(0,0,0,.55));
+		}
+		.menu-body {
+			position: relative; z-index: 2; min-height: 100%;
+			display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+			padding: 0 24px 8vh;
+		}
+		.menu-title-wrap { margin: auto 0; padding-top: 7vh; text-align: center; }
+		.menu-logo { max-width: min(72vw, 640px); max-height: 26vh; object-fit: contain; }
+		.menu-title {
+			font-size: clamp(28px, 5vw, 54px); letter-spacing: .18em; font-weight: 600;
+			text-shadow: 0 4px 24px rgba(0,0,0,.75), 0 0 2px rgba(255,255,255,.4);
+		}
+		.menu-buttons { display: flex; flex-direction: column; gap: 14px; width: min(360px, 84vw); }
+		.menu-btn {
+			appearance: none; cursor: pointer; border: 1px solid rgba(255,255,255,.22);
+			background: rgba(18,24,38,.62); color: #f3f5fb; font-size: 16px; letter-spacing: .22em;
+			padding: 13px 20px; border-radius: 999px; backdrop-filter: blur(8px);
+			transition: background .2s, border-color .2s, transform .1s, opacity .2s;
+		}
+		.menu-btn:hover:not(:disabled) { background: rgba(64,96,148,.55); border-color: rgba(170,200,255,.55); }
+		.menu-btn:active:not(:disabled) { transform: scale(.97); }
+		.menu-btn:disabled { opacity: .35; cursor: default; }
+		.menu-btn.primary {
+			background: linear-gradient(135deg, rgba(86,124,196,.85), rgba(46,72,130,.85));
+			border-color: rgba(160,196,255,.55);
+		}
+		.menu-btn.primary:hover:not(:disabled) {
+			background: linear-gradient(135deg, rgba(106,148,224,.95), rgba(58,88,152,.95));
+		}
+		.menu-hint {
+			margin-top: 14px; font-size: 12px; letter-spacing: .08em;
+			color: rgba(255,255,255,.5); text-align: center; min-height: 18px;
+		}
+		/* 主界面左上角：返回站点主页 */
+		.menu-home {
+			position: absolute; top: 18px; left: 20px; z-index: 3;
+			padding: 7px 14px; border-radius: 999px;
+			border: 1px solid rgba(255,255,255,.25);
+			background: rgba(18,24,38,.55); color: rgba(255,255,255,.8);
+			text-decoration: none; font-size: 13px; letter-spacing: .08em;
+			backdrop-filter: blur(6px); transition: background .2s, color .2s;
+		}
+		.menu-home:hover { background: rgba(64,96,148,.55); color: #fff; }
+		.load-body {
+			position: relative; z-index: 2; flex: 1; min-height: 0;
+			width: 100%; max-width: 860px;
+			margin: 0 auto; padding: 28px 20px 0;
+			display: flex; flex-direction: column; box-sizing: border-box;
+		}
+		.load-head { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; margin-bottom: 22px; }
+		.load-head h1 { margin: 0; font-size: 22px; letter-spacing: .16em; font-weight: 600; }
+		.load-head .flex1 { flex: 1; }
+		.load-head .menu-btn { font-size: 13px; padding: 8px 16px; letter-spacing: .1em; }
+		.load-scroll-wrap { flex: 1; min-height: 0; position: relative; display: flex; }
+		.load-scroll {
+			flex: 1; min-height: 0; overflow-y: auto;
+			padding-bottom: 40px; -webkit-overflow-scrolling: touch;
+		}
+		/* 不显示滚动条，用上下小箭头提示可以翻页 */
+		.nice-scroll {
+			overscroll-behavior: contain;
+			scrollbar-width: none;
+			-ms-overflow-style: none;
+		}
+		.nice-scroll::-webkit-scrollbar { display: none; width: 0; height: 0; }
+		.scroll-arrow {
+			position: absolute; left: 50%; transform: translateX(-50%);
+			z-index: 3; min-width: 54px; height: 20px; line-height: 18px;
+			padding: 0 12px; text-align: center; box-sizing: border-box;
+			color: rgba(255, 255, 255, .8); font-size: 10px;
+			background: rgba(18, 24, 38, .72);
+			border: 1px solid rgba(255, 255, 255, .18);
+			border-radius: 999px; cursor: pointer; user-select: none;
+			backdrop-filter: blur(6px);
+			animation: scrollArrowPulse 1.8s ease-in-out infinite;
+			transition: background .2s, color .2s;
+		}
+		.scroll-arrow:hover { background: rgba(64, 96, 148, .6); color: #fff; }
+		.scroll-arrow.up { top: 4px; }
+		.scroll-arrow.down { bottom: 10px; }
+		@keyframes scrollArrowPulse {
+			0%, 100% { opacity: .55; }
+			50% { opacity: 1; }
+		}
+		.save-list { display: flex; flex-direction: column; gap: 12px; }
+		.save-card {
+			display: flex; align-items: center; gap: 16px;
+			padding: 14px 18px; border: 1px solid rgba(255,255,255,.14); border-radius: 14px;
+			background: rgba(16,22,35,.66); backdrop-filter: blur(6px);
+			transition: border-color .2s, background .2s;
+		}
+		.save-card:hover { border-color: rgba(170,200,255,.4); background: rgba(24,34,54,.72); }
+		.save-card.is-empty { border-style: dashed; background: rgba(12,17,28,.42); }
+		.save-card.is-empty:hover { background: rgba(20,28,44,.55); }
+		.save-card.is-empty .save-name { color: rgba(255,255,255,.45); font-weight: 400; }
+		.save-main { flex: 1; min-width: 0; }
+		.save-name {
+			font-size: 16px; letter-spacing: .05em; margin-bottom: 6px;
+			white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+		}
+		.save-meta { font-size: 12px; color: rgba(255,255,255,.55); display: flex; gap: 14px; flex-wrap: wrap; }
+		.save-actions { display: flex; gap: 8px; flex-shrink: 0; }
+		.save-actions .menu-btn { font-size: 13px; padding: 8px 16px; letter-spacing: .1em; }
+		.save-empty {
+			padding: 56px 20px; text-align: center; color: rgba(255,255,255,.5);
+			letter-spacing: .1em; border: 1px dashed rgba(255,255,255,.18); border-radius: 16px;
+		}
+		/* ===== 世界模型设置 / 演员弹层 ===== */
+		/* 设置面板限高，内容自己滚动，避免新增行把面板顶出屏幕 */
+		.setting-container {
+			max-height: 88vh;
+			display: flex;
+			flex-direction: column;
+		}
+		.setting-container .setting-header { flex: 0 0 auto; }
+		.setting-container .setting-content { overflow-y: auto; min-height: 0; }
+		.setting-subhead {
+			margin: 14px 0 6px; font-size: 12px; letter-spacing: .12em;
+			color: rgba(255,255,255,.45);
+		}
+		.actor-setting-entry {
+			display: flex; align-items: center; justify-content: space-between; gap: 12px;
+			padding: 10px 0; border-top: 1px solid rgba(255,255,255,.08);
+		}
+		.actor-setting-entry-text { flex: 1 1 auto; min-width: 0; }
+		.actor-setting-entry .setting-hint { margin: 4px 0 0; }
+		/* 入口/弹层里的按钮用紧凑样式，不要占满整行 */
+		.actor-setting-entry .setting-export-btn,
+		.actor-model-footer .setting-export-btn {
+			width: auto; flex: 0 0 auto; margin-top: 0;
+			padding: 8px 18px; border-radius: 999px; font-size: 13px;
+		}
+		.actor-model-layer {
+			position: fixed; inset: 0; z-index: 260; pointer-events: auto;
+			display: flex; align-items: center; justify-content: center;
+			background: rgba(0,0,0,.45); backdrop-filter: blur(2px);
+			padding: 16px;
+		}
+		.actor-model-panel {
+			width: min(560px, 100%); max-height: min(70vh, 640px);
+			display: flex; flex-direction: column;
+			background: rgba(18,24,38,.96); border: 1px solid rgba(255,255,255,.15);
+			border-radius: 16px; box-shadow: 0 18px 48px rgba(0,0,0,.5);
+			overflow: hidden; color: #f3f5fb;
+		}
+		.actor-model-head {
+			display: flex; align-items: center; justify-content: space-between;
+			padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,.1);
+		}
+		.actor-model-head h3 {
+			margin: 0; font-size: 15px; letter-spacing: .08em;
+			display: flex; align-items: center; gap: 6px;
+		}
+		.actor-model-tools {
+			display: flex; gap: 8px; padding: 10px 16px;
+			border-bottom: 1px solid rgba(255,255,255,.08);
+		}
+		.actor-model-search {
+			flex: 1; min-width: 0; padding: 6px 10px; border-radius: 8px;
+			border: 1px solid rgba(255,255,255,.18); background: rgba(8,12,20,.6); color: #f3f5fb;
+		}
+		.actor-quick-btn {
+			flex: 0 0 auto; padding: 6px 12px; border-radius: 8px; cursor: pointer;
+			border: 1px solid rgba(255,255,255,.2); background: rgba(18,24,38,.7);
+			color: #f3f5fb; font-size: 12px;
+		}
+		.actor-quick-btn:disabled { opacity: .4; cursor: default; }
+		.actor-model-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 16px; }
+		.actor-model-row {
+			display: grid; grid-template-columns: minmax(90px, 1fr) minmax(120px, 1fr) minmax(120px, 1fr);
+			gap: 8px; align-items: center; padding: 8px 0;
+			border-bottom: 1px solid rgba(255,255,255,.06);
+		}
+		.actor-model-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+		.actor-model-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.actor-model-name em { font-style: normal; font-size: 11px; color: rgba(255,255,255,.45); }
+		.actor-model-row .setting-select { width: 100%; min-width: 0; }
+		.actor-model-empty { padding: 32px 0; text-align: center; color: rgba(255,255,255,.45); }
+		.actor-model-footer {
+			display: flex; align-items: center; justify-content: space-between; gap: 10px;
+			padding: 10px 16px; border-top: 1px solid rgba(255,255,255,.1);
+		}
+		.actor-model-footer .setting-hint { margin: 0; }
+		/* 模型选择按钮 + 树形弹层 */
+		.model-pick-btn {
+			appearance: none; flex: 0 1 auto; max-width: 66%; min-width: 0;
+			padding: 6px 10px; border-radius: 10px; cursor: pointer;
+			border: 1px solid rgba(255,255,255,.3); background: rgba(255,255,255,.15);
+			color: inherit; font-size: .9rem; text-align: right;
+			overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+		}
+		.model-pick-btn:hover { background: rgba(255,255,255,.25); }
+		.model-pick-caret { opacity: .55; margin-left: 4px; font-size: .75rem; }
+		.actor-model-row .model-pick-btn { width: 100%; max-width: none; text-align: left; }
+		.model-tree-layer {
+			position: fixed; inset: 0; z-index: 300; pointer-events: auto;
+			display: flex; align-items: center; justify-content: center;
+			background: rgba(0,0,0,.5); backdrop-filter: blur(2px); padding: 16px;
+		}
+		.model-tree-panel {
+			width: min(420px, 100%); max-height: min(75vh, 620px);
+			display: flex; flex-direction: column;
+			background: rgba(18,24,38,.97); border: 1px solid rgba(255,255,255,.15);
+			border-radius: 16px; box-shadow: 0 18px 48px rgba(0,0,0,.5);
+			overflow: hidden; color: #f3f5fb;
+		}
+		.model-tree-head {
+			display: flex; align-items: center; justify-content: space-between;
+			padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,.1);
+		}
+		.model-tree-head h3 { margin: 0; font-size: 15px; letter-spacing: .06em; }
+		.model-tree-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; }
+		@media (max-width: 640px) {
+			.model-tree-layer { padding: 0; }
+			.model-tree-panel { width: 100%; height: 100%; max-height: 100%; border-radius: 0; }
+		}
+		@media (max-width: 640px) {
+			.actor-model-layer { padding: 0; }
+			.actor-model-panel { width: 100%; height: 100%; max-height: 100%; border-radius: 0; }
+			.actor-model-row {
+				grid-template-columns: 1fr 1fr;
+				grid-template-areas: "name name" "model voice";
+			}
+			.actor-model-name { grid-area: name; }
+			.actor-model-row .model-pick-btn { grid-area: model; }
+			.actor-model-row .setting-select { grid-area: voice; }
+		}
+    </style>
+</head>
+<body>
+    <div id="app" :class="{ 'mobile-layout': isMobileLayout }" @click="showDialog=true;unlockWebAudio();"  @contextmenu.prevent="showDialog=false">
+    <!-- ===== 主界面 ===== -->
+    <div class="screen-menu nice-scroll" v-if="view==='menu'">
+        <a class="menu-home" href="index" title="返回主页">← 返回主页</a>
+        <div class="menu-bg" :style="menuBgStyle"></div>
+        <div class="menu-mask"></div>
+        <div class="menu-layers">
+            <img v-for="(src, i) in menuLayers" :key="'ml'+i" :src="src" alt="">
+        </div>
+        <div class="menu-body">
+            <div class="menu-title-wrap">
+                <img v-if="menuLogo" class="menu-logo" :src="menuLogo" alt="">
+                <div v-else class="menu-title">{{ appName || appId }}</div>
+            </div>
+            <div class="menu-buttons">
+                <button class="menu-btn primary" :disabled="!preferredSave || menuStarting || menuLoading" @click="continueGame">继续游戏</button>
+                <button class="menu-btn" :disabled="menuStarting" @click="startNewGame">开始新游戏</button>
+                <button class="menu-btn" :disabled="!menuSaves.length || menuDeleting" @click="openLoad">读取存档</button>
+            </div>
+            <div class="menu-hint">{{ menuHint }}</div>
+        </div>
+    </div>
+    <!-- ===== 读档界面 ===== -->
+    <div class="screen-load" v-else-if="view==='load'">
+        <div class="menu-bg" :style="menuBgStyle"></div>
+        <div class="menu-mask"></div>
+        <div class="load-body">
+            <div class="load-head">
+                <h1>存档（{{ menuSaves.length }}/{{ maxSaves }}）</h1>
+                <span class="flex1"></span>
+                <button class="menu-btn" :disabled="menuStarting" @click="startNewGame">开始新游戏</button>
+                <button class="menu-btn" @click="closeLoad">返回主界面</button>
+            </div>
+            <div class="load-scroll-wrap">
+            <div class="load-scroll nice-scroll" ref="loadScroll" @scroll="updateScrollHints">
+                <div class="save-list">
+                <div class="save-card" v-for="cell in saveSlots" :key="cell.index" :class="{ 'is-empty': !cell.save }">
+                    <template v-if="cell.save">
+                        <div class="save-main">
+                            <div class="save-name">{{ cell.save.title || cell.save.playerName || '未命名存档' }}</div>
+                            <div class="save-meta">
+                                <span v-if="cell.save.title && cell.save.playerName">玩家：{{ cell.save.playerName }}</span>
+                                <span v-if="cell.save.clock">{{ cell.save.clock }}</span>
+                                <span v-if="cell.save.updatedAt">更新于 {{ formatTime(cell.save.updatedAt) }}</span>
+                                <span v-if="!cell.save.started">尚未开局</span>
+                            </div>
+                        </div>
+                        <div class="save-actions">
+                            <button class="menu-btn primary" :disabled="menuDeleting" @click="enterSlot(cell.save.slot)">进入</button>
+                            <button class="menu-btn" :disabled="menuDeleting" @click="renameSlot(cell.save)">改名</button>
+                            <button class="menu-btn" :disabled="menuDeleting" @click="deleteSlot(cell.save)">删除</button>
+                        </div>
+                    </template>
+                    <template v-else>
+                        <div class="save-main">
+                            <div class="save-name empty-name">空槽位</div>
+                            <div class="save-meta"><span>新建一份存档</span></div>
+                        </div>
+                        <div class="save-actions">
+                            <button class="menu-btn" :disabled="menuStarting" @click="startNewGame">新建</button>
+                        </div>
+                    </template>
+                </div>
+            </div>
+            </div>
+            <div class="scroll-arrow up" v-if="canScrollUp" @click.stop="scrollLoadPage(-1)" title="向上翻页">▲</div>
+            <div class="scroll-arrow down" v-if="canScrollDown" @click.stop="scrollLoadPage(1)" title="向下翻页">▼</div>
+            </div>
+            </div>
+        </div>
+    <!-- ===== 游戏 ===== -->
+    <div class="game-root" v-else>
+    <ai-conn-tip></ai-conn-tip>
+    <!-- 连续重连失败：给一个明确的退出口，避免卡在游戏页 -->
+    <div class="conn-failed" v-if="connFailed && !aiConnected">
+        <span>连接失败，正在重试…</span>
+        <a href="#" @click.prevent="backToMenu">返回主界面</a>
+    </div>
+    <!-- 世界时钟：年 / 月日 / 时间 / 时段+AP，下方是当前地点与相连地点 -->
+    <div class="world-clock" ref="clockPanel" v-if="clockInfo || clockRaw">
+        <template v-if="clockInfo">
+            <div class="wc-year" v-if="!isMobileLayout">{{ clockInfo.year }}年</div>
+            <div class="wc-date">
+                <template v-if="isMobileLayout">{{ clockInfo.year }}/{{ clockInfo.month }}/{{ clockInfo.dayOfMonth }}</template>
+                <template v-else>{{ clockInfo.month }}月{{ clockInfo.dayOfMonth }}日</template>
+                <span class="wc-week" v-if="clockInfo.weekday">{{ isMobileLayout ? clockInfo.weekday.replace('星期', '') : clockInfo.weekday }}</span>
+            </div>
+            <div class="wc-time">{{ clockInfo.time }}</div>
+            <div class="wc-period">{{ clockInfo.period }} · {{ clockInfo.spent }}/{{ clockInfo.budget }} AP</div>
+            <div class="wc-place" v-if="clockInfo.location">当前位置：{{ clockInfo.location }}</div>
+            <div class="wc-links" v-if="clockInfo.links && clockInfo.links.length">
+                <span class="wc-links-label">可去：</span><span v-for="(link, i) in clockInfo.links" :key="link.id || i">{{ link.name }}（{{ link.cost }} AP）<span v-if="i < clockInfo.links.length - 1">、</span></span>
+            </div>
+        </template>
+        <div class="wc-raw" v-else>{{ clockRaw }}</div>
+    </div>
+    <!-- 移动端横屏全屏：左上角，避开右上角状态栏 -->
+    <button class="mobile-fullscreen-btn" v-if="showMobileFullscreen && !showHistory && !showSettings"
+            @click.stop="toggleLandscapeFullscreen"
+            :title="isFullscreen ? '退出全屏' : '横屏全屏'">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
+        </svg>
+        <span>{{ isFullscreen ? '退出' : '横屏' }}</span>
+    </button>
+        <div class="layer bg-layer">
+            <img :src="aiImages.back" alt="背景" class="bg-image" v-if="aiImages.back">
+        </div>
+        <div class="layer fg-layer">
+            <div class="fg-container">
+                <div class="front-layer">
+                    <img v-for="(img, idx) in aiImageLists.front" :key="'front-'+idx" :src="img" alt="人物">
+                </div>
+                <div class="side-layer">
+                    <img v-for="(img, idx) in aiImageLists.side" :key="'side-'+idx" :src="img" alt="人物">
+                </div>
+            </div>
+        </div>
+		<div class="layer dialog-layer" :style="dialogLayerStyle()" v-if="!showHistory&&showDialog">
+		    <div class="messages-container" ref="msgContainer">
+		        <div v-for="(msg, idx) in recentMessages"  :key="msg.id || idx" >
+					<div v-for="msg2 in aiRevealedLines(msg)">
+						<template v-if="msg2.length>0">
+							<template v-if="msg.title === '旁白' || !msg.title"><span v-html="msg2"></span></template>
+							<template v-else>【{{ msg.title }}】「<span v-html="msg2"></span>」</template>
+						</template>
+					</div>
+					<!-- 撤回/重说跟随最新一条消息；朗读入口只在历史记录里提供。 -->
+					<div class="msg-actions" v-if="idx === recentMessages.length - 1 && aiConnected && !aiGenerating">
+						<button class="btn msg-action-btn" @click="aiSendRegen" title="重新生成这条回复"><svg class="msg-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><polyline points="23 20 23 14 17 14"></polyline><path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"></path></svg>重说</button>
+						<button class="btn msg-action-btn" @click="aiSendRevert" title="撤回最后一轮对话"><svg class="msg-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>撤回</button>
+					</div>
+				</div>
+		    </div>
+		    <div class="dialog-sidebar">
+		        <div class="typing-area" v-if="aiGenerating">
+		            <span class="typing-text">生成中</span>
+		            <span class="dot">.</span><span class="dot">.</span><span class="dot">.</span>
+		        </div>
+		        <div class="button-group">
+		            <button class="btn toolbar-btn" title="历史" @click="openHistory">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
+						<span class="toolbar-btn-label">历史</span>
+					</button>
+					<button class="btn toolbar-btn" title="隐藏对话框" v-show="prepared&&!aiGenerating" @click.stop="showDialog=false">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
+						<span class="toolbar-btn-label">隐藏</span>
+					</button>
+					<button class="btn toolbar-btn" title="设置" v-show="prepared" @click.stop="openSettings">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+						<span class="toolbar-btn-label">设置</span>
+					</button>
+				</div>
+		    </div>
+		</div>
+        <div class="layer history-layer" v-if="showHistory"  :style="{ bottom: inputBarHeight + 'px' }">
+            <div class="history-header">
+                <h2><i data-feather="file-text"></i> 历史记录</h2>
+				<span>￥-{{ aiPrice }}</span>
+				<span style="display:flex">
+                <button class="close-history" @click="closeHistory"><i data-feather="x"></i></button></span>
+            </div>
+            <div class="history-content" ref="histlay" @scroll="onHistoryScroll">
+               <div v-if="isLoadingMore" class="history-tip loading">正在加载更早的记录</div>
+               <div v-else-if="historyTopReached && !hasMoreHistory" class="history-tip">没有更早的记录啦</div>
+               <table>
+                <tr v-for="(msg, idx) in messages" :key="'hist-'+idx">
+					<td style="white-space:nowrap">
+						<a v-show="msg.audioId" style="float:right" title="播放语音" @click="playSoundWithWebAudio(msg.audioId)"><i data-feather="play-circle"></i></a>
+						<!-- 历史消息的朗读入口：没有音频时生成，已有音频时重新生成；合成期间显示生成中 -->
+						<a v-if="aiVoiceSupported && msg.role!=='user' && msg.role!=='system'" class="voice-btn" style="float:right;margin-right:6px"
+							:class="{ 'is-busy': aiVoicePendingFor(msg.id) }"
+							:title="aiVoicePendingFor(msg.id) ? '正在生成朗读音频' : (msg.audioId ? '重新生成朗读音频' : '朗读这条消息')"
+							@click.stop="!aiVoicePendingFor(msg.id) && aiSendGenVoice(msg.id, !!msg.audioId)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg></a>
+					</td>
+					<td><div v-for="msg2 in aiRevealedLines(msg)">
+						<template v-if="msg2.length>0">
+							<template v-if="msg.title === '旁白' || !msg.title"><span v-html="msg2"></span></template>
+							<template v-else>【{{ msg.title }}】「<span v-html="msg2"></span>」</template>
+						</template>
+					</div></td>
+					
+                </tr>
+                </table>
+            </div>
+        </div>
+		<!-- 设置界面浮层 -->
+		<div class="layer setting-layer" v-if="showSettings" @click.self="closeSettings">
+			<div class="setting-container">
+				<div class="setting-header">
+					<h3><i data-feather="settings"></i> 设置</h3>
+					<div class="setting-header-actions" style="display:flex;align-items:center;gap:10px;">
+						<a class="ui-back" href="#" @click.prevent="backToMenu" title="返回主界面"><span class="ui-back-icon" aria-hidden="true">←</span>主界面</a>
+						<button class="close-setting" @click="closeSettings"><i data-feather="x"></i></button>
+					</div>
+				</div>
+				<div class="setting-content nice-scroll">
+					<!-- 白天/黑夜模式 -->
+					<div class="setting-row">
+						<span class="setting-row-label">白天模式</span>
+						<button class="setting-switch" :class="{ 'is-on': isDayMode }" @click.stop="setDayMode(!isDayMode)" :aria-pressed="isDayMode ? 'true' : 'false'">
+							<span class="setting-switch-knob"></span>
+						</button>
+					</div>
+					<!-- 语音开关：开启后新回复会自动朗读 -->
+					<div class="setting-row" v-show="aiVoiceSupported">
+						<span class="setting-row-label">默认使用朗读</span>
+						<button class="setting-switch" :class="{ 'is-on': aiVoiceEnabled }" @click.stop="setVoiceEnabled(!aiVoiceEnabled)" :aria-pressed="aiVoiceEnabled ? 'true' : 'false'" :disabled="!aiConnected">
+							<span class="setting-switch-knob"></span>
+						</button>
+					</div>
+					<!-- 选项模式：开启后每轮结束生成可点击的选项；默认关闭 -->
+					<div class="setting-row">
+						<span class="setting-row-label">选项模式</span>
+						<button class="setting-switch" :class="{ 'is-on': optionsEnabled }" @click.stop="toggleOptionsMode" :aria-pressed="optionsEnabled ? 'true' : 'false'" :disabled="!aiConnected">
+							<span class="setting-switch-knob"></span>
+						</button>
+					</div>
+					<p class="setting-hint" v-if="optionsEnabled">开启后每轮结束会生成可点击选项；点击或手动发送后清空。</p>
+					<!-- 世界模型：导演/选项模型 + 演员逐个调整入口（演员列表放在固定尺寸弹层里，不撑长设置面板） -->
+					<div class="setting-subhead">世界模型</div>
+					<div class="setting-row" v-if="aiWorldModels && aiWorldModels.director">
+						<span class="setting-row-label">导演模型</span>
+						<button class="model-pick-btn" @click.stop="openModelTree('director')">{{ modelDisplayName('director', aiWorldModels.director.current) }} <span class="model-pick-caret">▾</span></button>
+					</div>
+					<div class="setting-row" v-if="aiWorldModels && aiWorldModels.option">
+						<span class="setting-row-label">选项模型</span>
+						<button class="model-pick-btn" @click.stop="openModelTree('option')">{{ modelDisplayName('option', aiWorldModels.option.current) }} <span class="model-pick-caret">▾</span></button>
+					</div>
+					<div class="actor-setting-entry" v-if="aiWorldModels">
+						<div class="actor-setting-entry-text">
+							<div class="setting-row-label">演员演出设置</div>
+							<div class="setting-hint">默认 {{ modelDisplayName('actor', aiWorldModels.actorDefault) }} · 已单独设置 {{ customizedActorCount }}/{{ actorModelTotal }} 人</div>
+						</div>
+						<button class="btn setting-export-btn" @click.stop="showActorModels=true" :disabled="!aiConnected">逐个调整</button>
+					</div>
+					<!-- 导出按钮（统一放在设置里） -->
+					<button class="btn setting-export-btn" @click="exportHistory" :disabled="!aiConnected">
+						<i data-feather="download"></i> 导出对话记录
+					</button>
+				</div>
+			</div>
+		</div>
+		<!-- 演员演出设置弹层：固定尺寸 + 内部滚动，不随演员人数撑长设置面板 -->
+		<div class="layer actor-model-layer" v-if="showActorModels" @click.self="showActorModels=false">
+			<div class="actor-model-panel">
+				<div class="actor-model-head">
+					<h3><i data-feather="users"></i> 演员演出设置</h3>
+					<button class="close-setting" @click="showActorModels=false"><i data-feather="x"></i></button>
+				</div>
+				<div class="actor-model-tools">
+					<input class="actor-model-search" v-model="actorModelFilter" placeholder="搜索演员">
+					<button class="actor-quick-btn" @click="resetActorModels" :disabled="!aiConnected">全部跟随默认</button>
+				</div>
+				<div class="actor-model-list nice-scroll">
+					<div class="actor-model-row" v-for="a in filteredWorldActors" :key="a.id">
+						<div class="actor-model-name">
+							<span>{{ a.name }}</span>
+							<em>{{ a.presence }}</em>
+						</div>
+						<button class="model-pick-btn actor-model-pick" @click.stop="openModelTree(a.id)">
+							{{ a.model ? modelDisplayName('actor', a.model) : '默认（' + modelDisplayName('actor', aiWorldModels.actorDefault) + '）' }} <span class="model-pick-caret">▾</span>
+						</button>
+						<select class="setting-select" :value="a.voiceModel" @change="aiSetVoiceModel($event.target.value, a.name)" :disabled="!aiConnected || !voiceSpeakerFor(a)">
+							<option value="">自动</option>
+							<template v-if="voiceSpeakerFor(a)">
+								<option v-for="vm in voiceSpeakerFor(a).models" :key="vm.id" :value="vm.id" :disabled="vm.available === false">{{ vm.name }}{{ vm.available === false ? '（离线）' : '' }}</option>
+							</template>
+						</select>
+					</div>
+					<div class="actor-model-empty" v-if="!filteredWorldActors.length">没有匹配的演员</div>
+				</div>
+				<div class="actor-model-footer">
+					<span class="setting-hint">设置按存档槽独立保存，下一轮生效</span>
+					<button class="btn setting-export-btn" @click="showActorModels=false">完成</button>
+				</div>
+			</div>
+		</div>
+		<!-- 模型树选择弹层：导演/选项/演员共用 -->
+		<div class="layer model-tree-layer" v-if="showModelTree" @click.self="showModelTree=false">
+			<div class="model-tree-panel">
+				<div class="model-tree-head">
+					<h3>{{ modelTreeTitle }}</h3>
+					<button class="close-setting" @click="showModelTree=false"><i data-feather="x"></i></button>
+				</div>
+				<div class="model-tree-body nice-scroll">
+					<model-tree v-model="modelTreeSelected" :nodes="modelTreeNodes" :default-label="modelTreeDefaultLabel" @change="applyModelTreeSelection"></model-tree>
+				</div>
+			</div>
+		</div>
+        <div class="layer option-layer" v-if="prepared && showDialog && optionsEnabled && options.length && !showHistory && !showSettings"
+             :style="{ top: optionsTop + 'px', right: optionsRight + 'px', bottom: 'calc(' + inputBarHeight + 'px + var(--world-dialog-height))' }">
+            <div class="option-box">
+                <button v-for="(opt, i) in options" :key="'opt-'+i" class="option-btn"
+                        :disabled="aiGenerating" @click.stop="chooseOption(opt)">{{ opt }}</button>
+            </div>
+        </div>
+        <div class="bottom-input-bar" ref="bottomBar" v-if="prepared">
+            <textarea 
+                ref="messageInput"
+                class="auto-textarea" 
+                placeholder="输入消息..." 
+                v-model="newMessage"
+				
+                @input="adjustTextareaHeight"
+                @keydown.enter.exact.prevent="sendUserMessage" 
+                rows="1"></textarea>
+            <button class="send-btn" @click="sendUserMessage">发送</button>
+        </div>
+        <div class="naming-mask" v-if="showNaming">
+            <div class="naming-box" @click.stop>
+                <div class="naming-title">请输入你的姓名</div>
+                <div class="naming-tip">最多 6 个字</div>
+                <input ref="namingInput" v-model="namingName" maxlength="6"
+                       placeholder="你的姓名" @keydown.enter.prevent="submitNaming">
+                <button @click="submitNaming">确定</button>
+            </div>
+        </div>
+        </div><!-- game-root -->
+        <ai-dialog></ai-dialog>
+    </div>
+
+    <script>
+
+		var pageQueries={};
+		var searchStr = location.toString();
+		searchStr = searchStr.substr(searchStr.indexOf("?")+1);
+		searchStr=searchStr.replace("#","");
+		var searchs = searchStr.split("&");
+		var isFirstSelect=false;
+		for(var i=0;i<searchs.length;i++){
+			var rq = searchs[i].split("=");
+			pageQueries[rq[0]]=rq[1];
+		}
+		/** 当前用户ID：兼容 uid / userId 两种页面参数写法 */
+		function aiUid(){
+			var uid = pageQueries.uid || pageQueries.userId || '';
+			if (!uid) {
+				try { uid = localStorage.getItem('aiwuxia_uid') || ''; } catch (e) {}
+			}
+			if (!uid) uid = 'worlduser';
+			try { localStorage.setItem('aiwuxia_uid', uid); } catch (e) {}
+			return uid;
+		}
+		feather.replace();
+		let msgs=new Vue({
+		         el: '#app',
+		         // 连接/重连/心跳/帧路由/历史分页由公共协议层提供
+		         mixins: [AIProtocolMixin],
+		         data: {
+		             messages: [
+		             ],
+		             newMessage: '',
+		             showHistory: false,
+					 showDialog: true,
+		             inputBarHeight: 70,  // 初始值，与 CSS min-height 一致
+					 prepared: false,
+					 appId:'',
+					 chatId:'',
+					 slot:'default',            // 存档槽：由主界面/读档界面传入，缺省为旧版默认槽
+					 url:'/aichat',
+					 audioCtx:null,
+					 isUnlocked:false,
+					 showSettings:false,        // 控制设置界面显隐
+					 connFailed:false,          // 连续重连失败：显示返回主界面的提示
+					 view:'menu',               // 同一页面内的三块视图：menu 主界面 / load 读档 / game 游戏
+					 appName:'',                // 应用显示名（来自 world/saves）
+					 menuConfig:{},             // meta.json 的 menu：背景/图层/logo
+					 menuSaves:[],              // 存档槽列表
+					 maxSaves:20,               // 存档槽上限（服务端 /world/saves 返回，用于渲染固定槽位）
+					 menuError:'',
+					 menuLoading:false,
+					 menuStarting:false,
+					 menuDeleting:false,
+					 _backPrompting:false,      // 浏览器返回触发询问时防止重复弹窗
+					 canScrollUp:false,         // 存档列表上方还能翻页
+					 canScrollDown:false,       // 存档列表下方还能翻页
+					 showNaming:false,          // 姓名输入弹窗
+					 namingName:'',
+					 clockInfo:null,            // 右上角状态栏：日期/时间/时段/地点/可去地点
+					 clockRaw:'',               // 兼容旧服务端的纯文本时钟
+					 isDayMode: !!(window.AIWuxiaTheme && AIWuxiaTheme.isDay()),  // 白天/黑夜模式
+					 optionsEnabled: false,     // 选项模式（默认关闭；以服务端存档为准）
+					 options: [],               // 当前可点击的选项
+					 optionsTop: 0,             // 选项区域上沿：状态栏底部 + 间距，避免覆盖状态栏
+					 optionsRight: 0,           // 移动端选项区域右侧留白：给右上角状态栏腾出宽度
+					 isMobileLayout: false,     // 当前是否按移动端布局（对话框贴底、菜单收成图标）
+					 showMobileFullscreen: false, // 是否显示移动端横屏全屏按钮
+					 isFullscreen: false,         // 当前是否处于全屏
+					 aiWorldModels: null,         // 世界模型设置（status/worldModels 帧下发）
+					 showActorModels: false,      // 演员设置弹层
+					 actorModelFilter: '',        // 演员搜索
+					 showModelTree: false,        // 模型树选择弹层
+					 modelTreeRole: '',           // 'director' | 'option' | 角色id
+					 modelTreeTitle: '',
+					 modelTreeNodes: [],
+					 modelTreeSelected: '',
+					 modelTreeDefaultLabel: '默认模型',
+		         },
+				 computed: {
+				     recentMessages() {
+				         // 从最后一条用户消息开始，展示本轮全部内容（旁白/台词/短信）；
+				         // 还没有用户消息时退化为最后几条，避免开局空白
+				         for (var i = this.messages.length - 1; i >= 0; i--) {
+				             if (this.messages[i].role === 'user') {
+				                 return this.messages.slice(i);
+				             }
+				         }
+				         return this.messages.slice(-4);
+				     },
+				     // 主界面背景（meta.json 的 menu.background）
+				     menuBgStyle() {
+				         var bg = this.menuConfig && this.menuConfig.background;
+				         return bg ? { backgroundImage: 'url("' + bg + '")' } : {};
+				     },
+				     // 主界面叠加图层
+				     menuLayers() {
+				         return this.menuConfig && Array.isArray(this.menuConfig.layers) ? this.menuConfig.layers : [];
+				     },
+				     // 主界面标题图
+				     menuLogo() {
+				         return this.menuConfig && this.menuConfig.logo ? this.menuConfig.logo : '';
+				     },
+				     // 继续游戏用：优先上次会话槽（仍存在时），否则最近更新的存档
+				     preferredSave() {
+				         if (!this.menuSaves || !this.menuSaves.length) return null;
+				         var remembered = this.rememberedSlot(this.appId);
+				         for (var i = 0; i < this.menuSaves.length; i++) {
+				             if (this.menuSaves[i].slot === remembered) return this.menuSaves[i];
+				         }
+				         return this.menuSaves[0];
+				     },
+				     menuHint() {
+				         if (this.menuLoading) return '正在读取存档…';
+				         if (this.menuError) return this.menuError;
+				         var s = this.preferredSave;
+				         if (!s) return '还没有存档，开始新游戏吧';
+				         var remembered = this.rememberedSlot(this.appId);
+				         return (s.slot === remembered ? '上次游戏：' : '最近存档：')
+				             + (s.title || s.playerName || '未命名') + (s.clock ? ' · ' + s.clock : '')
+				             + ' · 存档 ' + this.menuSaves.length + '/' + this.maxSaves;
+				     },
+				     // 存档界面固定显示 maxSaves 行：前面是已有存档，后面是空槽位
+				     saveSlots() {
+				         var cells = [];
+				         var saves = this.menuSaves || [];
+				         for (var i = 0; i < this.maxSaves; i++) {
+				             cells.push({ index: i, save: i < saves.length ? saves[i] : null });
+				         }
+				         return cells;
+				     },
+				     worldActorList() {
+				         return this.aiWorldModels && Array.isArray(this.aiWorldModels.actors)
+				             ? this.aiWorldModels.actors : [];
+				     },
+				     filteredWorldActors() {
+				         var keyword = (this.actorModelFilter || '').trim();
+				         var list = this.worldActorList;
+				         if (!keyword) return list;
+				         return list.filter(function(a) {
+				             return (a.name || '').indexOf(keyword) >= 0 || (a.id || '').indexOf(keyword) >= 0;
+				         });
+				     },
+				     customizedActorCount() {
+				         var count = 0;
+				         var list = this.worldActorList;
+				         for (var i = 0; i < list.length; i++) {
+				             if (list[i].model) count++;
+				         }
+				         return count;
+				     },
+				     actorModelTotal() {
+				         return this.worldActorList.length;
+				     }
+				 },
+		         methods: {
+					aiOnScene(scene, data){
+						// clock 不是图片槽位：更新右上角状态栏，其余场景仍交给公共场景层
+						if (scene === 'clock') {
+							try {
+								var info = JSON.parse(data);
+								if (info && typeof info === 'object') {
+									this.clockInfo = info;
+									this.clockRaw = '';
+									this.updateOptionsTop();
+									return Promise.resolve();
+								}
+							} catch (e) {
+								// 旧服务端下发的是纯文本时钟，按原样显示
+							}
+							this.clockInfo = null;
+							this.clockRaw = data || '';
+							this.updateOptionsTop();
+							return Promise.resolve();
+						}
+						return AIProtocolMixin.methods.aiOnScene.call(this, scene, data);
+					},
+					// 自定义下行帧：选项列表与选项模式、世界模型设置
+					aiOnFrame(frame){
+						if(frame && frame.type === 'worldOptions'){
+							this.optionsEnabled = !!frame.enabled;
+							var list = frame.options;
+							this.options = Array.isArray(list)
+								? list.filter(function(x){ return typeof x === 'string' && x.trim() !== ''; })
+								: [];
+							this.updateOptionsTop();
+							return;
+						}
+						if(frame && frame.type === 'worldModels' && frame.worldModels){
+							this.aiWorldModels = frame.worldModels;
+						}
+					},
+					// 移动端把对话框向下延伸一个输入栏高度，盖住对话框与输入框之间的缝
+					dialogLayerStyle(){
+						if (this.isMobileLayout) {
+							return {
+								bottom: '0px',
+								height: 'calc(' + this.inputBarHeight + 'px + var(--world-dialog-height))',
+								maxHeight: 'none',
+								// 延伸出来的部分只用来盖住缝隙，内容仍然停在输入框上方
+								paddingBottom: this.inputBarHeight + 'px'
+							};
+						}
+						return { bottom: this.inputBarHeight + 'px' };
+					},
+					// 选项区域从状态栏下方开始，避免覆盖右上角状态栏
+					updateOptionsTop(){
+						this.$nextTick(() => {
+							var el = this.$refs.clockPanel;
+							var rect = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+							var hasClock = !!(rect && rect.height > 0);
+							var landscape = window.innerWidth > window.innerHeight;
+							if (this.isMobileLayout && landscape) {
+								// 移动端横屏：不往下让状态栏，改为把选项区左移，给右上角状态栏留出宽度
+								this.optionsTop = 12;
+								this.optionsRight = hasClock ? Math.max(0, window.innerWidth - rect.left + 12) : 0;
+							} else {
+								// 桌面或移动端竖屏：状态栏下方开始，避免覆盖
+								this.optionsTop = hasClock ? Math.max(0, rect.bottom + 12) : 0;
+								this.optionsRight = 0;
+							}
+						});
+					},
+					// 仅在移动端显示横屏全屏入口
+					detectMobileFullscreen(){
+						var ua = navigator.userAgent || '';
+						var touchMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua);
+						if (!touchMobile && window.matchMedia) {
+							// iPadOS 等可能伪装成桌面 UA：用触摸主指针 + 无悬停识别平板/手机
+							touchMobile = window.matchMedia('(pointer: coarse)').matches
+								&& window.matchMedia('(hover: none)').matches;
+						}
+						// 窄视口也套用移动端编排，便于横屏/内嵌 WebView 与窄窗口；
+						// 全屏按钮只给真正的触屏移动端。
+						this.isMobileLayout = touchMobile || window.innerWidth <= 900;
+						this.showMobileFullscreen = touchMobile;
+					},
+					fullscreenElement(){
+						return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null;
+					},
+					onFullscreenChange(){
+						this.isFullscreen = !!this.fullscreenElement();
+						if (!this.isFullscreen && window.screen && window.screen.orientation
+								&& typeof window.screen.orientation.unlock === 'function') {
+							try { window.screen.orientation.unlock(); } catch (e) {}
+						}
+					},
+					toggleLandscapeFullscreen(){
+						if (this.isFullscreen || this.fullscreenElement()) {
+							var exit = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
+							if (exit) {
+								try { Promise.resolve(exit.call(document)).catch(function(){}); } catch (e) {}
+							}
+							return;
+						}
+						var el = document.documentElement;
+						var request = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
+						if (!request) {
+							this.aiToast('当前浏览器不支持全屏，请手动旋转手机', {kind:'error'});
+							return;
+						}
+						var result;
+						try {
+							result = request.call(el);
+						} catch (e) {
+							result = Promise.reject(e);
+						}
+						Promise.resolve(result).then(function(){
+							this.isFullscreen = true;
+							// 尝试锁定横屏；不支持或失败时保持全屏，由用户手动旋转
+							if (window.screen && window.screen.orientation
+									&& typeof window.screen.orientation.lock === 'function') {
+								try { window.screen.orientation.lock('landscape').catch(function(){}); } catch (e) {}
+							}
+						}.bind(this)).catch(function(){
+							this.aiToast('进入全屏失败，请手动旋转手机', {kind:'error'});
+						}.bind(this));
+					},
+					// 单页初始化：主界面 → 读档/新游戏 → 游戏三块内容共用一个页面
+					initPage(){
+						// 世界模型应用：默认 fengxiworld，可用 ?app=应用目录名 覆盖。
+						var aid=pageQueries.app || 'fengxiworld';
+						this.appId=aid;
+						this.view='menu';
+						this.chatId='';
+						document.title="AI-"+aid;
+						// 先读存档列表（服务端会先迁移旧版存档，不建会话）；
+						// 地址里带 slot 时，等列表（迁移）完成后再进入，避免迁移和建会话抢跑
+						var initialSlot=pageQueries.slot || '';
+						this.fetchMenu().then(function(){
+							if(initialSlot){
+								this.enterSlot(initialSlot);
+							}
+						}.bind(this));
+						if(!initialSlot){
+							this.syncMenuUrl();
+						}
+						// 离开页面时主动断开（浏览器也会关连接，这里让心跳/重连状态立即收尾）；
+						// 服务端有 10 秒延迟卸载窗口，立即返回同一存档会复用同一个会话。
+						window.addEventListener('pagehide', () => { if(this.aiConnected) this.aiDisconnect(); });
+						window.addEventListener('beforeunload', () => { if(this.aiConnected) this.aiDisconnect(); });
+						// bfcache 返回：游戏视图的连接在离开时已经断开，恢复后重新连一次
+						window.addEventListener('pageshow', (ev) => {
+							if (ev.persisted && this.view==='game' && !this.aiConnected) this.aiConnect();
+						});
+						// 接管浏览器返回键：游戏视图先询问，读档视图退回主界面
+						window.addEventListener('popstate', () => this.onBrowserBack());
+						// 窗口尺寸变化时重新计算翻页箭头
+						window.addEventListener('resize', () => this.updateScrollHints());
+					},
+					// 读取存档列表 + meta 的 menu 配置（只读接口，不创建会话；返回 Promise 便于先迁移再进入）
+					fetchMenu(){
+						if(!this.appId) return Promise.resolve();
+						this.menuLoading=true;
+						this.menuError='';
+						return fetch('world/saves?app='+encodeURIComponent(this.appId)+'&uid='+encodeURIComponent(aiUid()))
+							.then(function(r){ return r.json(); })
+							.then(function(d){
+								if(!d || d.error) throw new Error((d && d.error) || '加载失败');
+								this.appName=d.name || this.appId;
+								this.menuConfig=d.menu || {};
+								this.menuSaves=Array.isArray(d.saves) ? d.saves : [];
+								this.maxSaves=d.maxSaves || 20;
+								document.title='AI-'+this.appName;
+								this.$nextTick(function(){ this.updateScrollHints(); }.bind(this));
+							}.bind(this))
+							.catch(function(e){
+								this.menuError='读取存档列表失败：'+e.message;
+							}.bind(this))
+							.then(function(){ this.menuLoading=false; }.bind(this));
+					},
+					// 继续游戏：优先上次会话槽，其次最近更新的存档
+					continueGame(){
+						var save=this.preferredSave;
+						if(save) this.enterSlot(save.slot);
+					},
+					// 开始新游戏：服务端只生成槽位 id，进入游戏时才创建会话与世界
+					startNewGame(){
+						if(!this.appId || this.menuStarting) return;
+						this.menuStarting=true;
+						fetch('world/new?app='+encodeURIComponent(this.appId)+'&uid='+encodeURIComponent(aiUid()), {method:'POST'})
+							.then(function(r){ return r.json(); })
+							.then(function(d){
+								if(d && d.code==='save_limit'){
+									// 存档已满：提示去读档界面删除
+									this.menuStarting=false;
+									this.aiConfirm({
+										title: '存档已满',
+										message: d.error || '存档数量已达上限，请先删除一个存档。',
+										okText: '去删除',
+										cancelText: '取消'
+									}).then(function(go){
+										if(go) this.openLoad();
+									}.bind(this));
+									return;
+								}
+								if(!d || d.error) throw new Error((d && d.error) || '创建存档失败');
+								this.menuStarting=false;
+								this.enterSlot(d.slot);
+							}.bind(this))
+							.catch(function(e){
+								this.menuStarting=false;
+								this.menuError='创建存档失败：'+e.message;
+							}.bind(this));
+					},
+					openLoad(){
+						this.view='load';
+						// 压一条同地址历史：读档视图按浏览器返回时回到主界面，而不是直接离开页面
+						try { history.pushState({aiworld:'load'}, '', this.menuPageUrl()); } catch(e) {}
+						this.$nextTick(function(){ this.updateScrollHints(); }.bind(this));
+					},
+					closeLoad(){ this.view='menu'; },
+					// 更新上下翻页箭头（滚动/切换视图/窗口尺寸变化时调用）
+					updateScrollHints(){
+						var el=this.$refs.loadScroll;
+						if(!el){
+							this.canScrollUp=false;
+							this.canScrollDown=false;
+							return;
+						}
+						this.canScrollUp = el.scrollTop > 4;
+						this.canScrollDown = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+					},
+					// 点箭头向上/下翻一页
+					scrollLoadPage(dir){
+						var el=this.$refs.loadScroll;
+						if(!el) return;
+						var delta = Math.max(120, Math.round(el.clientHeight * 0.85));
+						try {
+							el.scrollBy({ top: dir * delta, behavior: 'smooth' });
+						} catch(e) {
+							el.scrollTop += dir * delta;
+						}
+					},
+					// 进入某个存档槽：切到游戏视图并连接 worldSocket
+					enterSlot(slot){
+						if(!slot) return;
+						this.slot=slot;
+						this.rememberSlot(this.appId, slot);
+						this.view='game';
+						this.pushGameHistory();
+						this.$nextTick(function(){ this.openApp(this.appId, ''); }.bind(this));
+					},
+					// 删除存档槽（读档界面）
+					deleteSlot(save){
+						this.aiConfirm({
+							title: '删除存档',
+							message: '确定删除存档「'+(save.title || save.playerName || '未命名')+'」吗？删除后无法恢复。',
+							okText: '删除',
+							cancelText: '取消',
+							kind: 'danger'
+						}).then(function(ok){
+							if(!ok) return;
+							this.menuDeleting=true;
+							fetch('world/delete?app='+encodeURIComponent(this.appId)+'&uid='+encodeURIComponent(aiUid())
+									+'&slot='+encodeURIComponent(save.slot), {method:'POST'})
+								.then(function(r){ return r.json(); })
+								.then(function(d){
+									if(!d || d.error) throw new Error((d && d.error) || '删除失败');
+									// 删掉的正好是“上次会话”时清掉本地记忆
+									try {
+										if(localStorage.getItem('aiwuxia_world_slot:'+this.appId+':'+aiUid())===save.slot){
+											localStorage.removeItem('aiwuxia_world_slot:'+this.appId+':'+aiUid());
+										}
+									} catch(e) {}
+								}.bind(this))
+								.catch(function(e){ this.menuError='删除失败：'+e.message; }.bind(this))
+								.then(function(){ this.menuDeleting=false; this.fetchMenu(); }.bind(this));
+						}.bind(this));
+					},
+					// 重命名存档（读档界面）：标题留空则恢复显示玩家名
+					renameSlot(save){
+						this.aiPrompt({
+							title: '重命名存档',
+							message: '输入新的存档名称（留空则恢复显示玩家名）',
+							value: save.title || save.playerName || '',
+							placeholder: '存档名称（最多 30 字）',
+							okText: '保存',
+							cancelText: '取消'
+						}).then(function(name){
+							if(name === null) return;
+							fetch('world/rename?app='+encodeURIComponent(this.appId)+'&uid='+encodeURIComponent(aiUid())
+									+'&slot='+encodeURIComponent(save.slot)
+									+'&name='+encodeURIComponent(String(name).trim()), {method:'POST'})
+								.then(function(r){ return r.json(); })
+								.then(function(d){
+									if(!d || d.error) throw new Error((d && d.error) || '重命名失败');
+									this.fetchMenu();
+								}.bind(this))
+								.catch(function(e){ this.menuError='重命名失败：'+e.message; }.bind(this));
+						}.bind(this));
+					},
+					formatTime(ms){
+						if(!ms || ms<=0) return '';
+						var d=new Date(ms);
+						var p=function(n){ return (n<10?'0':'')+n; };
+						return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())
+							+' '+p(d.getHours())+':'+p(d.getMinutes());
+					},
+					// 游戏地址（带 slot）；主界面地址不带 slot
+					sessionUrl(){
+						return 'aiworld?app='+encodeURIComponent(this.appId)
+							+'&uid='+encodeURIComponent(aiUid())
+							+'&slot='+encodeURIComponent(this.slot);
+					},
+					menuPageUrl(){
+						return 'aiworld?app='+encodeURIComponent(this.appId)
+							+'&uid='+encodeURIComponent(aiUid());
+					},
+					syncSessionUrl(){
+						try { history.replaceState(null, '', this.sessionUrl()); } catch(e) {}
+					},
+					syncMenuUrl(){
+						try { history.replaceState(null, '', this.menuPageUrl()); } catch(e) {}
+					},
+					// 本浏览器上次进入的存档槽（按 app + uid 分开记忆）
+					rememberedSlot(app){
+						try {
+							return localStorage.getItem('aiwuxia_world_slot:'+app+':'+aiUid()) || '';
+						} catch(e) {
+							return '';
+						}
+					},
+					// 记住本次进入的存档槽，下次打开同一应用时自动进入
+					rememberSlot(app, slot){
+						try { localStorage.setItem('aiwuxia_world_slot:'+app+':'+aiUid(), slot); } catch(e) {}
+					},
+					setVoiceEnabled(nw){
+						this.aiSetVoiceEnabled(nw);
+						this.unlockWebAudio();
+					},
+					/* ---- 场景图片槽位：切换逻辑在公共层，加载完成后才换图 ---- */
+					aiScenePrefix(){
+						return 'resource/';
+					},
+					exportHistory(){
+						const form = document.createElement('form');
+						form.method = 'POST';
+						form.action = "world/export?app="+this.appId+"&slot="+encodeURIComponent(this.slot)+"&uid="+encodeURIComponent(aiUid());
+						form.target = 'downloadFrame'; // 指定 iframe
+
+						// 添加隐藏的 iframe（若不存在）
+						let iframe = document.getElementById('downloadFrame');
+						if (!iframe) {
+						iframe = document.createElement('iframe');
+						iframe.id = 'downloadFrame';
+						iframe.name = 'downloadFrame';
+						iframe.style.display = 'none';
+						document.body.appendChild(iframe);
+						}
+
+						document.body.appendChild(form);
+						form.submit();
+						document.body.removeChild(form); // 提交后移除表单
+					},
+					/* ============ 公共协议层（ai-protocol.js）：连接与帧钩子 ============ */
+					aiSocketUrl(){
+						// 世界专用 WebSocket：按 app + uid + 存档槽建连，不需要 chatid
+						return aiSiteWsBase()+this.url+"/worldsocket?app="+this.appId
+							+"&userId="+encodeURIComponent(aiUid())
+							+"&slot="+encodeURIComponent(this.slot);
+					},
+					aiOnSocketOpen(){
+						this.prepared=true;
+						this.connFailed=false;
+						// 输入栏渲染后再测量一次高度，横屏低高度下对话框才能贴住输入栏
+						this.$nextTick(() => this.adjustTextareaHeight());
+						// 连接/重连后主动取一次存档里的选项与模式状态
+						this.aiSendFrame('getWorldOptions', {});
+						// 离开页面的断开逻辑在 initPage 里统一注册（pagehide/beforeunload）
+						if(this._openDone) this._openDone();
+					},
+					// 进入游戏视图时压一条带状态的历史，浏览器返回键才能被接管
+					pushGameHistory(){
+						try { history.pushState({aiworld:'game'}, '', this.sessionUrl()); } catch(e) {}
+					},
+					// 返回主界面：先询问，确认后断开连接、切回主界面视图并刷新存档列表
+					backToMenu(){
+						this.aiConfirm({
+							title: '返回主界面',
+							message: '返回主界面会断开当前游戏连接。确定返回吗？',
+							okText: '返回主界面',
+							cancelText: '继续游戏'
+						}).then(function(ok){
+							if(!ok) return;
+							this.leaveGameToMenu();
+						}.bind(this));
+					},
+					// 浏览器返回键：游戏视图弹同样的询问；取消则把历史位置压回游戏地址
+					onBrowserBack(){
+						if(this.view==='game'){
+							if(this._backPrompting){
+								this.pushGameHistory();
+								return;
+							}
+							this._backPrompting=true;
+							this.aiConfirm({
+								title: '返回主界面',
+								message: '返回主界面会断开当前游戏连接。确定返回吗？',
+								okText: '返回主界面',
+								cancelText: '继续游戏'
+							}).then(function(ok){
+								this._backPrompting=false;
+								if(!ok){
+									this.pushGameHistory();
+									return;
+								}
+								this.leaveGameToMenu();
+							}.bind(this));
+						}else if(this.view==='load'){
+							// 读档视图返回：退回主界面，不离开页面
+							this.view='menu';
+							this.syncMenuUrl();
+							this.fetchMenu();
+						}
+					},
+					// 断开连接并切回主界面（按钮与浏览器返回共用）
+					leaveGameToMenu(){
+						this.aiDisconnect();
+						this.prepared=false;
+						this.showNaming=false;
+						this.view='menu';
+						this.syncMenuUrl();
+						this.fetchMenu();
+					},
+					aiOnConnState(state, reason, attempt){
+						// 断开/重连提示由公共层统一显示（<ai-conn-tip>），这里只做页面自己的状态处理
+						if(state!="connected") this.prepared=false;
+						// 连续多次失败后给出明确的退出口，避免一直卡在游戏页重连
+						this.connFailed = state!="connected" && (attempt||0)>=5;
+					},
+					// 世界模型设置随 status 帧下发
+					aiOnStatus(frame){
+						if(frame && frame.worldModels) this.aiWorldModels=frame.worldModels;
+					},
+					// 修改导演/选项/某个演员的模型；空值表示跟随默认
+					aiSetWorldModel(role, model){
+						this.aiSendFrame('setWorldModel', {role: role, model: model});
+					},
+					// 找到某个演员对应的语音说话人配置（按名字对应）
+					voiceSpeakerFor(actor){
+						var list=this.aiVoiceSpeakers||[];
+						for(var i=0;i<list.length;i++) {
+							if(list[i].name===actor.name) return list[i];
+						}
+						return null;
+					},
+					// 模型 id → 下拉里的显示名
+					modelDisplayName(role, id){
+						var wm=this.aiWorldModels;
+						if(!wm || !wm[role] || !Array.isArray(wm[role].options)) return id;
+						var options=wm[role].options;
+						for(var i=0;i<options.length;i++) {
+							if(options[i].id===id) return options[i].name;
+						}
+						return id;
+					},
+					// 按 "a/b" 层级把扁平模型列表组装成目录树；父节点本身也是合法模型
+					buildModelTree(options){
+						var roots=[];
+						var byKey={};
+						for(var i=0;i<(options||[]).length;i++) {
+							var item=options[i];
+							var id=item && item.id ? item.id : '';
+							if(!id) continue;
+							var parts=id.split('/');
+							var path='';
+							var siblings=roots;
+							for(var j=0;j<parts.length;j++) {
+								var segment=parts[j];
+								if(!segment) continue;
+								path = path ? path+'/'+segment : segment;
+								var node=byKey[path];
+								if(!node) {
+									node={key:path,name:segment,children:[]};
+									byKey[path]=node;
+									siblings.push(node);
+								}
+								if(j===parts.length-1 && item.name) node.name=item.name;
+								siblings=node.children;
+							}
+						}
+						return roots;
+					},
+					actorById(id){
+						var list=this.worldActorList;
+						for(var i=0;i<list.length;i++) {
+							if(list[i].id===id) return list[i];
+						}
+						return null;
+					},
+					// 打开模型树：导演/选项/演员共用，选空 = 跟随默认
+					openModelTree(role){
+						var wm=this.aiWorldModels;
+						if(!wm) return;
+						var roleState = role==='director' ? wm.director
+							: role==='option' ? wm.option : wm.actor;
+						if(!roleState) return;
+						var current='';
+						var title='选择模型';
+						var defaultLabel='默认模型';
+						if(role==='director') {
+							current=roleState.current||'';
+							title='选择导演模型';
+							defaultLabel='跟随默认（'+this.modelDisplayName('director', roleState.default||'')+'）';
+						} else if(role==='option') {
+							current=roleState.current||'';
+							title='选择选项模型';
+							defaultLabel='跟随默认（'+this.modelDisplayName('option', roleState.default||'')+'）';
+						} else {
+							var actor=this.actorById(role);
+							current=actor && actor.model ? actor.model : '';
+							title='选择演员模型'+(actor ? '：'+actor.name : '');
+							defaultLabel='跟随默认（'+this.modelDisplayName('actor', wm.actorDefault)+'）';
+						}
+						this.modelTreeRole=role;
+						this.modelTreeTitle=title;
+						this.modelTreeDefaultLabel=defaultLabel;
+						this.modelTreeNodes=this.buildModelTree(roleState.options||[]);
+						this.modelTreeSelected=current;
+						this.showModelTree=true;
+					},
+					applyModelTreeSelection(key){
+						if(!this.modelTreeRole) return;
+						this.aiSetWorldModel(this.modelTreeRole, key || '');
+						this.showModelTree=false;
+					},
+					// 全部演员恢复默认模型
+					resetActorModels(){
+						var list=this.worldActorList;
+						for(var i=0;i<list.length;i++) {
+							if(list[i].model) this.aiSendFrame('setWorldModel', {role:list[i].id, model:''});
+						}
+					},
+					// 连接地址所需状态就绪后建连（重连与心跳由公共层负责）
+					open(done){
+						this.aiResetImages();
+						this.aiGenerating=false;
+						this._openDone=done;
+						this.aiConnect();
+					},
+					/* ---- 公共协议层：串行动画管道 ---- */
+					// 需要按动画节奏落地的帧：进同一条管道（顺序由 Promise 链保证，可在处理器里 await）
+					aiOnContent(frame){
+						this.aiEnqueue(frame);
+					},
+					aiOnMessage(frame){
+						this.aiEnqueue(frame);
+					},
+					aiOnRemove(frame){
+						this.aiEnqueue(frame);
+					},
+					aiOnAudio(frame){
+						// 语音到达即播放，同时入队更新消息上的 audioId
+						if(frame.audioId) this.playSoundWithWebAudio(frame.audioId);
+						this.aiEnqueue(frame);
+					},
+					// 帧如何落地：文本走揭示动画，立绘等图片先 await 加载完成
+					async aiHandleQueuedFrame(frame){
+						if(frame.type=='scene'){
+							// 立绘已经立即切换，这里只等加载完成再继续后续帧
+							if(frame.promise) await frame.promise;
+						}else if(frame.type=='content'){
+							this.appendMsg(frame.id,this.aiContentToText(frame.content));
+						}else if(frame.type=='remove'){
+							this.removeMessage(frame.id);
+						}else if(frame.type=='message'){
+							var full=this.aiContentToText(frame.content);
+							var exist=this.messages.find(m=>m.id===frame.id);
+							if(exist){
+								// 同一标识的消息已存在（例如流式过程中补齐）：更新全文并继续揭示
+								exist.text=full;
+								this.aiRevealStart(exist);
+							}else{
+								var msg=this.addMessage(frame.id,frame.title,full,frame.audioId,frame.role);
+								msg.revealed=0;
+								this.aiRevealStart(msg);
+							}
+						}else if(frame.type=='audio'){
+							this.setAudioId(frame.id,frame.audioId);
+						}
+					},
+					/* ---- 公共协议层：帧钩子 ---- */
+					// 输入框回填由公共层 aiApplySendbox 做条件恢复（草稿为空才覆盖），页面不再直接赋值
+					aiOnInput(input,promptText){
+						var isName = input === 'player_name';
+						// 统一对话框替代 prompt：取消返回 null（与 prompt 语义一致）
+						this.aiPrompt({
+							title: isName ? '请输入你的姓名' : '需要你的输入',
+							message: promptText || '',
+							placeholder: isName ? '你的姓名' : '请输入内容',
+						}).then(function(text){
+							if(text!=null&&text!="")
+								this.aiSendPromptReply(input,text);
+						}.bind(this));
+					},
+					// 历史分页落地：视口锚定与分页状态由公共层负责
+					aiOnBatch(items,meta){
+						if(meta.prepend){
+							// 向上翻页：按标识符去重后插入到最前面
+							var known={};
+							for(var k=0;k<this.messages.length;k++){
+								if(this.messages[k].id!=null) known[this.messages[k].id]=true;
+							}
+							var incoming=[];
+							for(var i=0;i<items.length;i++){
+								var old=items[i];
+								if(old.id!=null){
+									if(known[old.id]) continue;
+									known[old.id]=true;
+								}
+								incoming.push({text:old.text,title:old.title,id:old.id,audioId:old.audioId,role:old.role,revealed:null});
+							}
+							for(var j=incoming.length-1;j>=0;j--){
+								this.messages.unshift(incoming[j]);
+							}
+						}else{
+							// 连接/重连下发的是最新一页：替换最新范围，同时保留本地已翻出来的更早记录
+							var oldestIncoming=null;
+							for(var i=0;i<items.length;i++){
+								var id=items[i].id;
+								if(id!=null&&(oldestIncoming===null||id<oldestIncoming)) oldestIncoming=id;
+							}
+							var kept=[];
+							if(oldestIncoming!=null){
+								for(var k=0;k<this.messages.length;k++){
+									var local=this.messages[k];
+									if(local.id!=null&&local.id<oldestIncoming) kept.push(local);
+								}
+							}
+							// 整表替换前先停掉仍在揭示的旧消息
+							this.aiRevealClear();
+							this.messages.splice(0,this.messages.length)
+							for(var k=0;k<kept.length;k++){
+								this.messages.push(kept[k]);
+							}
+							for(var i=0;i<items.length;i++){
+								this.addMessage(items[i].id,items[i].title,items[i].text,items[i].audioId,items[i].role);
+							}
+						}
+					},
+					// 分页游标：本地最旧的一条记录
+					aiOldestMessageId(){
+						var oldest=null;
+						for(var k=0;k<this.messages.length;k++){
+							var id=this.messages[k].id;
+							if(id!=null&&(oldest===null||id<oldest)) oldest=id;
+						}
+						return oldest===null?0:oldest;
+					},
+					openApp(app,id,done){
+						this.chatId=id;
+						this.appId=app;
+						this.messages.splice(0,this.messages.length);
+						// 取消未播完的动画与排队中的帧，避免写进新会话
+						this.aiCancelPipeline();
+						// 切换对话时重置历史记录分页状态（换连接由 aiConnect 内部安全处理）
+						this.aiResetHistory();
+						this.open(done);
+					},
+		             // 调整 textarea 高度，并更新底部输入栏的整体高度
+		             adjustTextareaHeight() {
+		                 this.$nextTick(() => {
+		                     const textarea = this.$refs.messageInput;
+		                     if (!textarea) return;
+		                     // 重置高度，再设置为 scrollHeight
+		                     textarea.style.height = 'auto';
+		                     textarea.style.height = textarea.scrollHeight + 'px';
+
+		                     // 获取整个底部栏的高度并更新 data
+		                     const bottomBar = this.$refs.bottomBar;
+		                     if (bottomBar) {
+		                         this.inputBarHeight = bottomBar.offsetHeight;
+		                     }
+		                 });
+		             },
+		             // 发送消息
+		             addMessage(id,title,text,aid,role) {
+		                 const msg={ text: text, title: title, id: id , audioId:aid, role: role || (title === this.aiUserTitle ? 'user' : 'assistant'), revealed: null };
+		                 this.messages.push(msg);
+		                 const msgText = text == null ? '' : String(text);
+		                 // 有任何历史消息说明不是纯新开局，不再弹姓名框
+		                 if (msgText.trim().length > 0) {
+		                     this.showNaming = false;
+		                 }
+		                 // 重置 textarea 高度并更新底部栏高度
+		                 this.$nextTick(() => {
+		                     const textarea = this.$refs.messageInput;
+		                     if (textarea) {
+		                         textarea.style.height = 'auto';
+		                         textarea.style.height = textarea.scrollHeight + 'px';
+		                     }
+		                     const bottomBar = this.$refs.bottomBar;
+		                     if (bottomBar) {
+		                         this.inputBarHeight = bottomBar.offsetHeight;
+		                     }
+		                     // 滚动消息容器到底部（插入更早记录期间跳过）
+		                     const container = this.$refs.msgContainer;
+		                     if (container && !this.suppressAutoScroll) container.scrollTop = container.scrollHeight;
+		                 });
+		             
+		             	return msg;
+		             },
+					 setAudioId(id,audioId){
+						for(var i=0;i<this.messages.length;i++){
+							if(this.messages[i].id==id){
+								this.messages[i].audioId=audioId;
+								break;
+							}
+						}
+					 
+					 },
+					 unlockWebAudio() {
+						if (this.audioCtx && this.audioCtx.state === 'running') return;
+						
+						// 创建 AudioContext（需在用户手势中）
+						this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+						
+						// 创建一个极短的静音缓冲区来启动上下文
+						const buffer = this.audioCtx.createBuffer(1, 1, 22050);
+						const source = this.audioCtx.createBufferSource();
+						source.buffer = buffer;
+						source.connect(this.audioCtx.destination);
+						source.start();
+						console.log('Web Audio 尝试解锁');
+						// 如果上下文是 suspended 状态，则恢复
+						if (this.audioCtx.state === 'suspended') {
+							this.audioCtx.resume().then(() => {
+								isUnlocked = true;
+								console.log('Web Audio 已解锁');
+							});
+						} else {
+							isUnlocked = true;
+						}
+					},
+					playSoundWithWebAudio(url) {
+						if (!isUnlocked || !this.audioCtx) return;
+						// 语音按到达顺序排队播放，避免多句台词叠在一起
+						if (!this._audioQueue) this._audioQueue = [];
+						this._audioQueue.push(url);
+						this._playNextAudio();
+					},
+					_playNextAudio() {
+						if (this._audioPlaying) return;
+						var url = (this._audioQueue && this._audioQueue.length) ? this._audioQueue.shift() : null;
+						if (!url) return;
+						this._audioPlaying = true;
+						fetch("voice/"+url+".mp3")
+							.then(response => response.arrayBuffer())
+							.then(arrayBuffer => this.audioCtx.decodeAudioData(arrayBuffer))
+							.then(audioBuffer => {
+								const source = this.audioCtx.createBufferSource();
+								source.buffer = audioBuffer;
+								source.connect(this.audioCtx.destination);
+								source.onended = () => {
+									this._audioPlaying = false;
+									this._playNextAudio();
+								};
+								source.start();
+							})
+							.catch(() => {
+								this._audioPlaying = false;
+								this._playNextAudio();
+							});
+					},
+					 appendMsg(id,msg){
+						for(var i=0;i<this.messages.length;i++){
+							if(this.messages[i].id==id){
+								this.messages[i].text+=msg;
+								// 文本增长后继续揭示（揭示循环空闲时会自动重启）
+								if(this.messages[i].revealed!=null) this.aiRevealStart(this.messages[i]);
+								break;
+							}
+						}
+						this.$nextTick(() => {
+		                     const textarea = this.$refs.messageInput;
+		                     if (textarea) {
+		                         textarea.style.height = 'auto';
+		                         textarea.style.height = textarea.scrollHeight + 'px';
+		                     }
+		                     const bottomBar = this.$refs.bottomBar;
+		                     if (bottomBar) {
+		                         this.inputBarHeight = bottomBar.offsetHeight;
+		                     }
+		                     // 滚动消息容器到底部（插入更早记录期间跳过）
+		                     const container = this.$refs.msgContainer;
+		                     if (container && !this.suppressAutoScroll) container.scrollTop = container.scrollHeight;
+		                 });
+					},
+					 removeMessage(id){
+						for(var i=0;i<this.messages.length;i++){
+							if(this.messages[i].id==id){
+								this.aiRevealDrop(this.messages[i]);
+								this.messages.splice(i,1);
+								break;
+							}
+						}
+						if(this.messages.length<4)
+							this.aiRequestHistory();
+					 },
+					 sendUserMessage(content){
+						if(this.aiIsAnyImageLoading()||this.aiGenerating) return;
+						if(this.newMessage=='') return;
+						// 发送成功（已交给 WebSocket）后由公共层清空输入框；未连接时不清空，提示用户
+						if(!this.aiSendMessage(this.newMessage)){
+							this.aiToast('连接已断开，消息未发送', {kind:'error'});
+							return;
+						}
+						// 手动输入也会清空现有选项（服务端在本轮正常存盘时落盘）
+						this.options=[];
+						this.aiGenerating=true;
+	 				 },
+					 // 点击选项：等同于用户直接发送选项全文
+					 chooseOption(option){
+						var text=(option||'').trim();
+						if(!text || this.aiGenerating || this.aiIsAnyImageLoading()) return;
+						if(!this.aiSendMessage(text)){
+							this.aiToast('连接已断开，消息未发送', {kind:'error'});
+							return;
+						}
+						this.options=[];
+						this.aiGenerating=true;
+					 },
+					 // 选项模式开关：以服务端存档为准，前端先乐观更新
+					 toggleOptionsMode(){
+						if(!this.aiConnected) return;
+						var enabled=!this.optionsEnabled;
+						if(!this.aiSendFrame('setWorldOptionsMode', {enabled: enabled})){
+							this.aiToast('连接已断开，设置未保存', {kind:'error'});
+							return;
+						}
+						this.optionsEnabled=enabled;
+						if(!enabled) this.options=[];
+					 },
+					 submitNaming(){
+						const name=(this.namingName||'').trim();
+						if(!name){
+							this.aiToast('请输入姓名', {kind:'error'});
+							return;
+						}
+						if(!this.aiSendMessage(name)){
+							this.aiToast('连接已断开，消息未发送', {kind:'error'});
+							return;
+						}
+						this.showNaming=false;
+						this.namingName='';
+						this.aiGenerating=true;
+					 },
+		             openHistory() {
+		                 this.showHistory = true;
+						  this.$nextTick(() => {
+						 this.$refs["histlay"].scrollTop= this.$refs["histlay"].scrollHeight;
+						 });
+		             },
+		             closeHistory() {
+		                 this.showHistory = false;
+		             },
+					 // 打开设置界面（模型目录树）
+					 openSettings() {
+						this.showSettings = true;
+						this.$nextTick(() => feather.replace());
+					 },
+					 closeSettings() {
+						this.showSettings = false;
+						this.showActorModels = false;
+					 },
+					 // 白天/黑夜模式切换（偏好保存在本地，各页面共用）
+					 setDayMode(day){
+						this.isDayMode=day;
+						if(window.AIWuxiaTheme) AIWuxiaTheme.setDay(day);
+					 },
+		         },
+		         watch: {
+		             messages: {
+		                 handler() {
+		                     if (this.suppressAutoScroll) return;
+		                     this.$nextTick(() => {
+		                         const container = this.$refs.msgContainer;
+		                         if (container) container.scrollTop = container.scrollHeight;
+		                     });
+		                 },
+		                 deep: true
+		             },
+		             clockInfo: {
+		                 deep: true,
+		                 handler() { this.updateOptionsTop(); }
+		             },
+		             clockRaw() { this.updateOptionsTop(); },
+		         },
+		         mounted() {
+		             // 初始化：滚动消息到底部，计算输入栏高度
+		             this.$nextTick(() => {
+		                 const container = this.$refs.msgContainer;
+		                 if (container) container.scrollTop = container.scrollHeight;
+		                 this.adjustTextareaHeight();
+		             });
+		             this.detectMobileFullscreen();
+		             this.updateOptionsTop();
+		             // 横竖屏切换/视口高度变化时重新测量输入栏与状态栏，避免对话框底部留空或选项覆盖状态栏
+		             window.addEventListener('resize', this.adjustTextareaHeight);
+		             window.addEventListener('resize', this.updateOptionsTop);
+		             // 移动端横屏全屏入口
+		             this.onFullscreenChange();
+		             document.addEventListener('fullscreenchange', this.onFullscreenChange);
+		             document.addEventListener('webkitfullscreenchange', this.onFullscreenChange);
+		         },
+		         beforeDestroy() {
+		             window.removeEventListener('resize', this.adjustTextareaHeight);
+		             window.removeEventListener('resize', this.updateOptionsTop);
+		             document.removeEventListener('fullscreenchange', this.onFullscreenChange);
+		             document.removeEventListener('webkitfullscreenchange', this.onFullscreenChange);
+		         }
+		     });
+		setTimeout(msgs.initPage,500)
+    </script>
+
+    <!-- 说明：底部输入框始终可见，且z-index最高。对话框和历史图层都预留了bottom:70px空间，不会被遮挡 -->
+</body>
+</html>

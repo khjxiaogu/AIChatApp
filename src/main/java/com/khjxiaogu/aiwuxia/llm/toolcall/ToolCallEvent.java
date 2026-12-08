@@ -26,9 +26,17 @@ public final class ToolCallEvent {
 	private final Double progress;
 	/** 阶段说明或失败原因，可为空串。 */
 	private final String message;
+	/** 本任务在服务队列中的序号（1 起，仅排队状态有意义）；未知时为 null，不携带队列长度。 */
+	private final Integer queuePosition;
 
 	public ToolCallEvent(String callId, String tool, String name, ToolCallState state, int round, int index,
 			int count, long time, long startedAt, Long etaMs, Double progress, String message) {
+		this(callId, tool, name, state, round, index, count, time, startedAt, etaMs, progress, message, null);
+	}
+
+	public ToolCallEvent(String callId, String tool, String name, ToolCallState state, int round, int index,
+			int count, long time, long startedAt, Long etaMs, Double progress, String message,
+			Integer queuePosition) {
 		this.callId = callId == null ? "" : callId;
 		this.tool = tool == null ? "" : tool;
 		this.name = name == null ? "" : name;
@@ -41,6 +49,7 @@ public final class ToolCallEvent {
 		this.etaMs = etaMs == null || etaMs <= 0 ? null : etaMs;
 		this.progress = progress == null ? null : Double.valueOf(Math.max(0d, Math.min(1d, progress)));
 		this.message = message == null ? "" : message;
+		this.queuePosition = queuePosition == null || queuePosition.intValue() <= 0 ? null : queuePosition;
 	}
 
 	/** 模型 tool_call id（同一批调用内唯一）。 */
@@ -103,9 +112,14 @@ public final class ToolCallEvent {
 		return message;
 	}
 
+	/** 本任务在服务队列中的序号（1 起）；未知或非排队状态时为 null。 */
+	public Integer getQueuePosition() {
+		return queuePosition;
+	}
+
 	@Override
 	public String toString() {
 		return "ToolCallEvent [callId=" + callId + ", tool=" + tool + ", state=" + state + ", etaMs=" + etaMs
-				+ ", progress=" + progress + ", message=" + message + "]";
+				+ ", progress=" + progress + ", queuePosition=" + queuePosition + ", message=" + message + "]";
 	}
 }

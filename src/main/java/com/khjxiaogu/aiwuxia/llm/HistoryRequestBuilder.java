@@ -1,6 +1,7 @@
 package com.khjxiaogu.aiwuxia.llm;
 
 import java.lang.reflect.Type;
+import java.util.ArrayList;
 import java.util.List;
 
 import com.google.gson.Gson;
@@ -204,7 +205,97 @@ public class HistoryRequestBuilder {
 			msg.addProperty("prefix", true);
 			messages.add(msg);
 		}
+		sanitizeToolCalls(messages);
 		return messages;
+	}
+
+	/**
+	 * 缺少函数名时补的占位工具名。
+	 * <p>
+	 * MiMo 等模型偶尔会在流式返回里漏掉 {@code function.name}；OpenAI 兼容接口要求该字段必填，
+	 * 直接丢弃调用会让模型看不到那次工具结果。这里按社区通用做法补一个占位名，
+	 * 保证请求合法、`tool_calls` 与 `tool` 消息仍然成对。
+	 * </p>
+	 */
+	public static final String UNKNOWN_TOOL_NAME = "null";
+
+	/** 保证单个工具调用的 name/arguments 可被接口接受；缺失时补占位名与 `{}`。 */
+	public static void ensureToolName(ToolCall call) {
+		if (call == null) {
+			return;
+		}
+		if (call.function == null) {
+			call.function = new com.khjxiaogu.aiwuxia.llm.scheme.Choice.ToolFunction();
+		}
+		if (call.function.name == null || call.function.name.trim().isEmpty()) {
+			call.function.name = UNKNOWN_TOOL_NAME;
+		}
+		if (call.function.arguments == null || call.function.arguments.trim().isEmpty()) {
+			call.function.arguments = "{}";
+		}
+	}
+
+	/** 修复一批工具调用里的空 name/arguments（返回同一批对象）。 */
+	public static List<ToolCall> repairedToolCalls(List<ToolCall> calls) {
+		List<ToolCall> repaired = new ArrayList<>();
+		if (calls != null) {
+			for (ToolCall call : calls) {
+				if (call == null) {
+					continue;
+				}
+				ensureToolName(call);
+				repaired.add(call);
+			}
+		}
+		return repaired;
+	}
+
+	/**
+	 * 修复 messages 里缺少 {@code function.name} / {@code arguments} 的 tool_calls。
+	 * <p>
+	 * 旧历史可能已经存下坏调用（模型返回时漏了 name），带坏数据重发会被 MiMo 等接口以
+	 * {@code 400 Param Incorrect: name is not set} 拒绝；这里原地补占位名与 `{}`，
+	 * 不删除调用，也不删除配对的 tool 消息。
+	 * </p>
+	 */
+	public static void sanitizeToolCalls(JsonArray messages) {
+		if (messages == null || messages.size() == 0) {
+			return;
+		}
+		for (JsonElement element : messages) {
+			if (element == null || !element.isJsonObject()) {
+				continue;
+			}
+			JsonObject message = element.getAsJsonObject();
+			JsonElement callsElement = message.get("tool_calls");
+			if (callsElement == null || !callsElement.isJsonArray()) {
+				continue;
+			}
+			for (JsonElement callElement : callsElement.getAsJsonArray()) {
+				if (callElement == null || !callElement.isJsonObject()) {
+					continue;
+				}
+				JsonObject call = callElement.getAsJsonObject();
+				JsonElement functionElement = call.get("function");
+				JsonObject function;
+				if (functionElement == null || !functionElement.isJsonObject()) {
+					function = new JsonObject();
+					call.add("function", function);
+				} else {
+					function = functionElement.getAsJsonObject();
+				}
+				JsonElement nameElement = function.get("name");
+				if (nameElement == null || !nameElement.isJsonPrimitive()
+						|| nameElement.getAsString().trim().isEmpty()) {
+					function.addProperty("name", UNKNOWN_TOOL_NAME);
+				}
+				JsonElement argumentsElement = function.get("arguments");
+				if (argumentsElement == null || !argumentsElement.isJsonPrimitive()
+						|| argumentsElement.getAsString().trim().isEmpty()) {
+					function.addProperty("arguments", "{}");
+				}
+			}
+		}
 	}
 
 	/**
@@ -401,8 +492,9 @@ public class HistoryRequestBuilder {
 		messageContent.addProperty("role", Role.ASSISTANT.getRoleName());
 	
 		messageContent.addProperty("reasoning_content", message);
-		if(toolcalls!=null)
-			messageContent.add("tool_calls", gs.toJsonTree(toolcalls));
+		List<ToolCall> repaired = repairedToolCalls(toolcalls);
+		if(!repaired.isEmpty())
+			messageContent.add("tool_calls", gs.toJsonTree(repaired));
 		return messageContent;
 	}
 }

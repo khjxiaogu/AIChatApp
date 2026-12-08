@@ -22,6 +22,7 @@ import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallManager;
 import com.khjxiaogu.aiwuxia.mcp.SDXLMcp.LoraConfigurations;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.multimedia.MultimediaApi;
 import com.khjxiaogu.aiwuxia.multimedia.SDXLAgentMultimediaApi;
@@ -31,6 +32,7 @@ import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MutableMessageContents;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.vision.LocalSDXLUsage;
 
 /**
@@ -85,7 +87,7 @@ public class SDXLAgentMcp {
 				.tool((data, output, manager) -> {
 					if (!LocalModel.hasOnlineService(ModelType.SDXL)) {
 						return CompletableFuture
-								.completedFuture(ToolResult.failure("本地模型服务未连接（SDXL 通道），请先启动 LocalModelConnectionService。"));
+								.completedFuture(ToolResult.failure(LocalModelServiceMessages.SDXL_UNAVAILABLE));
 					}
 					JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
 					System.out.println(data);
@@ -104,16 +106,18 @@ public class SDXLAgentMcp {
 						try {
 							int i = 0;
 							for (String refImg : refs) {
-								if (refImg.length() == 72) {
-									if (tos.exists(refImg.trim(), output == null ? null : output::addUsage)) {
-										links.add(tos.getPreferredUrl(refImg.trim(),
+								String refId = refImg.trim();
+								// 参考图 id 接受对象存储 id
+								if (ObjectId.isId(refId)) {
+									if (tos.exists(refId, output == null ? null : output::addUsage)) {
+										links.add(tos.getPreferredUrl(refId,
 												output == null ? null : output::addUsage));
-										refss += "图" + (++i) + "id:" + refImg.trim() + "\n";
+										refss += "图" + (++i) + "id:" + refId + "\n";
 									} else {
-										errors.add("参考图" + refImg.trim() + "已清理或不存在；");
+										errors.add("参考图" + refId + "已清理或不存在；");
 									}
 								} else {
-									errors.add("参考图id" + refImg.trim() + "长度不为72；");
+									errors.add("参考图id" + refId + "不是对象存储id；");
 								}
 
 							}

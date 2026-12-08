@@ -12,8 +12,9 @@ import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
  * 本地语音（voice）的通用多媒体 API 适配器。
  * <p>
  * 提示词作为要朗读的文本；可选参数 {@code role} 指定说话人，缺省时取本地语音配置中的第一个
- * 说话人。附件参数暂不参与语音合成，留作后续参考音频等扩展。内部复用
- * {@link LocalVoiceMcp#generateVoice}，不改变原工具行为。
+ * 说话人。可选参数 {@code context}（上下文）与 {@code guidance}（指导）原样交给语音 API，
+ * 只影响分句与情感标注，不会被朗读。附件参数暂不参与语音合成，留作后续参考音频等扩展。
+ * 内部复用 {@link LocalVoiceMcp#generateVoice}，不改变原工具行为。
  * </p>
  */
 public class LocalVoiceMultimediaApi extends ToolBackedMultimediaApi {
@@ -42,7 +43,16 @@ public class LocalVoiceMultimediaApi extends ToolBackedMultimediaApi {
 		JsonObject args = new JsonObject();
 		args.addProperty("role", role.trim());
 		args.addProperty("text", text);
+		putOptional(args, "context", request.getOption("context"));
+		putOptional(args, "guidance", request.getOption("guidance"));
 		return args;
+	}
+
+	/** 只在选项非空时写入，避免把空串参数带进工具调用。 */
+	private static void putOptional(JsonObject args, String key, String value) {
+		if (value != null && !value.trim().isEmpty()) {
+			args.addProperty(key, value.trim());
+		}
 	}
 
 	@Override

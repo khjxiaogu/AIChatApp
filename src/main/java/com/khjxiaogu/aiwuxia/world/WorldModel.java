@@ -1,5 +1,7 @@
 package com.khjxiaogu.aiwuxia.world;
 
+import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -13,13 +15,17 @@ import java.util.PriorityQueue;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonDeserializationContext;
+import com.google.gson.JsonDeserializer;
+import com.google.gson.JsonElement;
 
 /**
  * 世界模型：纯状态 + 只读查询，不依赖 MCP。
  * <p>
- * 负责保存世界时钟、地图、角色位置/显隐、舞台派生视图、台词与短信/私信记录，
- * 并提供 Dijkstra 寻路、旅行成本、舞台视图、未读消息、JSON 序列化等只读能力。
- * 所有会改变世界状态的操作都在 {@link WorldEngine} 中，MCP 层只消费这里的数据。
+ * 负责保存世界时钟、地图、角色位置/显隐、舞台派生视图，
+ * 并提供 Dijkstra 寻路、旅行成本、舞台视图、JSON 序列化等只读能力。
+ * 台词/短信/私信不再在这里长期保存，而是由应用层投递到各角色的
+ * pending 输入并进入各自的 {@code WorldActorContext} 历史。
  * </p>
  * <p>
  * 舞台不是独立对象：舞台 = 主角当前所在 POI，cast = 该 POI 中
@@ -27,9 +33,9 @@ import com.google.gson.GsonBuilder;
  * </p>
  * <p>
  * 时间映射：1 AP = 15 分钟游戏时间。默认一天 96 AP：
- * 上午 06:00-12:00（24 AP）、中午 12:00-17:00（20 AP）、
- * 傍晚 17:00-24:00（28 AP）、凌晨 00:00-06:00（24 AP）。
- * 进入凌晨（00:00）时 day++。
+ * 早上 06:00-12:00（24 AP）、下午 12:00-17:00（20 AP）、
+ * 傍晚 17:00-20:00（12 AP）、夜晚 20:00-06:00（40 AP）。
+ * 进入早上（06:00）时 day++。
  * </p>
  */
 public class WorldModel {
@@ -37,9 +43,47 @@ public class WorldModel {
     /** 1 AP 对应的游戏分钟数。 */
     public static final int MINUTES_PER_AP = 15;
 
-    /** 时段顺序：上午 → 中午 → 傍晚 → 凌晨 → 次日上午。 */
+    /**
+     * 读档用 Gson：兼容旧时段名。
+     * <p>
+     * 旧存档里 budgets 的键/条目里的 period 可能是 NOON、DAWN；它们已经不在
+     * {@link Period} 枚举里，默认 enum 适配器会把多个键都读成 null，触发
+     * {@code duplicate key: null}。这里在反序列化时映射为 AFTERNOON/NIGHT。
+     * </p>
+     */
+    private static final Gson STORAGE_GSON = new GsonBuilder()
+            .registerTypeAdapter(Period.class, new JsonDeserializer<Period>() {
+                @Override
+                public Period deserialize(JsonElement json, java.lang.reflect.Type type,
+                        JsonDeserializationContext context) {
+                    if (json == null || json.isJsonNull()) {
+                        return Period.MORNING;
+                    }
+                    String value = json.getAsString();
+                    if (value == null) {
+                        return Period.MORNING;
+                    }
+                    switch (value) {
+                    case "NOON":
+                        return Period.AFTERNOON;
+                    case "DAWN":
+                        return Period.NIGHT;
+                    case "AFTERNOON":
+                        return Period.AFTERNOON;
+                    case "EVENING":
+                        return Period.EVENING;
+                    case "NIGHT":
+                        return Period.NIGHT;
+                    case "MORNING":
+                    default:
+                        return Period.MORNING;
+                    }
+                }
+            }).create();
+
+    /** 时段顺序：早上 → 下午 → 傍晚 → 夜晚 → 次日早上。夜晚覆盖 20:00 到次日 06:00。 */
     public enum Period {
-        MORNING("上午", 6 * 60), NOON("中午", 12 * 60), EVENING("傍晚", 17 * 60), DAWN("凌晨", 0);
+        MORNING("早上", 6 * 60), AFTERNOON("下午", 12 * 60), EVENING("傍晚", 17 * 60), NIGHT("夜晚", 20 * 60);
 
         private final String cn;
         private final int startMinute;
@@ -61,12 +105,12 @@ public class WorldModel {
         public Period next() {
             switch (this) {
             case MORNING:
-                return NOON;
-            case NOON:
+                return AFTERNOON;
+            case AFTERNOON:
                 return EVENING;
             case EVENING:
-                return DAWN;
-            case DAWN:
+                return NIGHT;
+            case NIGHT:
             default:
                 return MORNING;
             }
@@ -115,16 +159,15 @@ public class WorldModel {
     Map<String, Poi> pois = new LinkedHashMap<>();
     List<Edge> edges = new ArrayList<>();
     Map<String, CharacterState> characters = new LinkedHashMap<>();
-    List<Line> lines = new ArrayList<>();
-    List<Message> messages = new ArrayList<>();
-    long lineSeq = 0;
-    long messageSeq = 0;
     long revision = 0;
     /** 连续玩家发言且未推进时间的次数；达到 3 时由 WorldEngine 自动推进 1 AP。 */
     int playerSpeechWithoutTime = 0;
 
     /** 邻接表由 edges 派生，不参与序列化。 */
     transient Map<String, List<Adj>> adjacency = new HashMap<>();
+
+    /** 故事第一天的日期；由应用按配置注入，不参与序列化（存档仍然只存 day）。 */
+    public transient LocalDate startDate;
 
     public WorldModel() {
         this("world");
@@ -133,9 +176,9 @@ public class WorldModel {
     public WorldModel(String worldId) {
         this.worldId = worldId == null || worldId.isEmpty() ? "world" : worldId;
         budgets.put(Period.MORNING, 24);
-        budgets.put(Period.NOON, 20);
-        budgets.put(Period.EVENING, 28);
-        budgets.put(Period.DAWN, 24);
+        budgets.put(Period.AFTERNOON, 20);
+        budgets.put(Period.EVENING, 12);
+        budgets.put(Period.NIGHT, 40);
         rebuildAdjacency();
     }
 
@@ -212,6 +255,25 @@ public class WorldModel {
         return this;
     }
 
+    /**
+     * 设置世界初始时钟（用于种子里的初始时段/初始位置）。
+     * <p>initialPeriod 可取 MORNING/AFTERNOON/EVENING/NIGHT，
+     * 也兼容旧名 NOON→AFTERNOON、DAWN→NIGHT。</p>
+     */
+    public WorldModel setInitialClock(int day, Period period, int spent) {
+        if (day > 0) {
+            this.day = day;
+        }
+        if (period != null) {
+            this.period = period;
+        }
+        int value = Math.max(0, spent);
+        int max = budget();
+        this.spent = value > max ? max : value;
+        this.absoluteAP = this.spent;
+        return this;
+    }
+
     // ==================== 只读查询 ====================
 
     public String worldId() {
@@ -242,21 +304,26 @@ public class WorldModel {
         return revision;
     }
 
-    public long lineSeq() {
-        return lineSeq;
-    }
-
-    public long messageSeq() {
-        return messageSeq;
-    }
-
     public int playerSpeechWithoutTime() {
         return playerSpeechWithoutTime;
     }
 
     public int budget() {
         Integer b = budgets.get(period);
-        return b == null ? 100 : b;
+        if (b != null) {
+            return b;
+        }
+        switch (period) {
+        case MORNING:
+            return 24;
+        case AFTERNOON:
+            return 20;
+        case EVENING:
+            return 12;
+        case NIGHT:
+        default:
+            return 40;
+        }
     }
 
     public Map<String, Poi> pois() {
@@ -269,14 +336,6 @@ public class WorldModel {
 
     public Map<String, CharacterState> characters() {
         return Collections.unmodifiableMap(characters);
-    }
-
-    public List<Line> lines() {
-        return Collections.unmodifiableList(lines);
-    }
-
-    public List<Message> messages() {
-        return Collections.unmodifiableList(messages);
     }
 
     public Poi poi(String id) {
@@ -294,16 +353,60 @@ public class WorldModel {
     }
 
     /**
-     * 世界时钟文本，例如 {@code 第1天 上午 08:15（5/24 AP）}。
-     * 1 AP = 15 分钟游戏时间，由时段起始分钟 + 已用 AP 换算。
+     * 世界时钟文本。
+     * <p>设置过故事开始日期时返回“2012年5月9日（周三） 早上 06:00（0/24 AP）”；
+     * 否则退化为“第1天 早上 06:00（0/24 AP）”。1 AP = 15 分钟游戏时间。</p>
      */
     public String clockText() {
         int minuteOfDay = period.startMinute() + spent * MINUTES_PER_AP;
         int hour = (minuteOfDay / 60) % 24;
         int minute = minuteOfDay % 60;
-        return "第" + day + "天 " + period.cn() + " "
-                + String.format(Locale.ROOT, "%02d:%02d", hour, minute)
-                + "（" + spent + "/" + budget() + " AP）";
+        String time = String.format(Locale.ROOT, "%02d:%02d", hour, minute);
+        LocalDate date = currentDate();
+        if (date != null) {
+            return date.getYear() + "年" + date.getMonthValue() + "月" + date.getDayOfMonth() + "日（星期"
+                    + weekdayCn(date.getDayOfWeek()) + "） " + period.cn() + " " + time
+                    + "（" + spent + "/" + budget() + " AP）";
+        }
+        return "第" + day + "天 " + period.cn() + " " + time + "（" + spent + "/" + budget() + " AP）";
+    }
+
+    /** 设置故事开始日期；由应用配置注入，不写进存档（存档仍只存 day）。 */
+    public void setStartDate(LocalDate startDate) {
+        this.startDate = startDate;
+    }
+
+    /** 当前游戏日期 = 故事开始日期 + (day - 1)；未配置开始日期时返回 null。 */
+    public LocalDate currentDate() {
+        LocalDate start = startDate;
+        if (start == null) {
+            return null;
+        }
+        return start.plusDays(Math.max(0, day - 1));
+    }
+
+    /** 中文星期（一/二/三/四/五/六/日）。 */
+    public static String weekdayCn(DayOfWeek dayOfWeek) {
+        if (dayOfWeek == null) {
+            return "";
+        }
+        switch (dayOfWeek) {
+        case MONDAY:
+            return "一";
+        case TUESDAY:
+            return "二";
+        case WEDNESDAY:
+            return "三";
+        case THURSDAY:
+            return "四";
+        case FRIDAY:
+            return "五";
+        case SATURDAY:
+            return "六";
+        case SUNDAY:
+        default:
+            return "日";
+        }
     }
 
     public int idleAP(String characterId) {
@@ -405,8 +508,8 @@ public class WorldModel {
         return result;
     }
 
-    /** 导演/演员每轮开头使用的舞台视图；只给当前舞台 POI 的 cast 与台词。 */
-    public StageView stageView(int lineLimit) {
+    /** 导演/演员每轮开头使用的舞台视图；只给当前舞台 POI 的 cast。 */
+    public StageView stageView() {
         String stage = stagePoiId();
         Poi p = stage == null ? null : pois.get(stage);
         List<CharacterView> castView = new ArrayList<>();
@@ -420,15 +523,6 @@ public class WorldModel {
             v.idleAP = idleAP(c.id);
             castView.add(v);
         }
-        List<Line> recent = new ArrayList<>();
-        if (stage != null && lineLimit > 0) {
-            for (int i = lines.size() - 1; i >= 0 && recent.size() < lineLimit; i--) {
-                Line l = lines.get(i);
-                if (stage.equals(l.poiId)) {
-                    recent.add(0, l);
-                }
-            }
-        }
         StageView view = new StageView();
         view.poiId = stage;
         view.poiName = p == null ? "" : p.name;
@@ -436,22 +530,7 @@ public class WorldModel {
         view.clockText = clockText();
         view.revision = revision;
         view.cast = castView;
-        view.lines = recent;
         return view;
-    }
-
-    /** 未读消息：发给 PC 的是 SMS，发给其他角色的是 PRIVATE。 */
-    public List<Message> unreadMessagesFor(String characterId) {
-        List<Message> result = new ArrayList<>();
-        if (characterId == null) {
-            return result;
-        }
-        for (Message m : messages) {
-            if (!m.read && characterId.equals(m.toId)) {
-                result.add(m);
-            }
-        }
-        return result;
     }
 
     /** 从 from 到所有可达 POI 的最短 cost；不可达的不出现在结果里。 */
@@ -627,62 +706,11 @@ public class WorldModel {
 
     void switchPeriod() {
         period = period.next();
-        if (period == Period.DAWN) {
-            // 凌晨从 00:00 开始，是一天的分界
+        if (period == Period.MORNING) {
+            // 早上 06:00 是一天的分界；夜晚 20:00-06:00 属于同一天
             day++;
         }
         spent = 0;
-    }
-
-    Line addLine(CharacterState speaker, String text, String action) {
-        lineSeq++;
-        Line line = new Line();
-        line.seq = lineSeq;
-        line.speakerId = speaker.id;
-        line.speakerName = speaker.name;
-        line.text = text;
-        line.action = action == null ? "" : action;
-        line.poiId = speaker.poiId;
-        line.day = day;
-        line.period = period;
-        line.absoluteAP = absoluteAP;
-        lines.add(line);
-        while (lines.size() > 300) {
-            lines.remove(0);
-        }
-        return line;
-    }
-
-    Message addMessage(CharacterState from, CharacterState to, String text) {
-        messageSeq++;
-        Message message = new Message();
-        message.seq = messageSeq;
-        message.fromId = from.id;
-        message.fromName = from.name;
-        message.toId = to.id;
-        message.toName = to.name;
-        message.channel = to.id.equals(pcId) ? "SMS" : "PRIVATE";
-        message.text = text;
-        message.day = day;
-        message.period = period;
-        message.absoluteAP = absoluteAP;
-        message.read = false;
-        messages.add(message);
-        while (messages.size() > 500) {
-            messages.remove(0);
-        }
-        return message;
-    }
-
-    int markMessagesRead(String characterId) {
-        int count = 0;
-        for (Message message : messages) {
-            if (!message.read && characterId.equals(message.toId)) {
-                message.read = true;
-                count++;
-            }
-        }
-        return count;
     }
 
     // ==================== 序列化 ====================
@@ -695,7 +723,7 @@ public class WorldModel {
         if (json == null || json.trim().isEmpty()) {
             return null;
         }
-        WorldModel model = new Gson().fromJson(json, WorldModel.class);
+        WorldModel model = STORAGE_GSON.fromJson(json, WorldModel.class);
         if (model == null) {
             return null;
         }
@@ -708,18 +736,12 @@ public class WorldModel {
         if (model.characters == null) {
             model.characters = new LinkedHashMap<>();
         }
-        if (model.lines == null) {
-            model.lines = new ArrayList<>();
-        }
-        if (model.messages == null) {
-            model.messages = new ArrayList<>();
-        }
         if (model.budgets == null || model.budgets.isEmpty()) {
             model.budgets = new EnumMap<>(Period.class);
             model.budgets.put(Period.MORNING, 24);
-            model.budgets.put(Period.NOON, 20);
-            model.budgets.put(Period.EVENING, 28);
-            model.budgets.put(Period.DAWN, 24);
+            model.budgets.put(Period.AFTERNOON, 20);
+            model.budgets.put(Period.EVENING, 12);
+            model.budgets.put(Period.NIGHT, 40);
         }
         if (model.period == null) {
             model.period = Period.MORNING;
@@ -742,19 +764,6 @@ public class WorldModel {
             }
             if (c.sheet == null) {
                 c.sheet = "";
-            }
-        }
-        for (Line line : model.lines) {
-            if (line.seq > model.lineSeq) {
-                model.lineSeq = line.seq;
-            }
-        }
-        for (Message message : model.messages) {
-            if (message.seq > model.messageSeq) {
-                model.messageSeq = message.seq;
-            }
-            if (message.channel == null) {
-                message.channel = message.toId != null && message.toId.equals(model.pcId) ? "SMS" : "PRIVATE";
             }
         }
         model.rebuildAdjacency();
@@ -794,41 +803,12 @@ public class WorldModel {
         public int stageOrder;
         public String brief = "";
         public String sheet = "";
+        /** 导演设置的舞台表情/服装/站位；每个角色独立。 */
+        public String expression = "微笑";
+        public String outfit = "校服";
+        public String stagePosition = "前";
 
         public CharacterState() {
-        }
-    }
-
-    public static class Line {
-        public long seq;
-        public String speakerId;
-        public String speakerName;
-        public String text;
-        public String action = "";
-        public String poiId;
-        public int day;
-        public Period period;
-        public int absoluteAP;
-
-        public Line() {
-        }
-    }
-
-    public static class Message {
-        public long seq;
-        public String fromId;
-        public String fromName;
-        public String toId;
-        public String toName;
-        /** 发给 PC 时为 SMS，发给其他角色时为 PRIVATE。 */
-        public String channel;
-        public String text;
-        public int day;
-        public Period period;
-        public int absoluteAP;
-        public boolean read;
-
-        public Message() {
         }
     }
 
@@ -859,7 +839,6 @@ public class WorldModel {
         public String clockText;
         public long revision;
         public List<CharacterView> cast = new ArrayList<>();
-        public List<Line> lines = new ArrayList<>();
 
         public StageView() {
         }

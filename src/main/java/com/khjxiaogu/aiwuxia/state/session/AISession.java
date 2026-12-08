@@ -75,6 +75,7 @@ import com.khjxiaogu.aiwuxia.state.history.message.MessageContents;
 import com.khjxiaogu.aiwuxia.state.history.message.ToolCallContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ToolContent;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
+import com.khjxiaogu.aiwuxia.utils.HistoryCompaction;
 
 /**
  * AI会话类，管理与特定用户的对话历史、推理过程和状态。 该类提供了添加消息、管理历史条目、处理推理内容以及控制会话状态的功能。
@@ -99,10 +100,31 @@ public class AISession implements ISaveData,AutoCloseable{
 		private UsageTracker usage = UsageTracker.create();
 		/** 标记是否为音频会话，影响处理逻辑（如语音识别、语音合成） */
 		public boolean isAudioSession = false;
+		/** 世界演出选项模式：默认关闭；开启后每轮结束生成可点击选项。 */
+		public boolean worldOptionsEnabled = false;
 		
 		public String modelHint="";
 		
+		/** 默认语音模型标识（朗读请求里的 modelHint），空串表示自动选择。 */
 		public String voiceModel="";
+		/**
+		 * 分说话人的语音模型选择：人名 → 模型标识。
+		 * <p>
+		 * 世界演出等“按说话人分音色”的应用用它实现“按人切换语音模型”；没有单独配置的人名
+		 * 回退到 {@link #voiceModel}。用并发 Map：前端切换（WebSocket 线程写）与生成线程读取可能同时发生。
+		 * 旧存档没有该字段时会反序列化为 null，读写时需判空。
+		 * </p>
+		 */
+		public Map<String,String> voiceModels=new ConcurrentHashMap<>();
+		/** 世界演出：导演模型覆盖；空串表示跟随应用默认。 */
+		public String worldDirectorModel="";
+		/** 世界演出：选项模型覆盖；空串表示跟随应用默认。 */
+		public String worldOptionModel="";
+		/**
+		 * 世界演出：按角色 id 的演员模型覆盖。
+		 * <p>没有配置的角色回退到应用默认演员模型；旧存档没有该字段时为 null，读写需判空。</p>
+		 */
+		public Map<String,String> worldActorModels=new ConcurrentHashMap<>();
 	}
 
 	/** 会话的额外状态数据，包含轮次、阶段、使用统计等 */
@@ -182,6 +204,8 @@ public class AISession implements ISaveData,AutoCloseable{
 	protected final ExecutorService commandExec;
 	/** 标记当前是否正在生成 AI 输出（用于避免重复触发或状态冲突） */
 	volatile transient boolean isGenerating;
+	/** 会话是否已经进入关闭流程：关闭开始即置位，供应用层释放引用时判断。 */
+	private volatile transient boolean closed;
 
 	/** 本轮生成开始时的累计配额用量快照，用于算出本轮增量 */
 	private double turnUsageBase;
@@ -1268,7 +1292,8 @@ public class AISession implements ISaveData,AutoCloseable{
 		}
 		isGenerating = false;
 		this.currentOutput=null;
-		data.flush();
+		// 走 synchronized 的 flush()：后台任务（语音/视频等）可能同时在写同一个存档文件
+		flush();
 	}
 	public boolean isAvailable() {
 		return true;
@@ -1282,6 +1307,16 @@ public class AISession implements ISaveData,AutoCloseable{
 	 */
 	public void sendSceneContent(String type, String value) {
 		// 默认空实现，子类可覆盖
+	}
+
+	/**
+	 * 下发世界演出的可选项列表与选项模式状态。
+	 * <p>默认空实现，由 WebSocket 会话转发给前端；选项本身持久化在世界存档里。</p>
+	 *
+	 * @param options 可选项；可为空列表
+	 * @param enabled 选项模式是否开启
+	 */
+	public void sendWorldOptions(List<String> options, boolean enabled) {
 	}
 
 	/**
@@ -1539,6 +1574,88 @@ public class AISession implements ISaveData,AutoCloseable{
 	}
 
 	/**
+	 * 开始一个后台语音任务：持有会话引用，任务完成前不因断线被释放。
+	 * <p>
+	 * 世界演出的自动朗读在等待超时后会转到后台补写 audioId；这段任务发生在
+	 * {@code onGenComplete} 之后，必须显式占住会话。默认无操作，由具体会话实现维护计数。
+	 * </p>
+	 */
+	public void beginVoiceTask() {
+	}
+
+	/**
+	 * 结束一个后台语音任务：释放会话引用；没有连接且没有其他任务时补一次释放。
+	 */
+	public void endVoiceTask() {
+	}
+
+	/**
+	 * 取某个说话人实际使用的语音模型提示。
+	 * <p>
+	 * 世界演出等按说话人分音色的场景可以按人单独选模型（{@link ExtraData#voiceModels}），
+	 * 没有单独选择时回退到会话的默认语音模型（{@link ExtraData#voiceModel}）。
+	 * 返回值直接作为 {@code VoiceModelHandler} 调用里的 {@code modelHint}：
+	 * 空串表示自动选择，选中的模型不支持该音色时会自动回退。
+	 * </p>
+	 *
+	 * @param roleName 说话人（角色）名称，可为 null
+	 * @return 模型标识，永不为 null
+	 */
+	public String getVoiceModelHint(String roleName) {
+		String own = getSpeakerVoiceModelHint(roleName);
+		if (!own.isEmpty()) {
+			return own;
+		}
+		ExtraData extra = getExtraData();
+		return extra.voiceModel == null ? "" : extra.voiceModel;
+	}
+
+	/**
+	 * 取某个说话人单独设置的语音模型（不含默认模型的回退）。
+	 * <p>
+	 * 前端据此回显“该人是否单独选过模型”：空串表示沿用默认模型（下拉显示“自动”）。
+	 * </p>
+	 *
+	 * @param roleName 说话人（角色）名称，可为 null
+	 * @return 模型标识；没有单独设置时返回空串
+	 */
+	public String getSpeakerVoiceModelHint(String roleName) {
+		ExtraData extra = getExtraData();
+		if (roleName == null || extra.voiceModels == null) {
+			return "";
+		}
+		String selected = extra.voiceModels.get(roleName);
+		return selected == null ? "" : selected;
+	}
+
+	/**
+	 * 设置语音模型选择。
+	 * <p>
+	 * {@code roleName} 为 null 时设置会话默认模型；否则只为该说话人设置，传空表示清除该人
+	 * 的单独选择、回退到默认模型。
+	 * </p>
+	 *
+	 * @param roleName 说话人（角色）名称，可为 null
+	 * @param model    模型标识，null/空表示自动
+	 */
+	public void setVoiceModelHint(String roleName, String model) {
+		ExtraData extra = getExtraData();
+		String value = model == null ? "" : model.trim();
+		if (roleName == null) {
+			extra.voiceModel = value;
+			return;
+		}
+		if (extra.voiceModels == null) {
+			extra.voiceModels = new ConcurrentHashMap<>();
+		}
+		if (value.isEmpty()) {
+			extra.voiceModels.remove(roleName);
+		} else {
+			extra.voiceModels.put(roleName, value);
+		}
+	}
+
+	/**
 	 * 获取当前的推理内容。
 	 * <p>
 	 * 本轮存在打开的写入上下文时返回它已经写入的思维链；否则如果最后一个条目是助手且包含推理内容，
@@ -1610,8 +1727,8 @@ public class AISession implements ISaveData,AutoCloseable{
 	 */
 	public AISession setObjectStorage(ObjectStorageProvider objectStorage) {
 		this.objectStorage = objectStorage;
-		// 内部工具（会话/子 agent）默认使用对象存储上下文：参数说明显示 72 位 id；
-		// 如果模型仍直接给了 URL，管理器也会在真正执行前把它转存成 id。
+		// 内部工具（会话/子 agent）默认使用对象存储上下文：参数说明显示对象存储 id
+		// （LLM/URL 边界用短 id，内部与入参用完整 id）；如果模型仍直接给了 URL，管理器也会在真正执行前把它转存成 id。
 		toolCallManager.setFileResolver(objectStorage == null ? null : new UrlFileResolver(objectStorage, false));
 		return this;
 	}
@@ -1632,6 +1749,16 @@ public class AISession implements ISaveData,AutoCloseable{
 	 */
 	public boolean isGenerating() {
 		return isGenerating;
+	}
+
+	/**
+	 * 会话是否已经进入关闭流程（已调用或正在调用 {@link #close()}）。
+	 * <p>应用层在这里之后不应再为会话登记引用，已登记的引用由 close 时的监听器释放。</p>
+	 *
+	 * @return 已开始关闭时返回 true
+	 */
+	public boolean isClosed() {
+		return closed;
 	}
 
 	/**
@@ -1698,8 +1825,97 @@ public class AISession implements ISaveData,AutoCloseable{
 	}
 
 
+	/**
+	 * 本轮登记、尚未提交的历史压缩事务（按历史容器区分）。
+	 * <p>
+	 * 压缩的后台线程只生成摘要，真正的“移出旧条目 + 写入新摘要”在这里登记的事务里，由
+	 * {@link #commitCompactions()} 在本轮结束前一次性提交；世界演出为导演/每个演员各自维护上下文，
+	 * 它们的压缩事务登记在各自的 {@code WorldActorContext} 上，在回合存盘前提交。
+	 * </p>
+	 */
+	private final Map<HistoryHolder, HistoryCompaction> pendingCompactions = new ConcurrentHashMap<>();
+
+	/**
+	 * 登记一份历史压缩事务，等待本轮结束前统一提交。
+	 * <p>
+	 * 同一个历史容器同时只允许有一份未提交事务：登记新事务时会先提交该容器上一份事务，
+	 * 保证后一份摘要基于“已经提交过前一份”的历史，避免两份摘要互相覆盖。
+	 * </p>
+	 *
+	 * @param transaction 压缩事务，null 忽略
+	 */
+	public void registerCompaction(HistoryCompaction transaction) {
+		if (transaction == null) {
+			return;
+		}
+		// 同一上下文的多次压缩串行：先把上一份提交掉（摘要失败也无所谓，它自己会保持零改动）
+		commitCompaction(transaction.getHistory());
+		pendingCompactions.put(transaction.getHistory(), transaction);
+	}
+
+	/**
+	 * 提交某个历史容器上可能存在的压缩事务（若有）。
+	 * <p>
+	 * 用于“同一上下文开始新一次压缩前先交掉上一份”：上一份会移出旧条目并写新摘要，
+	 * 新一次压缩的准备阶段就能基于提交后的历史选块，不会把同一段对话重复塞进摘要。
+	 * </p>
+	 *
+	 * @param history 历史容器
+	 */
+	public void commitCompaction(HistoryHolder history) {
+		if (history == null) {
+			return;
+		}
+		HistoryCompaction transaction = pendingCompactions.remove(history);
+		if (transaction == null) {
+			return;
+		}
+		try {
+			transaction.commit();
+		} catch (Throwable t) {
+			t.printStackTrace();
+		}
+	}
+
+	/**
+	 * 提交本轮登记的全部历史压缩事务，摘要失败/超时的整份作废（历史零改动）。
+	 * <p>
+	 * 必须在会话命令线程的轮次收尾处调用，且早于配额结算与落盘（见
+	 * {@link #onGenComplete()}），这样压缩产生的用量算进本轮、新摘要也会随本轮一起持久化。
+	 * </p>
+	 */
+	public void commitCompactions() {
+		if (pendingCompactions.isEmpty()) {
+			return;
+		}
+		List<HistoryCompaction> transactions = new ArrayList<>(pendingCompactions.values());
+		pendingCompactions.clear();
+		for (HistoryCompaction transaction : transactions) {
+			try {
+				transaction.commit();
+			} catch (Throwable t) {
+				t.printStackTrace();
+			}
+		}
+	}
+
+	/**
+	 * 放弃全部未提交的历史压缩事务：不提交、不改历史。
+	 * <p>会话关闭时使用：后台摘要即使仍在运行，它的结果也不会再被写进历史。</p>
+	 */
+	public void discardCompactions() {
+		if (pendingCompactions.isEmpty()) {
+			return;
+		}
+		List<HistoryCompaction> transactions = new ArrayList<>(pendingCompactions.values());
+		pendingCompactions.clear();
+		for (HistoryCompaction transaction : transactions) {
+			transaction.abort();
+		}
+	}
+
 	@Override
-	public void flush() {
+	public synchronized void flush() {
 		data.flush();
 	}
 
@@ -1713,6 +1929,7 @@ public class AISession implements ISaveData,AutoCloseable{
 
 	@Override
 	public void close(){
+		closed = true;
 		// 先把仍然打开的轮次收尾（应用层监听器在这里做自己的清理），再关闭执行器。
 		for (SessionLifecycleListener listener : lifecycleListeners) {
 			try {
@@ -1729,6 +1946,8 @@ public class AISession implements ISaveData,AutoCloseable{
 			}
 		}
 		lifecycleListeners.clear();
+		// 未完成的历史压缩事务直接放弃：等价于本次压缩零改动，后台摘要结果不会再写进历史
+		discardCompactions();
 		// 会话结束前把后台思维链写入等完，避免任务在会话释放后继续写历史
 		awaitReasonerWrites();
 		// 取消仍在运行的异步工具任务，完成回调不会再通知已关闭的会话

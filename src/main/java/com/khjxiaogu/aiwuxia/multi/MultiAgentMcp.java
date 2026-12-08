@@ -42,11 +42,13 @@ import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.mcp.server.McpAccessTokenStore;
 import com.khjxiaogu.aiwuxia.mcp.server.McpBuiltinTools;
+import com.khjxiaogu.aiwuxia.mcp.server.McpFileRegistry;
 import com.khjxiaogu.aiwuxia.mcp.server.McpServerEndpoint;
 import com.khjxiaogu.aiwuxia.mcp.server.McpToolRegistry;
 import com.khjxiaogu.aiwuxia.mcp.server.McpToolSource;
 import com.khjxiaogu.aiwuxia.state.session.AIGroupSession;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.utils.SiteConfig;
 import com.khjxiaogu.webserver.builder.BasicWebServerBuilder;
 
@@ -148,7 +150,9 @@ public final class MultiAgentMcp {
             }
         });
         this.endpoint = new McpServerEndpoint(registry, store, "MultiAgent MCP", "0.0.1",
-                this::resolveMediaUrl, connector.getObjectStorage(), false);
+                this::resolveMediaUrl, connector.getObjectStorage(), false,
+                McpFileRegistry.open(new File(new File(dataFolder, "multi"), "mcp_files.db")), baseUrl,
+                config.mcpToolPrefix);
         this.serverBuilder = BasicWebServerBuilder.build();
         serverBuilder.createURIRoot()
                 .createContext(path, endpoint)
@@ -329,16 +333,20 @@ public final class MultiAgentMcp {
         return "http://" + authority + config.mcpPath;
     }
 
-    /** 把工具结果里的媒体 id 换成 {@code /media} 链接。 */
+    /** 把工具结果里的媒体 id 换成 {@code /media} 链接（链接里的 id 统一用短 id，且不带扩展名）。 */
     private String resolveMediaUrl(String id, Consumer<UsageIntf<?>> addUsage) {
         if (id == null || id.isEmpty()) {
             return id;
         }
+        String displayId = ObjectId.shortIdOrNull(ObjectId.bodyOf(id));
+        if (displayId == null) {
+            return id;
+        }
         try {
-            return baseUrl + "/media?file_id=" + URLEncoder.encode(id, "UTF-8");
+            return baseUrl + "/media?file_id=" + URLEncoder.encode(displayId, "UTF-8");
         } catch (UnsupportedEncodingException ex) {
             // UTF-8 一定可用；这里只是编译期受检异常兜底
-            return baseUrl + "/media?file_id=" + id;
+            return baseUrl + "/media?file_id=" + displayId;
         }
     }
 

@@ -23,6 +23,7 @@ import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallManager;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.state.Role;
@@ -158,8 +159,8 @@ public class H3VideoAgentMcp {
 				.async()
 				.tool((data, output, manager) -> {
 					if (!LocalModel.hasOnlineService(ModelType.H3)) {
-						return CompletableFuture.completedFuture(ToolResult
-								.failure("本地模型服务未连接（H3 通道），请先启动 LocalModelConnectionService。"));
+						return CompletableFuture.completedFuture(
+								ToolResult.failure(LocalModelServiceMessages.H3_UNAVAILABLE));
 					}
 					final JsonObject jo;
 					try {

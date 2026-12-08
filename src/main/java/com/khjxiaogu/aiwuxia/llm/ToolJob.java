@@ -79,8 +79,43 @@ public class ToolJob<T> extends CompletableFuture<T> implements Consumer<ToolPro
 	/** 状态：由 job 与所有派生 job 共享。 */
 	private final Status status;
 
+	/**
+	 * 本轮工具调用的用量接收方。
+	 * <p>
+	 * 由 {@link com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallContext} 统一注入；本地模型协议层
+	 * 把结果里附带的用量（例如对象存储费）直接记到它上面，工具本身不需要关心。
+	 * </p>
+	 */
+	private volatile Consumer<com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf<?>> usageSink;
+
 	protected ToolJob(Status status) {
 		this.status = status;
+	}
+
+	/**
+	 * 设置本轮调用的用量接收方（由工具调用上下文统一注入）。
+	 *
+	 * @param usageSink 用量接收方，可为 null
+	 */
+	public void setUsageSink(Consumer<com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf<?>> usageSink) {
+		this.usageSink = usageSink;
+	}
+
+	/**
+	 * 上报一笔附加用量（例如对象存储费）；没有注入接收方时静默忽略。
+	 *
+	 * @param usage 用量，可为 null
+	 */
+	public void acceptUsage(com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf<?> usage) {
+		Consumer<com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf<?>> sink = usageSink;
+		if (sink == null || usage == null) {
+			return;
+		}
+		try {
+			sink.accept(usage);
+		} catch (Throwable ex) {
+			ex.printStackTrace();
+		}
 	}
 
 	/**

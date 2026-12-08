@@ -29,6 +29,7 @@ import com.khjxiaogu.aiwuxia.state.history.message.PlainText;
 import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.utils.TextCounter;
 
 public class MultiModalMcp {
@@ -63,10 +64,12 @@ public class MultiModalMcp {
 				.putUrlParam("picture_id", "输入图片", "图片ID")
 				.presenter(ToolCallPresenter.ofBrief(call -> "查看图片"))
 				.tool((data, output, manager) -> {
-					Pattern patt = Pattern.compile("\"picture_id\"\\s*:\\s*\"([0-9a-fA-F]{72})\"");
+					// 图片 id 接受对象存储 id
+					Pattern patt = Pattern.compile(
+							"\"picture_id\"\\s*:\\s*\"([0-9a-fA-F]{72}|[A-Za-z0-9_-]{16}(?:[A-Za-z0-9_-]{4}){0,8})\"");
 					Matcher mtch = patt.matcher(data);
 					if (mtch.find()) {
-						String id = mtch.group(1);
+						String id = ObjectId.toHexResolved(mtch.group(1));
 						String result = recognizeImage(tos, id, output);
 						if ("服务暂不可用".equals(result)) {
 							return CompletableFuture.completedFuture(ToolResult.failure(result));
@@ -219,9 +222,6 @@ public class MultiModalMcp {
 		return "图片不存在或被清理";
 	}
 
-	/** 视频 id 的标准长度（16 进制内容哈希）。 */
-	private static final int MEDIA_ID_LENGTH = 72;
-
 	/**
 	 * 读取多模态理解共用的人设提示词（{@code save/config/multimodal/role.txt}）。
 	 *
@@ -288,7 +288,7 @@ public class MultiModalMcp {
 	private static String recognizeVideoOnce(ObjectStorageProvider tos, String id, String prompt, AIOutput output) {
 		if (!tos.exists(id, output == null ? null : output::addUsage)) {
 			return "视频id不存在"
-					+ (id.length() == MEDIA_ID_LENGTH ? "" : "，该错误是因为视频ID长度不是72导致，请检查输入") + "。";
+					+ (ObjectId.isId(id) ? "" : "，该错误是因为视频ID不是对象存储id导致，请检查输入") + "。";
 		}
 		try {
 			// lite 档在方舟支持视频理解（Seed 2.0 Lite，默认 1fps 抽帧）；

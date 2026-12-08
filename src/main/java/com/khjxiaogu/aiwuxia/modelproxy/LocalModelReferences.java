@@ -6,6 +6,7 @@ import java.util.function.Consumer;
 
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.modelproxy.api.AttachmentRef;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectRedirects;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.utils.ContentHash;
 import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
@@ -16,7 +17,7 @@ import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
  * 工具参数可能是以下任意一种写法，本类统一处理：
  * </p>
  * <ul>
- *   <li><b>对象存储 id</b>（72 位内容哈希，可带扩展名）：查对象存储是否存在，登记成按内容键
+ *   <li><b>对象存储 id</b>（可带扩展名）：查对象存储是否存在，登记成按内容键
  *       惰性读取的附件；客户端本地缓存已有同一份内容时不会产生附件传输；</li>
  *   <li><b>项目自身的媒体链接</b>（例如 {@code /painter/image?image_id=...}、
  *       {@code /aichat/mcp/media?file_id=...}）：保留 URL，同时从链接中提取对象 id 作为内容键，
@@ -62,6 +63,21 @@ public final class LocalModelReferences {
 		if (text.isEmpty()) {
 			return null;
 		}
+		AttachmentRef ref = registerInternal(storage, reqid, uid, text, kind, format, filename, addUsage);
+		if (ref != null) {
+			System.out.println("[LocalModel] 附件已登记：reqid=" + reqid + " id=" + ref.id + " kind=" + ref.kind
+					+ " key=" + shortKey(ref.key) + (ref.url.isEmpty() ? "" : " url=" + RemoteUrl.shortUrl(ref.url)));
+		} else {
+			System.err.println("[LocalModel] 附件登记失败：reqid=" + reqid + " kind=" + kind + " reference="
+					+ shortKey(text));
+		}
+		return ref;
+	}
+
+	/** 实际的登记逻辑；返回 null 表示引用无法识别。 */
+	private static AttachmentRef registerInternal(ObjectStorageProvider storage, String reqid, String uid,
+			String text, String kind, String format, String filename, Consumer<UsageIntf<?>> addUsage)
+			throws IOException {
 		// data URL：内联内容只能由服务端解码入库
 		if (RemoteUrl.isDataUrl(text)) {
 			byte[] data = RemoteUrl.decodeDataUrl(text);
@@ -112,11 +128,27 @@ public final class LocalModelReferences {
 		}
 		// 对象存储 id：登记惰性读取附件
 		String objectId = RemoteUrl.objectIdOf(text);
-		if (objectId == null || storage == null) {
+		if (objectId == null) {
 			return null;
 		}
-		if (!storage.exists(objectId, addUsage)) {
-			return null;
+		if (storage == null || !storage.exists(objectId, addUsage)) {
+			// 本地模型返回的文件只登记了对象存储重定向：提供 id + url，
+			// 部署侧先按 id 查自己的缓存（它通常就是生成方，缓存里有），没有再下载 url
+			ObjectRedirects.Redirect redirect = ObjectRedirects.get().redirectOf(objectId);
+			if (redirect == null) {
+				return null;
+			}
+			String resolvedFormat = resolveFormat(format, objectId, kind);
+			System.out.println("[LocalModel] 附件使用对象存储重定向：kind=" + kind + " id=" + shortKey(objectId)
+					+ " url=" + RemoteUrl.shortUrl(redirect.url));
+			return LocalModelAttachments.shared().registerUrl(reqid, uid, kind, resolvedFormat,
+					resolveFilename(filename, resolvedFormat), redirect.url, objectId, () -> {
+						try {
+							return RemoteUrl.download(redirect.url, MAX_FALLBACK_URL_BYTES);
+						} catch (IOException ex) {
+							throw new RuntimeException(ex);
+						}
+					});
 		}
 		String resolvedFormat = resolveFormat(format, objectId, kind);
 		String storageId = objectId;

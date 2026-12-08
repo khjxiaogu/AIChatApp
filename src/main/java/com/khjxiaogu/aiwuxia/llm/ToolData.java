@@ -54,10 +54,14 @@ public class ToolData {
 	 * 通过 {@link Builder#putUrlParam(String, String)} 声明。声明后：
 	 * </p>
 	 * <ul>
-	 *   <li>对象存储上下文（内部 AI 工具）显示“基础说明，内容为72位id”；</li>
+	 *   <li>对象存储上下文（内部 AI 工具）显示“基础说明，内容为对象存储id”；</li>
 	 *   <li>URL 上下文（MCP 服务端）显示“基础说明，内容为http或者https链接”；</li>
 	 *   <li>MCP 服务端 / 会话执行前会把该参数的 URL 下载并转存成对象存储 ID。</li>
 	 * </ul>
+	 * <p>
+	 * 对象存储 id：LLM/URL 边界用短 id，程序内部用完整 id（见
+	 * {@link com.khjxiaogu.aiwuxia.utils.ObjectId}）。
+	 * </p>
 	 */
 	public final Map<String, String> urlParams;
 	/**
@@ -225,7 +229,7 @@ public class ToolData {
 	/**
 	 * 返回 URL 上下文使用的工具副本：URL 参数说明改为“内容为http或者https链接”。
 	 * <p>
-	 * 对象存储上下文继续使用当前实例（“内容为72位id”）。副本与原工具共享执行函数，
+	 * 对象存储上下文继续使用当前实例（“内容为对象存储id”）。副本与原工具共享执行函数，
 	 * 只有参数说明不同，因此 MCP 服务端可以安全地对外暴露 URL 版本。
 	 * </p>
 	 *
@@ -238,9 +242,7 @@ public class ToolData {
 		Map<String, String> urlDescriptions = new HashMap<>(params == null ? Collections.emptyMap() : params);
 		for (Map.Entry<String, String> entry : urlParams.entrySet()) {
 			String base = entry.getValue() == null ? "" : entry.getValue();
-			urlDescriptions.put(entry.getKey(), deferredUrlParams.contains(entry.getKey())
-					? base + "，内容为http或者https链接或72位id"
-					: base + "，内容为http或者https链接");
+			urlDescriptions.put(entry.getKey(), base + "，内容为http或者https链接或文件id");
 		}
 		return new ToolData(tool, name, description, urlDescriptions, presenter, async, maxCalls, sessionOnly,
 				orderSensitive, paramLabels, optionalParams, urlParams, deferredUrlParams);
@@ -568,9 +570,10 @@ public class ToolData {
 		/**
 		 * 添加一个 URL 参数：值可以是对象存储 ID，也可以是 http(s)/data URL。
 		 * <p>
-		 * 对象存储上下文的参数说明为“基础说明，内容为72位id”；URL 上下文
+		 * 对象存储上下文的参数说明为“基础说明，内容为对象存储id”；URL 上下文
 		 * （MCP 服务端）为“基础说明，内容为http或者https链接”。执行时由
-		 * {@code ToolCallManager} 的文件解析器把 URL 转成对象存储 ID。
+		 * {@code ToolCallManager} 的文件解析器把 URL 转成对象存储 ID。对象存储 id 默认是
+		 * 对象存储 id 写法（短 id 与完整 id 都接受）。
 		 * </p>
 		 *
 		 * @param key         参数名（给模型看的 JSON 字段名）
@@ -674,13 +677,14 @@ public class ToolData {
 		/** 延迟下载 URL 参数：值可以是链接或 id，服务端两种都原样保留。 */
 		private void putDeferredUrlParamInternal(String key, String description, String label, boolean optional) {
 			String base = description == null ? "" : description.trim();
-			setUrlParam(key, base + "，内容为http或者https链接或72位id", base, label, optional, true);
+			setUrlParam(key, base + "，内容为http或者https链接或对象存储id", base, label,
+					optional, true);
 		}
 
 		/** URL 参数统一写入：对象存储上下文的默认说明 + 可选标记。 */
 		private void putUrlParamInternal(String key, String description, String label, boolean optional) {
 			String base = description == null ? "" : description.trim();
-			setUrlParam(key, base + "，内容为72位id", base, label, optional, false);
+			setUrlParam(key, base + "，内容为对象存储id", base, label, optional, false);
 		}
 
 		/** URL 参数的公共写入逻辑。 */

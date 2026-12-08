@@ -1,8 +1,9 @@
 # OpenAI 兼容 TTS 接口
 
 本程序对外提供一套兼容 OpenAI 音频语音接口的 TTS 端点，供外部客户端（OpenAI SDK、朗读软件、
-其他服务）把文本转成语音。接口只接入**本地语音后端**（`-DlocalVoiceToken` 对应的本地模型连接），
-不接入 MiMo / 火山。
+其他服务）把文本转成语音。接口接入程序里**全部已注册的语音后端**：本地语音
+（`-DlocalVoiceToken`）、小米 MiMo（`-Dmimotoken`）、火山豆包声音复刻（`-Dvolcsecret`）。
+`model` 传对应后端的模型 ID 即可切换，缺省与 OpenAI 官方模型名都落到本地语音。
 
 代码位置：
 
@@ -24,7 +25,8 @@
 | --- | --- | --- |
 | `POST` | `/aichat/tts/v1/audio/speech` | 文本转语音（OpenAI 标准） |
 | `GET` | `/aichat/tts/v1/audio/voices` | 列出可用音色（扩展端点） |
-| `GET` | `/aichat/tts/v1/models` | 模型列表（OpenAI 标准格式） |
+| `GET` | `/aichat/tts/v1/audio/voices/{人名}/models` | 按人名返回支持的语音模型（扩展端点） |
+| `GET` | `/aichat/tts/v1/models` | 模型列表（OpenAI 标准格式，支持 `?voice=人名` 过滤） |
 | `GET` | `/aichat/tts/v1` | 接口索引，便于确认地址是否正确 |
 | `OPTIONS` | 上述路径 | CORS 预检，不需要令牌 |
 
@@ -69,12 +71,13 @@ MCP 服务端未启用（`save/mcp.json` 中 `enabled=false`）时，令牌存�
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `model` | string | 否 | 默认 `gptsovits`。可传 `gptsovits`、`local`、`aiwuxia`、`tts-1`、`tts-1-hd`、`gpt-4o-mini-tts`；其它值返回 `400 model_not_found` |
+| `model` | string | 否 | 默认 `gptsovits`（本地）。可传已注册后端的模型 ID：`gptsovits`（本地）、`mimo`、`volcano`（豆包）；本地别名 `local` / `aiwuxia` / `aiwuxia-local` 与 OpenAI 官方模型名 `tts-1`、`tts-1-hd`、`gpt-4o-mini-tts` 同样指向本地。其它值返回 `400 model_not_found` |
 | `input` | string | **是** | 要朗读的文本，不能为空；默认上限 4096 字符（`-DttsMaxInputLength` 可调） |
-| `voice` | string | **是** | **必须是本地语音配置里的角色名**，见 `GET /v1/audio/voices`；否则返回 `400 voice_not_found` |
+| `voice` | string | **是** | **必须是所选模型配置里的角色名**，见 `GET /v1/audio/voices` 与 `GET /v1/audio/voices/{人名}/models`；否则返回 `400 voice_not_found` |
 | `response_format` | string | 否 | `mp3` / `wav`（也接受 `mpeg`、`wave` 等别名）。**不传时按 mp3 声明**；服务端不做转码，该字段只决定响应头里的 `Content-Type` / `X-TTS-Format` |
-| `speed` | number | 否 | 0.25–4.0；**当前只做范围校验，不会改变语速**（本地后端无变速能力） |
-| `instructions` | string | 否 | 朗读风格提示（如“轻松带笑意、语速稍慢”）。会拼进 VoiceTagger 的标注提示词，**只影响逐句情感/语气选择**，不改变朗读文本，也不保证完全可控；默认上限 500 字符（`-DttsMaxInstructionsLength`） |
+| `speed` | number | 否 | 0.25–4.0；**当前只做范围校验，不会改变语速**（后端无变速能力） |
+| `instructions` | string | 否 | 朗读指导（如“轻松带笑意、语速稍慢”），也接受同义字段 `guidance`（两者同时出现时以 `instructions` 为准）。本地后端会拼进 VoiceTagger 的标注提示词，**只影响逐句情感/语气选择**，不改变朗读文本；远端后端可能忽略；默认上限 500 字符（`-DttsMaxInstructionsLength`） |
+| `context` | string | 否 | 上下文（前情、场景、对话背景等），非标准字段。本地后端作为标注参考，**不会被朗读**；远端后端可能忽略；默认上限 2000 字符（`-DttsMaxContextLength`） |
 
 成功响应：
 
@@ -82,7 +85,7 @@ MCP 服务端未启用（`save/mcp.json` 中 `enabled=false`）时，令牌存�
 - `Content-Type`：`audio/mpeg` 或 `audio/wav`。本地模型立即返回时按实际格式声明；进入流式路径后按
   `response_format` 声明（未传时默认 `mp3`）
 - `X-TTS-Format`：与 `Content-Type` 对应的格式名
-- `X-TTS-Model`：`gptsovits`
+- `X-TTS-Model`：实际使用的模型 ID（`gptsovits` / `mimo` / `volcano`）
 - `Cache-Control: no-store`
 - 流式路径的响应体为分块（chunked）音频，没有 `Content-Length`
 
@@ -124,31 +127,56 @@ fs.writeFileSync("speech.mp3", Buffer.from(await speech.arrayBuffer()));
 {
   "object": "list",
   "data": [
-    { "id": "姚枫茜", "object": "audio.voice", "backend": "gptsovits", "available": true }
+    { "id": "姚枫茜", "object": "audio.voice", "backend": "gptsovits", "available": true,
+      "models": ["gptsovits", "mimo"] }
   ]
 }
 ```
 
-- `id` 即 `voice` 参数要填的角色名，来自 `save/config/local-voice.json` 的键；
-- `available` 表示本地语音服务当前是否在线（离线时仍会列出，但合成会返回 `503`）。
+- `id` 即 `voice` 参数要填的角色名，来源：`save/config/local-voice.json` 的键（本地）、
+  `save/mimovoice/<角色名>.mp3`（MiMo）、`save/config/volcano-voice.json` 的键（豆包）；
+- `backend` 是默认会选中的后端，`models` 是支持该角色的全部模型 ID；
+- `available` 表示该角色是否至少有一个后端可以立即合成（离线时仍会列出）。
 
-### 3.3 `GET /v1/models`
+### 3.3 `GET /v1/audio/voices/{人名}/models`
+
+**按人名返回支持的语音模型**，`{人名}` 按 UTF-8 百分号编码（`curl` 会自动编码中文）。
+
+```json
+{
+  "object": "list",
+  "voice": "姚枫茜",
+  "data": [
+    { "id": "gptsovits", "name": "本地", "configured": true, "available": true, "default": true },
+    { "id": "mimo", "name": "mimo", "configured": true, "available": true, "default": false }
+  ]
+}
+```
+
+- 只返回**配置了该人名音色**的后端；人名没有任何音色时 `data` 为空数组，并附 `message` 提示；
+- `id` 可直接作为 `POST /v1/audio/speech` 的 `model`；
+- `available` 表示该后端当前能否真正合成（本地后端还要服务在线）；
+- `default` 标记不指定 `model` 时实际会被选中的后端。
+
+### 3.4 `GET /v1/models`
 
 ```json
 {
   "object": "list",
   "data": [
-    { "id": "gptsovits", "object": "model", "created": 1735689600, "owned_by": "aiwuxia" },
-    { "id": "tts-1", "object": "model", "created": 1735689600, "owned_by": "aiwuxia" },
-    { "id": "tts-1-hd", "object": "model", "created": 1735689600, "owned_by": "aiwuxia" },
-    { "id": "gpt-4o-mini-tts", "object": "model", "created": 1735689600, "owned_by": "aiwuxia" }
+    { "id": "gptsovits", "object": "model", "name": "本地", "available": true, "default": true },
+    { "id": "mimo", "object": "model", "name": "mimo", "available": true, "default": false },
+    { "id": "volcano", "object": "model", "name": "豆包", "available": true, "default": false },
+    { "id": "tts-1", "object": "model", "name": "本地 别名" }
   ]
 }
 ```
 
-`tts-1` 等 OpenAI 模型名只是别名，全部指向本地语音后端，便于现成客户端直接接入。
+- 不带参数时列出全部已注册后端 + 本地后端的 OpenAI 模型名别名；
+- 带 `?voice=姚枫茜` 时只返回支持该人名的模型，便于客户端按角色选择后端；
+- `tts-1` 等 OpenAI 模型名只是本地后端的别名，便于现成客户端直接接入。
 
-### 3.4 `GET /v1`
+### 3.5 `GET /v1`
 
 返回接口索引、`base_url`、鉴权方式，以及 `emotion_tagging: true`（表示默认走语音标注链路）。
 
@@ -159,19 +187,23 @@ fs.writeFileSync("speech.mp3", Buffer.from(await speech.arrayBuffer()));
 `POST /v1/audio/speech` 默认沿用项目内朗读链路，与聊天页的朗读一致：
 
 ```
-input + voice
+input + voice + model
    │
-   ▼
-VoiceTagger（LLM 分句 + 情感标注，按句返回 text/emotion）
+   ├─ model=本地（缺省 / tts-1 等别名）
+   │     ▼
+   │  VoiceTagger（LLM 分句 + 情感标注，按句返回 text/emotion）
+   │     ▼
+   │  本地语音模型（WebSocket audio 客户端）
    │
-   ▼
-本地语音模型（WebSocket audio 客户端）
+   └─ model=mimo / volcano
+         ▼
+     MiMo 声音复刻 / 火山豆包声音复刻（一次返回完整音频）
    │
    ▼
 音频字节（mp3 或 wav）→ 直接作为响应体
 ```
 
-因此接口依赖以下条件，缺一不可：
+本地后端依赖以下条件，缺一不可：
 
 1. 启动参数 `-DlocalVoiceToken=...`，且本地语音配置存在（`save/config/local-voice.json`，
    角色名 → 本地音色 ID）；
@@ -179,7 +211,10 @@ VoiceTagger（LLM 分句 + 情感标注，按句返回 text/emotion）
 3. **可用的 LLM 路由**用于情感标注（通常是 `-Dmimotoken=...`，并准备
    `save/config/voice-tags.txt` 标注提示词）。
 
-行为影响：
+远端后端（MiMo / 豆包）只要求对应的启动参数与音色配置（`save/mimovoice/`、
+`save/config/volcano-voice.json`），不经过 VoiceTagger，延迟更低，但也不做逐句情感标注。
+
+行为影响（本地后端）：
 
 - 每次请求 = 一次 LLM 标注 + 一次本地合成，延迟明显高于纯 TTS；LLM 不可用时整次请求失败
   （`503 emotion_tagger_unavailable`），即使本地 TTS 本身正常；
@@ -188,14 +223,14 @@ VoiceTagger（LLM 分句 + 情感标注，按句返回 text/emotion）
 - `instructions` 会作为「朗读风格要求」拼进 VoiceTagger 的提示词，只影响逐句情感标注的结果，
   不会改变要朗读的文本；标注输出仍会被校验为固定情感集合，防止自由文本破坏结构。
 
-**执行方式**（两阶段）：
+**执行方式**：
 
-1. **情感标注阶段**：在请求线程内同步等待。此阶段的失败（LLM 不可用、超时、标注结果为空）
+1. **情感标注阶段**（仅本地）：在请求线程内同步等待。此阶段的失败（LLM 不可用、超时、标注结果为空）
    都能返回准确的 HTTP 状态码；
-2. **本地合成阶段**：任务提交给本地语音模型后，若已完成（成功或失败）仍按同步路径返回，状态码与
-   `Content-Type` 准确；只有耗时的合成才用 `Response.openStream(200)` 接管响应并立即返回，由线程池
-   等待结果、分块写出音频。流式阶段的失败无法再改状态码，客户端会收到 `200` + 空音频，原因记录在
-   `latest.log`（`[TTS]` 前缀）。
+2. **合成阶段**：本地后端若已完成（成功或失败）仍按同步路径返回，状态码与 `Content-Type` 准确；
+   只有耗时的合成才用 `Response.openStream(200)` 接管响应并立即返回，由线程池等待结果、分块写出音频。
+   流式阶段的失败无法再改状态码，客户端会收到 `200` + 空音频，原因记录在 `latest.log`（`[TTS]` 前缀）。
+   远端后端一次返回完整音频，同步等待后直接写出。
 
 并发由 `-DttsMaxConcurrent` 限制；许可从标注阶段一直持有到音频写完。
 
@@ -226,10 +261,10 @@ VoiceTagger（LLM 分句 + 情感标注，按句返回 text/emotion）
 | 429 | `rate_limit_error` | `insufficient_quota` | 额外配额或令牌额度不足，未执行合成 |
 | 500 | `server_error` | `billing_failed` | 预扣/结算数据库异常 |
 | 500 | `server_error` | `tts_failed` / `tts_empty` | 进入流式阶段前的内部错误，或本地返回空音频 |
-| 503 | `server_error` | `tts_unavailable` | 本地语音未启用 / MCP 令牌未初始化 |
-| 503 | `server_error` | `local_tts_offline` | 本地语音服务不在线 |
-| 503 | `server_error` | `emotion_tagger_unavailable` | 情感标注模型不可用 |
-| 504 | `server_error` | `tts_timeout` | 情感标注等待超时 |
+| 503 | `server_error` | `tts_unavailable` | 没有任何已注册的语音后端 |
+| 503 | `server_error` | `local_tts_offline` | 选择了本地后端，但本地语音服务不在线 |
+| 503 | `server_error` | `emotion_tagger_unavailable` | 情感标注模型不可用（仅本地后端） |
+| 504 | `server_error` | `tts_timeout` | 情感标注或合成长时间无结果 |
 
 ---
 
@@ -257,9 +292,14 @@ VoiceTagger（LLM 分句 + 情感标注，按句返回 text/emotion）
 - **两阶段执行**：情感标注同步完成，失败返回准确状态码；本地合成阶段已接管响应，失败只能表现为
   `200` + 空音频，原因见 `latest.log` 的 `[TTS]` 日志。最多 `ttsMaxConcurrent` 路并发，
   超出的请求立即返回 `429`（不排队）。
-- **`speed` 不生效、`instructions` 只影响情感标注**：`speed` 仅做范围校验；`instructions` 会拼进
-  VoiceTagger 的提示词参与情感/语气选择，输出仍被校验为固定情感集合，不改变朗读内容，也不保证效果。
+- **`speed` 不生效、`instructions` / `context` 只影响情感标注**：`speed` 仅做范围校验；
+  `instructions`（或 `guidance`）与 `context` 会拼进 VoiceTagger 的提示词参与情感/语气选择，
+  输出仍被校验为固定情感集合，不改变朗读内容，也不保证效果。
 - **音色只能是角色名**：不做 OpenAI 预设音色（alloy、nova 等）的映射，也不做拼写容错；
-  这样音量、口音都对应配置里明确的角色。
+  这样音量、口音都对应配置里明确的角色。不同后端对“角色名”的定义不同（本地/MiMo/豆包各一份配置），
+  用 `GET /v1/audio/voices/{人名}/models` 可以查到某个角色到底支持哪些后端。
+- **按人名选模型**：`GET /v1/models?voice=人名` 与 `GET /v1/audio/voices/{人名}/models` 结果一致，
+  返回的 `id` 直接填到 `POST /audio/speech` 的 `model` 即可。选了不支持该人名的后端会返回
+  `400 voice_not_found`，不会静默换后端。
 - **并发与计费**：并发上限由 `ttsMaxConcurrent` 控制；每次调用按固定调用费 + 实际用量从额外配额扣除，
   失败规则见 2.1 节，消费记录可在 `/aichat/mcptoken` 查看。

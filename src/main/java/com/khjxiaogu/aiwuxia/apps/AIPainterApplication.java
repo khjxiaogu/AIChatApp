@@ -26,6 +26,8 @@ package com.khjxiaogu.aiwuxia.apps;
 import java.io.File;
 import java.io.IOException;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import com.google.gson.JsonObject;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
@@ -43,7 +45,6 @@ import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.session.AISession;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
-import com.khjxiaogu.aiwuxia.utils.HistoryCompactor;
 import com.khjxiaogu.aiwuxia.utils.MessageReader;
 
 public class AIPainterApplication extends AIApplication {
@@ -125,10 +126,7 @@ public class AIPainterApplication extends AIApplication {
 		// b.object().add("role", "system").add("content", "目前对话轮次："+row).end();
 		HistoryHolder history = state.getHistory();
 		if (history != null && !history.isEmpty()) {
-			HistoryCompactor.compact(history, 100000, 20000, h->getRoleName(state,h)+"：", s->{
-				state.setLastSummary(makeSummaryrequest(state,s.toString()));
-				state.setDialogRows((int) (history.getContextLimit()-5));
-			});
+			// 本轮请求只用“完整历史 + 上一版摘要”构建：压缩改到请求构建完之后触发，不再阻塞本轮
 			String lastSummary=state.getLastSummary();
 			if(lastSummary!=null) {
 				builder.addHistoryItem(Role.SYSTEM, lastSummary);
@@ -144,18 +142,33 @@ public class AIPainterApplication extends AIApplication {
 		// true);
 		//头几次用思维链版本构建格式
 		
-		return builder.temperature(1.3f).maxTokens(384000).build();
+		AIRequest request=builder.temperature(1.3f).maxTokens(384000).build();
+		// 请求已构建、尚未发出：触发后台历史压缩（与主请求并行），压缩结果下一轮生效
+		Map<String,String> workState=new LinkedHashMap<>(state.getHistoryState());
+		triggerHistoryCompaction(state, history, 100000, 20000, h->getRoleName(state,h)+"：", dialog -> {
+			// 后台只用触发时拍下的“上一版摘要”，不读会被本轮请求改写的会话状态
+			String summary=makeSummaryrequest(state, workState.get("lastSummary"), dialog);
+			return () -> {
+				state.setLastSummary(summary);
+				state.setDialogRows((int) (history.getContextLimit()-5));
+			};
+		});
+		return request;
 
 	}
 	public String makeSummaryrequest(AISession state,String summary) throws IOException {
-		Builder builder=AIRequest.builder(state).taskType(TaskType.STORY).strength(ReasoningStrength.STRONG);
+		return makeSummaryrequest(state, state.getLastSummary(), summary);
+	}
+	public String makeSummaryrequest(AISession state,String previousSummary,String summary) throws IOException {
+		// 摘要请求与主请求并行：不共用会话的可变工具管理器，摘要只要正文
+		Builder builder=AIRequest.builder(state).taskType(TaskType.STORY).strength(ReasoningStrength.STRONG)
+				.toolCallManager(null);
 		builder.addHistoryItem(Role.SYSTEM, this.summary);
 			StringBuilder sumerize=new StringBuilder();
 
-			String lastSummary=state.getLastSummary();
-			if(lastSummary!=null) {
+			if(previousSummary!=null) {
 				sumerize.append("=== 前情提要 ===\\n");
-				sumerize.append(lastSummary);
+				sumerize.append(previousSummary);
 			}
 			sumerize.append("=== 对话块 ===\n");
 			sumerize.append(summary.trim());

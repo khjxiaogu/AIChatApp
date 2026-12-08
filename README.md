@@ -216,7 +216,9 @@ java -Ddeepseektoken=your_token -DlocalVoiceToken=voice_token -jar aichat.jar
 {
   "host": "example.com",
   "ws_host": "ws.example.com",
-  "reader_host": "www.example.com"
+  "reader_host": "www.example.com",
+  "secure": true,
+  "ws_secure": true
 }
 ```
 
@@ -225,6 +227,10 @@ java -Ddeepseektoken=your_token -DlocalVoiceToken=voice_token -jar aichat.jar
 | `host` | 否 | 站点对外域名（网页 / HTTP）。可写裸域名 `example.com`、带端口 `example.com:8443` 或完整地址 `https://example.com`；写成 `http://...` 会得到 `ws`/`http` 地址。**留空或文件不存在时，前端自动跟随访问页面的域名**（`location.host`），Java 端回退到 `SiteConfig.DEFAULT_HOST` |
 | `ws_host` | 否 | **WebSocket 专用域名**，与 `host` 分开配置，例如网页走 `example.com` 而 WebSocket 走 `ws.example.com` 或独立端口。规则同 `host`（支持裸域名 / 带端口 / 完整地址；写 `ws://` 或 `http://` 得到非加密的 `ws://`）。留空时与 `host` 相同 |
 | `reader_host` | 否 | 图片查看页（`/works/imgView.html`）所在域名，缺省与 `host` 相同 |
+| `secure` | 否 | 网页 / HTTP 是否加密。不写时按 `host` 的协议推断，**裸域名默认加密**；本地或内网用裸域名走明文时写 `false`（等价于把 `host` 写成 `http://...`） |
+| `ws_secure` | 否 | WebSocket 是否用 `wss`。不写时与 `secure` 相同；单独配置时可让 WebSocket 与网页走不同协议 |
+
+域名自带协议（`http://` / `https://` / `ws://` / `wss://`）时**以协议为准**，`secure` / `ws_secure` 只在域名没写协议时覆盖默认值；键名也接受驼峰别名 `wsHost` / `wsSecure` / `readerHost`。
 
 优先级：启动参数 `--site-host=example.com` / `-Dsite_host=example.com` > `save/site.json` > 跟随访问域名。
 需要临时覆盖时用启动参数（对 `AIServerMain` 与 `NapCatAIConnector` 都生效）：
@@ -856,7 +862,7 @@ SceneSelector selector = builder.build();
   `/painter/image?image_id=...` 或 `/aichat/mcp/media?file_id=...` 链接。图片读不到时自动回退成
   链接，不会让生成直接失败；
 - **部署侧磁盘缓存**：连接器把每次成功结果按内容哈希写入 `save/localmodel_cache/objects/`，
-  并在拉取输入附件前先查缓存。服务端对象 id 与缓存键是同一套 72 位哈希，所以“用上次生成的图
+  并在拉取输入附件前先查缓存。服务端对象 id 与缓存键是同一份内容，所以“用上次生成的图
   继续图生图 / 反推、用上次生成的视频继续配音 / 截帧”都会直接命中本地文件，不再传输一遍；
   从服务端拉回来的输入附件也按内容哈希落盘，同一份文件再次出现时直接复用。H3 的首/尾帧、参考
   视频，以及 Qwen 的参考图都走附件（`LocalModelCall.h3/qwen` + `attachments[]`），不再内联
@@ -882,7 +888,8 @@ SceneSelector selector = builder.build();
   `-Dh3VideoEtaMs`、`-Dh3ExtractFrameEtaMs`、`-Dh3VideoDurationEtaMs`、`-Dh3FoleySegmentEtaMs`；
   没有单独配置时沿用原来的 ETA 属性或内置默认值。H3 视频生成的默认值不是固定常量，而是按计费口径的
   理论计算时间（`H3VideoUsage.estimateSeconds`：权重加载 + 文本编码 + 采样 + VAE 解码，随分辨率/时长/
-  步数/档位变化）乘 1.15 动态算出；SVS 则直接采用 localemp 流式 `stage` 帧里的 `eta_total_seconds`，
+  步数/档位变化）乘 1.15 再加 **30 秒**（`-Dh3EtaExtraMs` 可调；只加预计时间，不改计费；Foley 配音、
+  截帧、读时长不加）动态算出；SVS 则直接采用 localemp 流式 `stage` 帧里的 `eta_total_seconds`，
   任务中途可被修正；SDXL 分区绘图（`regional`，Regional Prompter）要分两个区域计算，ETA 按普通生图的
   双倍上报（显式 `-DsdxlRegionalEtaMs` 仍优先，不再乘倍率）；
   服务端收到后把该任务（含 `registerTask` 注册的外部任务）的超时延长到“当前时间 + 3 分钟”
@@ -897,11 +904,26 @@ SceneSelector selector = builder.build();
   （没有 `client_id` 的连接，例如浏览器页面，仍在断开时立即失败）；
 - 资源锁只在模型服务一侧：`LocalModelConnectionService` 持有一把锁，聊天进程的 MCP 不再加锁。
   H3 的 int8 档先等到至少 8 份，再占满当前剩余全部资源；NVFP4 档固定占用 **10 份**。
-- **任务调度优先级**：连接器里多个任务同时等显存时按类型排序——SDXL / Qwen 生图这类快速任务最优先，
-  SVS 其次，H3 视频最后（TTS 不占资源锁，不需要排队）；已经在执行的任务不会被抢占。
-  为避免慢任务被一直插队，一个任务最多被插队 `-DlocalModelMaxOvertakes` 次（默认 **5** 次），
-  达到后转为优先调度：资源够时先分给它，资源不够时其它任务也不许抢占，等资源归还。
-  实现见 `tools.ResourceLock` + `tools.TaskPriority`，日志里会打印各任务的实际排队时长。
+- **任务调度**：资源锁纯先来先得（`tools.ResourceLock`），不再有优先级排序，也没有“被插队 N 次后
+  转优先”的插队机制。
+- **资源锁释放冷却**：任务结束后，它占用的资源还会**额外占用 1 秒**才真正归还
+  （`-DlocalModelResourceCooldownMs`，默认 **1000 毫秒**，0 表示立即归还）。同一个资源上前后两个
+  任务因此天然隔开至少 1 秒，给本地软件留出收尾/显存回收的间隙；不同资源的任务仍可并行，**不做
+  全局串行**。
+- **服务执行队列**：同一个处理器一次只执行一个任务，并且同一处理器的**两次执行之间至少间隔
+  500 毫秒**（`-DlocalModelServiceDelayMs`，默认 **500**，0 表示只串行不留间隔）。因此同一服务的
+  任务按进入队列的顺序依次执行，不会同时占用本地软件；不同服务之间仍可并行（受资源锁约束）。
+- **服务退避（冷却）**：每种服务还可以配置一个退避系数：该服务上一次调用结束后，要再等
+  `上一次运行耗时 × 系数`，与上面的 500ms 固定间隔相加后再开始下一次调用。排队期间任务上报
+  “排队中”：**排队预计 = 还要等多久才开始**（当前退避/间隔剩余 + 前面任务的预计耗时与间隔累计），
+  任务预计完成 = 排队预计 + 本任务预计耗时。系数用系统属性配置，默认 0（关闭）：
+  `-DlocalModelBackoff=0.5` 对所有服务生效，`-DlocalModelBackoffSdxl` / `Qwen` / `H3` / `Svs` /
+  `Audio` 按服务覆盖。
+- **每个 API 估算自己的耗时**：处理器实现 `RequestHandler.estimateEtaMs(...)`，按动作/参数给出本次
+  任务的预计耗时（SDXL 按反推/生图/分区，Qwen 按 text2image/edit，H3 按截帧/读时长/配音/视频生成
+  理论时长，语音按 `-DttsEtaMs` / `-DsvsEtaMs`），用于排队时的“排队预计/任务预计完成”。
+  H3 视频生成（int8 / NVFP4 两个档位）在理论耗时 × 1.15 之外默认再加 **30 秒**余量
+  （`-Dh3EtaExtraMs` 可调，只影响预计时间，不影响计费）；Foley 配音、截帧、读时长不加。
 
 **语音合成（audio）**：`audio` 处理器与健康检查**始终注册**（与 SDXL/SVS/QWEN/H3 一致），
 本机有两种提供方式，请求到来时按下面的顺序取用：

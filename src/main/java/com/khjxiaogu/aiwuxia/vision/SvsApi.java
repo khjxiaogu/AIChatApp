@@ -267,10 +267,55 @@ public final class SvsApi {
 		}
 		// localemp 只在回调成功后返回 200，此时本地任务应已由回调完成
 		ModelGenerationResult result = callback.get(CALLBACK_TIMEOUT_MINUTES, TimeUnit.MINUTES);
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+		if (result == null || !result.hasData()) {
 			throw new IllegalStateException("local SVS callback returned no audio");
 		}
+		// 本地 SVS 的回调 type 不可靠：有的实现直接回 type=response，不能拿它当扩展名
+		// （否则会生成 .response 文件）。SVS 输出固定是 mp3，这里统一归一化。
+		if (isUnknownFormat(result.format)) {
+			return withFormat(result, DEFAULT_FORMAT);
+		}
 		return result;
+	}
+
+	/** SVS 输出格式：本地合成固定回传 mp3。 */
+	private static final String DEFAULT_FORMAT = "mp3";
+
+	/**
+	 * 回调声明的格式是否不可用。
+	 * <p>
+	 * 空值、{@code response}（旧实现用接口名当 type）以及不是合法扩展名的值都算不可用；
+	 * 其余的（例如 mp3、wav）原样保留。
+	 * </p>
+	 *
+	 * @param format 回调声明的格式
+	 * @return 不可用时返回 true
+	 */
+	private static boolean isUnknownFormat(String format) {
+		if (format == null) {
+			return true;
+		}
+		String value = format.trim();
+		if (value.isEmpty() || "response".equalsIgnoreCase(value)) {
+			return true;
+		}
+		return !value.matches("[0-9A-Za-z]{1,16}");
+	}
+
+	/**
+	 * 复制结果并替换格式，保留 url/id 结果的其余信息。
+	 *
+	 * @param source 原结果
+	 * @param format 新格式
+	 * @return 替换格式后的结果
+	 */
+	private static ModelGenerationResult withFormat(ModelGenerationResult source, String format) {
+		if (source.isUrlBacked()) {
+			return ModelGenerationResult.redirect(source.fileId, source.url, format, source.contentType,
+					source.size, source.storageTokens);
+		}
+		byte[] data = source.bodyData != null ? source.bodyData : source.data();
+		return new ModelGenerationResult(data, format);
 	}
 
 	/**

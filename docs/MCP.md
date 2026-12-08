@@ -58,7 +58,8 @@ MCP 服务端由 `AIChatService#mcp` 转发到 `/aichat/mcp`（不再在 `AIServ
 {
   "enabled": true,
   "usageType": "MCP工具",
-  "exposeSessionTools": false
+  "exposeSessionTools": false,
+  "toolPrefix": "k_mm_"
 }
 ```
 
@@ -67,15 +68,27 @@ MCP 服务端由 `AIChatService#mcp` 转发到 `/aichat/mcp`（不再在 `AIServ
 | `enabled` | 服务端开关；`false` 时不转发 `/aichat/mcp`，也不初始化令牌存储（客户端不受影响） |
 | `usageType` | 写入 `paid_usage_record.usage_type` 的用量类型，默认 `MCP工具` |
 | `exposeSessionTools` | 是否把令牌所属用户**在线会话**中的工具一并暴露（默认关闭） |
+| `toolPrefix` | 发送给客户端的工具名前缀，默认 `k_mm_`；空串表示不加前缀（也可用 `-DmcpToolPrefix`） |
 
 > 旧配置项 `defaultPrice` 已废弃：调用费固定为 100，不再按工具单独定价。
 
-服务端内置两个自检工具（不依赖会话状态）：
+服务端内置以下工具（不依赖会话状态；对外工具名会加上 `toolPrefix` 前缀，默认 `k_mm_`，
+例如 `k_mm_mcp_echo`。前缀来自 `save/mcp.json` 的 `toolPrefix`（或 `-DmcpToolPrefix`），
+设为空串可关闭）：
 
 - `mcp_echo`：参数 `text`，原样返回；
 - `mcp_server_time`：无参数，返回服务端当前时间；
-- `mcp_task_result`：参数 `task_id`，查询任意异步工具的任务结果；
-- `mcp_quota`：无参数，仅返回当前额外配额余额，免费。
+- `mcp_task_result`：参数 `task_id`（异步工具返回的任务 ID），查询任意异步工具的任务结果
+  （任务未完成时返回“状态：排队中/执行中”以及排队预计、任务预计完成、进度）；
+- `mcp_task_cancel`：参数 `task_id`（同上），请求取消仍在执行的异步任务。是否成功由任务执行方（本地模型
+  客户端）按任务实际实现决定；排队阶段固定全额返还，执行中按执行方给出的返还比例退还本次调用
+  预扣的配额，已消费部分仍扣除；
+- `mcp_quota`：无参数，仅返回当前额外配额余额，免费；
+- `mcp_files`：可选参数 `limit`，列出当前访问令牌用户名下仍在保留期内的文件（上传 + 工具生成产出），
+  返回 `file_id`、`short_id`、来源、大小、类型、创建/过期时间与 `url_template` 拼接规则，免费。
+  文件上传接口与保留规则见 [2.2.1](#221-文件上传与保留)；
+- `mcp_upload_token`：无参数，签发仅用于上传接口的临时令牌（只存内存、6 小时有效、可并存多个、不能调用
+  MCP 工具），免费。
 
 除此之外还会注册角色设定查询工具（`list_characters` / `search_characters` /
 `get_character_setting`），见 [2.8](#28-角色设定工具)。
@@ -97,14 +110,55 @@ MCP 服务端由 `AIChatService#mcp` 转发到 `/aichat/mcp`（不再在 `AIServ
   - 未知方法返回 `-32601`；支持 JSON-RPC 批量请求
 - 会话：`initialize` 下发 `Mcp-Session-Id`，后续请求可回传；服务端无状态，不强制校验
 - `GET /aichat/mcp` 返回 405（不支持服务端主动推送），`DELETE /aichat/mcp` 返回 200（结束会话）
-- 异步工具：凡是 `ToolData.async()` 的工具，`tools/call` 都立即返回 `task_id`，随后用内置的
-  `mcp_task_result`（参数 `task_id`）查询结果；任务保留 30 分钟，单次查询最多等待 20 秒。
+- 异步工具：凡是 `ToolData.async()` 的工具，`tools/call` 都立即返回 `task_id`（任务 ID，仅提交任务的
+  用户可用），随后用内置的 `mcp_task_result`（参数 `task_id`）查询结果；任务保留 30 分钟，
+  单次查询最多等待 20 秒。
+  任务 ID 随机生成，与任务本身没有任何关联；**按用户独立**，
+  同一用户内唯一、不同用户可以重复，只有提交任务的用户能查到对应任务。
   任务完成时立即结算内部用量，查询只读取结果，因此并发查询不会重复扣费。
+  任务未完成时只返回状态：排队中会显示排队预计（按队列里前面所有任务的预计耗时累加）与
+  任务预计完成（排队预计 + 本任务预计耗时），执行中会显示进度与任务预计完成。
   如果本地模型服务不在线、异步工具立即返回失败，则不会创建任务，直接返回失败并免基础调用费。
 - 20 秒自动转异步：**所有**工具（不只 `async()` 工具）的 `tools/call` 最多等待 20 秒（从收到请求
   开始计）；到时仍未完成就立即转为异步任务、返回 `task_id`，工具在后台继续执行，
   结果与内部用量在任务真正完成时才结算，之后用 `mcp_task_result` 查询。
-  内置的 `mcp_task_result` 查询本身不参与自动转异步，避免把一次查询再转成任务。
+  内置的 `mcp_task_result` / `mcp_task_cancel` 在服务端直接处理，不参与自动转异步，
+  避免把一次查询/取消再转成任务。
+
+### 2.2.1 文件上传与保留
+
+- **临时上传令牌**：调用 MCP 工具 `mcp_upload_token`（免费）签发，返回 `token`、`expires_at`、
+  `upload_url`。令牌只保存在内存、6 小时有效、仅用于上传接口，不能调用 MCP 工具；同一用户可并存多个。
+- **上传接口**：`POST /aichat/mcp/upload`（MultiAgent 为 `{MCP 基址}/upload`），请求头
+  `Authorization: Bearer <临时令牌>`，请求体为文件**原始字节**（不是 multipart）；可选查询参数
+  `filename=文件名`。上传大小上限默认 64 MiB（`-DmcpUploadMaxMb` 可调）。
+- **保留期**：默认 6 小时（`-DmcpFileRetentionMs` 可调）；到期后 `/media` 拒绝访问、`mcp_files`
+  不再列出，后台清扫在无其它登记引用时尝试物理删除本地文件。
+- **返回**（示例）：
+
+  ```json
+  {"success":true,"short_id":"<短id>",
+   "created_at":1700000000000,"expires_at":1700021600000,
+   "note":"返回的 short_id 可直接作为工具参数（url 类参数也接受该 id）。"}
+  ```
+
+  `short_id` 可以**直接作为工具参数**（包括声明为 URL 的参数）；下载时用它替换
+  `GET /aichat/mcp/media?file_id={file_id}` 里的 `{file_id}`。工具参数里直接填整条
+  `/media?file_id=...` 链接也可以：服务端会识别并提取 `file_id`、换成真实对象 id 下发，
+  不会再走一次 HTTP 下载。
+- **生成产出**：MCP 工具结果里的图片/音频/视频会按调用者登记到同一张文件表（`source=generated`），
+  因此 `mcp_files` 会把它们和上传文件一起列出；同一份内容即使被多个用户持有，也会按用户分别登记、
+  分别过期。
+
+### 2.2.2 工具名前缀
+
+- 配置：`save/mcp.json` 的 `toolPrefix`（MultiAgent 为 `mcp.toolPrefix`），也可用 `-DmcpToolPrefix`；
+  未配置时默认 `k_mm_`，显式空串表示不加前缀。前缀只允许 `A-Z a-z 0-9 . _ -`。
+- 发送给客户端的工具名（`tools/list`、管理页 `/tools`、`/status` 的 `staticTools`）统一加上前缀；
+  `tools/call` 收到名字后会自动去掉前缀再查内部工具表，未带前缀的旧名字也仍然可用。
+- 工具描述/说明里提到其它工具时同样使用带前缀的名字。
+- MCP 规范（2025-11-25，SEP-986）允许工具名包含 `.`，长度 1~128；但部分客户端/上游 API 只接受
+  `A-Z a-z 0-9 _ -`，遇到这类客户端请在配置里使用下划线前缀（默认已经是 `k_mm_`）。
 
 ### 2.3 注册要暴露的工具
 
@@ -162,7 +216,7 @@ registry.addSource(new McpToolSource() {
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
 | `list_voice_speakers` | 无 | 列出本地语音配置中的全部可用说话人（角色名称） |
-| `generate_voice` | `role`、`text` | 用角色名称和话语内容生成语音；内部先经过 `VoiceTagger` 分句与情感标注，再调用本地语音模型 |
+| `generate_voice` | `role`、`text`；可选 `context`、`guidance` | 用角色名称和话语内容生成语音；内部先经过 `VoiceTagger` 分句与情感标注，再调用本地语音模型。`context`（上下文）与 `guidance`（指导）作为独立字段交给语音 API，只影响标注，不会被朗读 |
 
 **MCP 生成内容统一存储与访问**：
 
@@ -173,8 +227,18 @@ registry.addSource(new McpToolSource() {
 GET /aichat/mcp/media?file_id=<文件id>
 ```
 
+- **分层**：工具结果/链接里的 id 由服务端生成并交给模型；程序内部（历史记录、会话状态、
+  工具结果与参数、缓存键）一律使用完整 id。完整 id 自包含，不依赖任何索引；
+- 链接里使用的 id 不可逆，靠全局映射表 `save/object_ids.db` 解析（可用 `-DobjectIdIndexDb=路径` 覆盖）；
+  撞键时重新哈希，仍撞才加长，兜底退化为原始 id；
+- 该映射表与链接 id 同生命周期：`save/object_ids.db` 丢失/被删后，已经发出的链接 id 会解析失败
+  （需要在客户端重新拿到 id 或重新上传）；完整 id 不依赖索引，始终可用。
+  系统不会扫描对象存储重建索引，行为完全可预测；
+- 入口与工具参数**同时接受**服务端发出的 id 与历史遗留写法，旧客户端/旧存档不需要迁移；
+  链接 id 在入口解析成完整 id 后，内部一律用完整 id 流转；
 - 工具结果里可以放对象存储 id，MCP 服务端会把它以及 `图片id：...`、`<image id=...>` 等多媒体引用
-  统一转换为上面的入口链接，不再直接返回内部 id，也不再区分图片/语音各自的访问路径；
+  统一转换为上面的入口链接（链接里的 id 由服务端生成），不再直接返回内部 id，
+  也不再区分图片/语音各自的访问路径；
 - 图片 id 没有扩展名时，入口会根据文件头自动识别 `Content-Type`。
 
 ### 2.4 访问令牌

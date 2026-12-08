@@ -159,14 +159,6 @@ public class PainterSession extends WebSocketAISession {
     }
 
     /**
-     * 绘画会话不在连接建立时等待初始化提示，保持原有的异步行为，避免生成中重连被阻塞。
-     */
-    @Override
-    protected void prepareInitialHint() {
-        provideInitialHint();
-    }
-
-    /**
      * 写入绘画会话的工具调用规则：搜索参考、抓取素材与下发结果的工具不受调用次数限制，
      * 既不参与工具调用轮次计数，也不会因为轮次或次数超限而被拒绝执行。
      * <p>
@@ -606,7 +598,8 @@ public class PainterSession extends WebSocketAISession {
      */
     @Override
     protected boolean canReleaseWhenIdle() {
-        return getToolCallManager().getRunningTasks().isEmpty();
+        // 朗读任务在途时同样不释放（与基类一致），避免合成结果写回时会话已经没了
+        return getToolCallManager().getRunningTasks().isEmpty() && !hasVoiceTask();
     }
 
     /**
@@ -692,6 +685,10 @@ public class PainterSession extends WebSocketAISession {
                 }
                 if (progress.getMessage() != null && !progress.getMessage().isEmpty()) {
                     frame.add("stage", progress.getMessage());
+                }
+                // 排队序号：只给当前任务排第几，不下发队列长度
+                if (progress.getQueuePosition() != null) {
+                    frame.add("queue", progress.getQueuePosition());
                 }
             }
         }

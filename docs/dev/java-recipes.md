@@ -177,14 +177,17 @@ new Vue({
 
 | 想达到的效果 | 改哪里 |
 |---|---|
-| 更早触发压缩（省 token） | 调小 `HistoryCompactor.compact(history, limit, min, ...)` 的 `limit` |
+| 更早触发压缩（省 token） | 调小 `triggerHistoryCompaction(state, history, limit, min, ...)` 的 `limit` |
 | 保留更多原文 | 调大 `min`（保留下限） |
 | 换摘要提示词 | 改该 app 目录的 `summary.txt`（`HistoryCompacter` 的 system prompt） |
-| 完全不做压缩 | 什么都不写（`write` / `sql` 就是这样，长文本必然撞上限） |
+| 完全不做压缩 | 什么都不写（`write` / `sql` 就是这样，长文本必然撞上限）；世界演出用 `WorldActorContext.compact` |
 | 硬截断而不是摘要 | 自己 `setValidContext(hi, false)` 从最旧开始丢（`wuxia` 的做法） |
 
-压缩是**同步 LLM 调用**，发生在生成线程上：阈值设得太小 → 每几轮就卡一次。
-验证方法：把阈值临时调低（如 5000），跑几轮看日志是否出现摘要请求、前端是否明显卡顿。
+压缩现在是**事务式**的：选块同步完成，摘要模型在后台线程与主请求并行，本轮收尾处
+（`AIApplication#handleSpeech` 的 finally）才一次性提交“移出旧条目 + 写入新摘要”，因此
+压缩结果从**下一轮**请求才生效，摘要失败则历史零改动。阈值设小不会再让每轮都多等一轮摘要请求，
+但摘要没跑完时轮末会多等（上限 `-DhistoryCompactTimeoutMs`，默认 180000ms）。
+验证方法：把阈值临时调低（如 5000），跑几轮看日志里 `[历史压缩] … 摘要成功，移出 N 条` 是否出现。
 
 ---
 
@@ -210,7 +213,7 @@ public CompletableFuture<Boolean> generateVoice(AISession state, String text, St
 ```
 
 - 音色映射在 `save/config/local-voice.json`（`{角色名: botid}`）或 `volcano-voice.json`；
-- 前端 `genVoice` 帧或自动语音（`isAudioSession`）触发；成功后要 `write.setAudioId` / `postAudioComplete` 才会出现播放按钮；
+- 前端 `genVoice` 帧（可带 `id` 指定历史记录里的任意一条，省略为最新一条；`regenerate=true` 时覆盖重合成）或自动语音（`isAudioSession`）触发；成功后要 `write.setAudioId` / `state.setAudioId` + `postAudioComplete` 才会出现播放按钮；
 - 语音文本先过一遍替换（`talk` 的 `replacements.json`）再送去 TTS，避免把 `（动作描写）` 念出来。
 
 验证：开启语音后回复出现播放按钮，`save/voice/` 下有新 mp3。

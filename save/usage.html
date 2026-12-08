@@ -6,6 +6,8 @@
     <title>用量统计 · 模型价格</title>
     <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
     <script src="theme.js"></script>
+    <!-- 主题变量、页头、返回主页、主题切换等公共样式 -->
+    <link rel="stylesheet" href="page-common.css">
     <script src="feather.min.js"></script>
     <script src="vue.js"></script>
     <script src="qrcode.js"></script>
@@ -32,6 +34,11 @@
             margin: 0 auto;
         }
 
+        /* 页头与卡片左边缘对齐（公共样式见 page-common.css） */
+        .dashboard > .ui-head {
+            padding: 4px 0 16px;
+        }
+
         /* 卡片通用样式 */
         .card {
             background: #ffffff;
@@ -52,7 +59,7 @@
             align-items: center;
             gap: 8px;
             flex-wrap: wrap;
-            border-left: 4px solid #1e6fdf;
+            border-left: 4px solid var(--ui-accent);
             padding-left: 12px;
         }
         .card-header i {
@@ -151,23 +158,28 @@
             margin: 12px 0 8px 0;
         }
 
+        /* 刷新/次要按钮：与 page-common.css 的幽灵按钮一致 */
         .refresh-btn {
-            background: white;
-            border: 1px solid #cbd5e1;
-            border-radius: 40px;
-            padding: 8px 20px;
-            display: flex;
+            display: inline-flex;
             align-items: center;
+            justify-content: center;
             gap: 8px;
+            min-height: 38px;
+            padding: 8px 16px;
+            border: 1px solid var(--ui-border);
+            border-radius: var(--ui-radius-pill);
+            background: transparent;
+            color: var(--ui-text);
+            font: inherit;
+            font-size: 0.85rem;
+            font-weight: 600;
             cursor: pointer;
-            font-weight: 500;
-            transition: all 0.2s;
-            color: #334155;
+            transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
         }
 
         .refresh-btn:hover {
-            background: #f1f5f9;
-            border-color: #94a3b8;
+            background: var(--ui-surface-2);
+            border-color: var(--ui-border-strong);
         }
 
         .flex-between {
@@ -216,7 +228,7 @@
             box-shadow: 0 0 0 2px rgba(59,130,246,0.2);
         }
         .refresh-btn:disabled {
-            opacity: 0.6;
+            opacity: 0.55;
             cursor: not-allowed;
         }
 
@@ -855,6 +867,145 @@
             .conversion-text strong { font-size: 1rem; }
         }
 
+        /* ===== 按钮/输入框统一：与 page-common.css 保持一致 ===== */
+        .newuser-btn,
+        .checkin-btn,
+        .recharge-btn,
+        .cdk-btn {
+            min-height: 38px;
+            padding: 9px 18px;
+            border: 1px solid var(--ui-accent);
+            border-radius: var(--ui-radius-pill);
+            background: var(--ui-accent);
+            color: #fff;
+            font: inherit;
+            font-size: 0.88rem;
+            font-weight: 600;
+            white-space: nowrap;
+            cursor: pointer;
+            box-shadow: 0 6px 14px -6px rgba(249, 115, 22, 0.65);
+            transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+        }
+
+        .newuser-btn:hover,
+        .checkin-btn:hover,
+        .recharge-btn:hover,
+        .cdk-btn:hover {
+            border-color: var(--ui-accent-strong);
+            background: var(--ui-accent-strong);
+        }
+
+        .newuser-btn:active,
+        .checkin-btn:active,
+        .recharge-btn:active,
+        .cdk-btn:active {
+            transform: translateY(1px);
+        }
+
+        .newuser-btn:disabled,
+        .checkin-btn:disabled,
+        .checkin-btn.done,
+        .recharge-btn:disabled,
+        .cdk-btn:disabled {
+            border-color: var(--ui-border);
+            background: var(--ui-surface-2);
+            color: var(--ui-muted);
+            box-shadow: none;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        .pay-submit {
+            border: 1px solid var(--ui-accent);
+            border-radius: var(--ui-radius-pill);
+            background: var(--ui-accent);
+            color: #fff;
+            font: inherit;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+            box-shadow: 0 6px 14px -6px rgba(249, 115, 22, 0.65);
+            transition: background-color 0.15s ease, border-color 0.15s ease;
+        }
+
+        .pay-submit:hover {
+            border-color: var(--ui-accent-strong);
+            background: var(--ui-accent-strong);
+        }
+
+        .pay-submit:disabled {
+            border-color: var(--ui-border);
+            background: var(--ui-surface-2);
+            color: var(--ui-muted);
+            box-shadow: none;
+            cursor: not-allowed;
+        }
+
+        .pay-method {
+            border-color: var(--ui-border);
+            border-radius: var(--ui-radius-md);
+            background: var(--ui-surface);
+            color: var(--ui-text-2);
+            font-family: inherit;
+        }
+
+        .pay-method.active {
+            border-color: var(--ui-accent);
+            background: var(--ui-accent-soft);
+            color: var(--ui-accent-strong);
+            box-shadow: 0 0 0 2px var(--ui-accent-soft);
+        }
+
+        .pay-close {
+            color: var(--ui-muted);
+        }
+
+        .pay-close:hover {
+            color: var(--ui-text);
+        }
+
+        .date-input,
+        .cdk-input {
+            border-color: var(--ui-border);
+            background: var(--ui-surface);
+            color: var(--ui-text);
+        }
+
+        .pay-amount-input {
+            border-color: var(--ui-border);
+            border-radius: var(--ui-radius-md);
+            background: var(--ui-surface);
+            color: var(--ui-text);
+        }
+
+        .date-input:focus,
+        .cdk-input:focus,
+        .pay-amount-input:focus {
+            border-color: var(--ui-accent);
+            box-shadow: 0 0 0 3px var(--ui-accent-soft);
+        }
+
+        @media (max-width: 480px) {
+            .newuser-btn,
+            .checkin-btn,
+            .recharge-btn,
+            .cdk-btn {
+                min-height: 40px;
+                padding: 8px 14px;
+                font-size: 13px;
+            }
+
+            .refresh-btn {
+                min-height: 40px;
+                padding: 8px 14px;
+                font-size: 13px;
+            }
+
+            .pay-submit {
+                font-size: 15px;
+            }
+        }
+
         /* ===== 与绘画页一致的主题：默认白天，html 无 day-mode 时为黑夜 ===== */
         .stat-item--free { background: #f0f9ff; }
         .stat-item--paid { background: #fff7ed; }
@@ -883,7 +1034,7 @@
         }
         html:not(.day-mode) .card-header {
             color: #e6edf6;
-            border-left-color: #3b82f6;
+            border-left-color: var(--ui-accent);
         }
         html:not(.day-mode) .stat-item,
         html:not(.day-mode) .stat-item--free,
@@ -923,16 +1074,6 @@
         html:not(.day-mode) .divider,
         html:not(.day-mode) .cdk-section {
             border-color: #2b333e;
-        }
-        html:not(.day-mode) .refresh-btn {
-            background: #232b35;
-            border-color: #33404e;
-            color: #cdd8e6;
-        }
-        html:not(.day-mode) .refresh-btn:hover {
-            background: #2b3441;
-            border-color: #3b82f6;
-            color: #9dc0ff;
         }
         html:not(.day-mode) .date-field,
         html:not(.day-mode) .record-summary,
@@ -1006,9 +1147,9 @@
             color: #8b9bb0;
         }
         html:not(.day-mode) .pay-method.active {
-            background: #1d2837;
-            border-color: #3b82f6;
-            color: #9dc0ff;
+            background: rgba(251, 146, 60, 0.14);
+            border-color: var(--ui-accent);
+            color: #fdba74;
         }
         html:not(.day-mode) .pay-channel-tip {
             background: #1d2837;
@@ -1063,9 +1204,22 @@
         }
     </style>
 </head>
-<body>
+<body class="ui-body">
 <div id="app">
     <div class="dashboard">
+        <!-- 统一页头：返回主页 + 主题切换 -->
+        <div class="ui-head">
+            <h1 class="ui-title">用量统计 · 模型价格</h1>
+            <div class="ui-head-actions">
+                <a class="ui-back" href="index" title="返回主页">
+                    <span class="ui-back-icon" aria-hidden="true">←</span>返回主页
+                </a>
+                <button class="ui-theme-toggle" type="button" @click="toggleTheme"
+                        :title="isDay ? '切换到黑夜模式' : '切换到白天模式'"
+                        :aria-pressed="isDay ? 'true' : 'false'">{{ isDay ? '☀️ 白天' : '🌙 黑夜' }}</button>
+            </div>
+        </div>
+
         <!-- 加载状态 -->
         <div v-if="loading" class="card loading-state">
             <div>加载用量数据中...</div>
@@ -1082,12 +1236,6 @@
             <div class="card">
                 <div class="card-header">
                     <span>今日用量总览</span>
-                    <button class="refresh-btn" @click="location.href='index'">
-                        <i data-feather="home"></i> 返回主页
-                    </button>
-                    <button class="refresh-btn" type="button" @click="toggleTheme" :title="isDay ? '切换到黑夜模式' : '切换到白天模式'">
-                        {{ isDay ? '☀️ 白天' : '🌙 黑夜' }}
-                    </button>
                 </div>
                 <div class="stats-grid">
                     <div class="stat-item stat-item--free">

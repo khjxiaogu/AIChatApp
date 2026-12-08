@@ -11,13 +11,33 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.khjxiaogu.aiwuxia.modelproxy.AttachmentFetcher;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.CancelDecision;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.CancelRequest;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.ProgressReporter;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.Response;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelGateway;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
+import com.khjxiaogu.aiwuxia.modelproxy.ServiceBackoff;
+import com.khjxiaogu.aiwuxia.modelproxy.api.AttachmentRef;
+import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
 import com.khjxiaogu.aiwuxia.modelproxy.cache.LocalModelFileCache;
+import com.khjxiaogu.aiwuxia.modelproxy.protocol.LocalModelProtocol;
+import com.khjxiaogu.aiwuxia.modelproxy.record.LocalModelAdmin;
+import com.khjxiaogu.aiwuxia.modelproxy.record.LocalModelServiceStore;
+import com.khjxiaogu.aiwuxia.objectstorage.Base64IdStorage;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
+import com.khjxiaogu.aiwuxia.objectstorage.TOStorage;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.utils.ConfigPaths;
+import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.SiteConfig;
 import com.khjxiaogu.aiwuxia.vision.H3LocalModelHandler;
 import com.khjxiaogu.aiwuxia.vision.QwenLocalModelHandler;
@@ -70,31 +90,12 @@ public class LocalModelConnectionService implements AutoCloseable {
 	/** 未传入资源锁时自建锁的资源总量，与聊天控制器的默认值保持一致。 */
 	private static final int DEFAULT_RESOURCE_AMOUNT = 14;
 
-	/**
-	 * 读取“一个任务最多被插队几次”，默认 {@value ResourceLock#DEFAULT_MAX_OVERTAKES}。
-	 * <p>
-	 * 用 {@code -DlocalModelMaxOvertakes=N} 调整；达到上限的任务会在资源锁里转为优先调度。
-	 * </p>
-	 *
-	 * @return 插队次数上限
-	 */
-	private static int readMaxOvertakes() {
-		String raw = System.getProperty("localModelMaxOvertakes", "").trim();
-		if (raw.isEmpty()) {
-			return ResourceLock.DEFAULT_MAX_OVERTAKES;
-		}
-		try {
-			int value = Integer.parseInt(raw);
-			return value > 0 ? value : ResourceLock.DEFAULT_MAX_OVERTAKES;
-		} catch (NumberFormatException ex) {
-			return ResourceLock.DEFAULT_MAX_OVERTAKES;
-		}
-	}
-
 	/** 运行数据目录，用于读取站点配置。 */
 	private final File dataFolder;
 	/** 与其它本地模型调用共享的资源锁；只有模型服务一侧持有。 */
 	private final ResourceLock resourceLock;
+	/** 每种服务的调用退避门（冷却），配置见 {@link ServiceBackoff}。 */
+	private final Map<ModelType, ServiceBackoff> backoffs = new EnumMap<>(ModelType.class);
 	/** 断线后是否自动重连。 */
 	private final boolean autoReconnect;
 	/** 自动重连间隔（毫秒）。 */
@@ -103,6 +104,10 @@ public class LocalModelConnectionService implements AutoCloseable {
 	private final List<LocalModelClient> clients = new ArrayList<>();
 	/** 部署侧磁盘缓存：输出落盘、输入附件命中时跳过拉取；null 表示不启用。 */
 	private LocalModelFileCache fileCache;
+	/** 调用记录与开关状态（SQLite）；null 表示记录未启用。 */
+	private LocalModelServiceStore recordStore;
+	/** 管理页开关的内存快照：只有显式关闭的服务才有 {@code false}。 */
+	private final Map<ModelType, Boolean> serviceEnabled = new EnumMap<>(ModelType.class);
 	/** 是否已经建过连接。 */
 	private boolean started;
 
@@ -125,11 +130,71 @@ public class LocalModelConnectionService implements AutoCloseable {
 	public LocalModelConnectionService(File dataFolder, ResourceLock resourceLock, boolean autoReconnect,
 			long reconnectIntervalMs) {
 		this.dataFolder = dataFolder;
-		this.resourceLock = resourceLock == null
-				? new ResourceLock(DEFAULT_RESOURCE_AMOUNT, readMaxOvertakes())
-				: resourceLock;
+		this.resourceLock = resourceLock == null ? new ResourceLock(DEFAULT_RESOURCE_AMOUNT) : resourceLock;
 		this.autoReconnect = autoReconnect;
 		this.reconnectIntervalMs = reconnectIntervalMs > 0 ? reconnectIntervalMs : DEFAULT_RECONNECT_INTERVAL_MS;
+		// 每种服务一个退避门：系数来自系统属性，等待期间由处理器上报“排队中”
+		for (ModelType type : ModelType.values()) {
+			backoffs.put(type, ServiceBackoff.forService(type, LocalModelAdmin.displayName(type)));
+		}
+	}
+
+	/**
+	 * 某个服务的调用退避门（冷却）。退避系数通过系统属性配置，见 {@link ServiceBackoff}。
+	 *
+	 * @param type 服务类型
+	 * @return 退避门；未知类型返回 null
+	 */
+	public ServiceBackoff getBackoff(ModelType type) {
+		return type == null ? null : backoffs.get(type);
+	}
+
+	/** 各服务的退避门快照（诊断/日志用）。 */
+	public Map<ModelType, ServiceBackoff> getBackoffs() {
+		return Collections.unmodifiableMap(new EnumMap<>(backoffs));
+	}
+
+	/**
+	 * 整个节点当前的排队顺序：合并各服务队列，保持每个服务自己的公平顺序，
+	 * 并在不同服务之间按“队首任务到达时间”决定谁先（多个处理器同时有任务时先到达的先处理）。
+	 * <p>
+	 * 供连接器定期上报服务器核对与编号；空队列的服务不参与合并。
+	 * </p>
+	 *
+	 * @return 排队请求 ID 列表，永不为 null
+	 */
+	private List<String> snapshotQueuedRequests() {
+		List<List<ServiceBackoff.QueuedTask>> lists = new ArrayList<>();
+		for (ServiceBackoff backoff : backoffs.values()) {
+			List<ServiceBackoff.QueuedTask> tasks = backoff.queuedSnapshot();
+			if (!tasks.isEmpty()) {
+				lists.add(tasks);
+			}
+		}
+		// 每个服务队列内部顺序保持不变，只在不同服务的队首之间比较到达时间
+		int[] indexes = new int[lists.size()];
+		List<String> merged = new ArrayList<>();
+		while (true) {
+			int best = -1;
+			ServiceBackoff.QueuedTask bestTask = null;
+			for (int i = 0; i < lists.size(); i++) {
+				List<ServiceBackoff.QueuedTask> tasks = lists.get(i);
+				if (indexes[i] >= tasks.size()) {
+					continue;
+				}
+				ServiceBackoff.QueuedTask head = tasks.get(indexes[i]);
+				if (bestTask == null || head.arrivedBefore(bestTask)) {
+					best = i;
+					bestTask = head;
+				}
+			}
+			if (best < 0) {
+				break;
+			}
+			merged.add(bestTask.reqid);
+			indexes[best]++;
+		}
+		return merged;
 	}
 
 	/**
@@ -256,9 +321,26 @@ public class LocalModelConnectionService implements AutoCloseable {
 						+ (fileCache.maxBytes() <= 0 ? "不限" : fileCache.maxBytes() / (1024L * 1024L) + " MB"));
 			}
 		}
+		// 调用记录与服务开关：SQLite 明细供管理页查看，开关状态重启后保持。
+		// 记录被关闭（-DlocalModelRecordLimit=0）或数据库打开失败时不影响模型调用本身。
+		if (recordStore == null) {
+			recordStore = LocalModelServiceStore.open(dataFolder);
+			if (recordStore == null) {
+				System.out.println("[LocalModelRecord] 已禁用（-D" + LocalModelServiceStore.LIMIT_PROPERTY
+						+ "=0/负数，或 SQLite 打开失败）；管理页不可用");
+			} else {
+				loadServiceStates();
+				LocalModelAdmin.install(this, recordStore);
+				System.out.println("[LocalModelRecord] SQLite 记录已启用：" + recordStore.file().getAbsolutePath()
+						+ "，上限 " + recordStore.maxRecords() + " 条；管理页 " + LocalModelAdmin.BASE_PATH);
+			}
+		}
 		// 打印实际注册的处理器与健康检查：用于核对服务端看到的 provider 列表为什么是某个集合
 		System.out.println("[LocalModelDeploy] 注册处理器：" + names(handlers.keySet()) + "，健康检查："
 				+ names(healthChecks.keySet()));
+		System.out.println("[LocalModelDeploy] 服务退避系数（上一次耗时 × 系数 = 冷却时长，0 表示关闭）："
+				+ describeBackoffs(this) + "；同一处理器两次执行间隔 " + ServiceBackoff.resolveDelayMs()
+				+ "ms（-D" + ServiceBackoff.DELAY_PROPERTY + " 可调）");
 		// audio 是否立刻向服务器声明：本机已有 TTS 客户端接入、或配置了 HTTP TTS 才算可用。
 		// 两者都没有时先不声明（避免远端误以为语音可用），之后本机 TTS 上线由健康检查补报。
 		// 启用串联链路时改为看 ming-TTS 是否可达。
@@ -274,12 +356,27 @@ public class LocalModelConnectionService implements AutoCloseable {
 							: "（可用 -D" + AudioLocalModelHandler.URL_PROPERTY + " 配置 HTTP TTS，"
 									+ "或让 TTS 客户端以 model_type=audio 接入本进程）"));
 		}
+		// 结果对象存储：结果超过阈值时上传到这里，只回传 url+id（文件不再走 WebSocket）
+		ObjectStorageProvider resultStorage = openResultStorage();
 		for (URI uri : deployUris()) {
 			LocalModelClient client = new LocalModelClient(uri, headers(), autoReconnect, reconnectIntervalMs)
-					.setFileCache(fileCache);
+					.setFileCache(fileCache)
+					// 排队状态快照：连接器定期上报，服务器据此核对已下发任务是否还在本客户端
+					.setQueueSnapshotProvider(this::snapshotQueuedRequests);
+			if (resultStorage != null) {
+				client.setResultStorage(resultStorage);
+			}
 			for (Map.Entry<ModelType, LocalModelClient.RequestHandler> entry : handlers.entrySet()) {
 				client.register(entry.getKey(), entry.getValue(), healthChecks.get(entry.getKey()));
 			}
+			// 管理页显式关闭的服务：注册后立即移出能力集合，健康检查也不会把它加回来
+			for (Map.Entry<ModelType, Boolean> state : serviceEnabled.entrySet()) {
+				if (Boolean.FALSE.equals(state.getValue())) {
+					client.setAdminEnabled(state.getKey(), false);
+				}
+			}
+			// 调用记录：所有部署通道共用一个 SQLite 记录库（开始时写 running、结束时更新）
+			client.setInvocationListener(recordStore == null ? null : recordStore.listener());
 			if (!audioAvailable) {
 				client.setTypeEnabled(ModelType.AUDIO, false);
 			}
@@ -294,6 +391,108 @@ public class LocalModelConnectionService implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * 打开“结果对象存储”：用于把超过阈值的结果上传后只回传 url + 文件 id。
+	 * <p>
+	 * 复用聊天进程同一份 {@code save/objectstorage.json}（TOS 配置）：有配置才启用，
+	 * 没有配置则结果始终按字节回传，功能不受影响。阈值见
+	 * {@code -DlocalModelUrlResultKib}（默认 128 KiB，0/负数关闭）。
+	 * </p>
+	 *
+	 * @return 结果对象存储；未配置或初始化失败时返回 null
+	 */
+	private ObjectStorageProvider openResultStorage() {
+		File config = ConfigPaths.objectStorage(dataFolder);
+		if (config == null || !config.isFile()) {
+			return null;
+		}
+		try {
+			JsonObject json = JsonParser.parseString(FileUtil.readString(config)).getAsJsonObject();
+			ObjectStorageProvider storage = Base64IdStorage.wrap(new TOStorage(json));
+			System.out.println("[LocalModelDeploy] 结果 URL 模式已启用：超过 " + urlResultThresholdKib()
+					+ " KiB 的结果上传对象存储后只回传 url+id（" + config.getPath() + "）");
+			return storage;
+		} catch (Throwable ex) {
+			System.err.println("[LocalModelDeploy] 结果对象存储初始化失败，结果仍按字节回传：" + ex);
+			return null;
+		}
+	}
+
+	/** 结果 URL 模式的阈值（KiB，仅用于启动日志）。 */
+	private static String urlResultThresholdKib() {
+		String raw = System.getProperty("localModelUrlResultKib", "").trim();
+		return raw.isEmpty() ? String.valueOf(LocalModelClient.DEFAULT_URL_RESULT_KIB) : raw;
+	}
+
+	/** 从记录库加载服务开关；没有记录的服务视为启用。 */
+	private void loadServiceStates() {		serviceEnabled.clear();
+		if (recordStore == null) {
+			return;
+		}
+		Map<ModelType, Boolean> loaded = recordStore.loadEnabledStates();
+		for (ModelType type : ModelType.values()) {
+			Boolean enabled = loaded.get(type);
+			serviceEnabled.put(type, enabled == null ? Boolean.TRUE : enabled);
+		}
+	}
+
+	/**
+	 * 启用或禁用某个本地模型服务（管理页使用）。
+	 * <p>
+	 * 选择会写入 SQLite 并立即下发到当前所有部署通道：禁用后该服务从能力集合移除，
+	 * 服务器不再把对应请求路由过来；启用后重新声明能力（本地服务真实不可用时，
+	 * 仍会被健康检查按实际情况移出）。
+	 * </p>
+	 *
+	 * @param type    服务类型
+	 * @param enabled true 启用，false 禁用
+	 */
+	public synchronized void setServiceEnabled(ModelType type, boolean enabled) {
+		if (type == null) {
+			return;
+		}
+		serviceEnabled.put(type, enabled);
+		if (recordStore != null) {
+			recordStore.saveEnabled(type, enabled);
+		}
+		for (LocalModelClient client : clients) {
+			client.setAdminEnabled(type, enabled);
+		}
+		System.out.println("[LocalModelDeploy] 服务开关已更新：" + type + "=" + (enabled ? "启用" : "禁用"));
+	}
+
+	/**
+	 * 各服务当前的开关状态（默认全部启用）。
+	 *
+	 * @return 服务类型 → 是否启用
+	 */
+	public synchronized Map<ModelType, Boolean> getServiceEnabled() {
+		Map<ModelType, Boolean> snapshot = new EnumMap<>(ModelType.class);
+		for (ModelType type : ModelType.values()) {
+			snapshot.put(type, !Boolean.FALSE.equals(serviceEnabled.get(type)));
+		}
+		return snapshot;
+	}
+
+	/**
+	 * 某个服务当前是否启用。
+	 *
+	 * @param type 服务类型
+	 * @return 未被管理页禁用时返回 true
+	 */
+	public synchronized boolean isServiceEnabled(ModelType type) {
+		return type != null && !Boolean.FALSE.equals(serviceEnabled.get(type));
+	}
+
+	/**
+	 * 调用记录库；未启用记录时为 null。
+	 *
+	 * @return 记录库实例或 null
+	 */
+	public synchronized LocalModelServiceStore getRecordStore() {
+		return recordStore;
+	}
+
 	/** 模型类型集合转可读名称列表，用于日志。 */
 	private static String names(Collection<ModelType> types) {
 		if (types == null || types.isEmpty()) {
@@ -304,6 +503,19 @@ public class LocalModelConnectionService implements AutoCloseable {
 			list.add(type.name().toLowerCase());
 		}
 		return list.toString();
+	}
+
+	/** 各服务退避系数的可读描述（启动日志用），例如 {@code sdxl=0.5, qwen=0, ...}。 */
+	private static String describeBackoffs(LocalModelConnectionService service) {
+		StringBuilder text = new StringBuilder();
+		for (Map.Entry<ModelType, ServiceBackoff> entry : service.getBackoffs().entrySet()) {
+			if (text.length() > 0) {
+				text.append("，");
+			}
+			text.append(entry.getKey().name().toLowerCase()).append('=')
+					.append(entry.getValue().enabled() ? entry.getValue().getFactor() : 0d);
+		}
+		return text.toString();
 	}
 
 	/**
@@ -330,7 +542,233 @@ public class LocalModelConnectionService implements AutoCloseable {
 		handlers.put(ModelType.AUDIO, MingSvsTtsHandler.isEnabled()
 				? MingSvsTtsHandler.create(resourceLock, dataFolder, System.getProperty("svsHost", ""))
 				: AudioLocalModelHandler.create(resourceLock, null, null, null));
-		return handlers;
+		// 每个处理器套一层“服务执行队列”：同一处理器一次只跑一个任务，两次执行之间至少间隔
+		// 500ms（-DlocalModelServiceDelayMs 可调），另外可按服务配置退避冷却（上次耗时 × 系数）。
+		// 排队期间上报“排队中”和两个预计时间；资源争用仍由资源锁负责。
+		Map<ModelType, LocalModelClient.RequestHandler> wrapped = new EnumMap<>(ModelType.class);
+		for (Map.Entry<ModelType, LocalModelClient.RequestHandler> entry : handlers.entrySet()) {
+			wrapped.put(entry.getKey(), new BackoffRequestHandler(backoffs.get(entry.getKey()),
+					entry.getValue()));
+		}
+		return wrapped;
+	}
+
+	/**
+	 * 服务执行队列处理器：同一处理器一次只执行一个任务，两次执行之间至少间隔固定时间
+	 * （默认 500ms，另加可选的退避冷却）。
+	 * <p>
+	 * 排队期间上报 {@code queued(queue_eta, eta)}：{@code queue_eta} 是还要等多久才开始
+	 * （正执行任务的剩余 + 间隔/退避冷却 + 排在前面任务的预计耗时及间隔之和），
+	 * {@code eta} 是处理器 {@link LocalModelClient.RequestHandler#estimateEtaMs} 估算的本任务耗时。
+	 * </p>
+	 */
+	private static final class BackoffRequestHandler implements LocalModelClient.RequestHandler {
+		/** 附件预取线程：让下载发生在任务拿到执行权之前，不占执行队列。 */
+		private static final ExecutorService ATTACHMENT_PREFETCH = Executors.newFixedThreadPool(4, runnable -> {
+			Thread thread = new Thread(runnable, "localmodel-attachment-prefetch");
+			thread.setDaemon(true);
+			return thread;
+		});
+		private final ServiceBackoff backoff;
+		private final LocalModelClient.RequestHandler delegate;
+
+		private BackoffRequestHandler(ServiceBackoff backoff, LocalModelClient.RequestHandler delegate) {
+			this.backoff = backoff;
+			this.delegate = delegate;
+		}
+
+		@Override
+		public Response handle(JsonObject request) {
+			return handle(request, LocalModelClient.ProgressReporter.NOOP);
+		}
+
+		@Override
+		public Response handle(JsonObject request, ProgressReporter progress) {
+			// 旧格式请求拿不到类型化参数，按未知耗时（0）排队
+			WatchedReporter watched = new WatchedReporter(progress, backoff);
+			long startAt = backoff.awaitTurn(watched, 0L, LocalModelProtocol.reqid(request), callerOf(progress),
+					arrivalOf(progress));
+			try {
+				return delegate.handle(request, watched);
+			} finally {
+				backoff.release(runStart(watched, startAt));
+			}
+		}
+
+		@Override
+		public Response handle(LocalModelCall<?> call, ProgressReporter progress, AttachmentFetcher fetcher) {
+			long estimate = estimateEta(call);
+			WatchedReporter watched = new WatchedReporter(progress, backoff);
+			// 附件必须在任务获得执行权之前取完；取附件期间任务照常入队，但按队尾处理
+			AtomicBoolean ready = prefetchAttachments(call, fetcher);
+			long startAt = backoff.awaitTurn(watched, estimate, call.reqid, callerOf(progress),
+					arrivalOf(progress), ready == null ? null : ready::get);
+			try {
+				return delegate.handle(call, watched, fetcher);
+			} finally {
+				backoff.release(runStart(watched, startAt));
+			}
+		}
+
+		/**
+		 * 在后台把所有附件取到本地缓存，返回就绪标记；没有附件时返回 null（始终就绪）。
+		 * 取完或失败后都会置位并唤醒队列，避免任务一直卡在队尾。
+		 */
+		private AtomicBoolean prefetchAttachments(LocalModelCall<?> call, AttachmentFetcher fetcher) {
+			List<AttachmentRef> attachments = call == null ? null : call.attachments;
+			if (attachments == null || attachments.isEmpty()) {
+				return null;
+			}
+			AtomicBoolean ready = new AtomicBoolean(false);
+			ATTACHMENT_PREFETCH.execute(() -> {
+				try {
+					for (AttachmentRef ref : attachments) {
+						if (ref != null) {
+							fetcher.fetch(call.reqid, ref);
+						}
+					}
+				} catch (Throwable ex) {
+					System.out.println("[LocalModel] 附件预取失败 reqid=" + call.reqid + "：" + ex);
+				} finally {
+					ready.set(true);
+					backoff.wake();
+				}
+			});
+			return ready;
+		}
+
+		@Override
+		public long estimateEtaMs(LocalModelCall<?> call) {
+			return estimateEta(call);
+		}
+
+		@Override
+		public CancelDecision cancel(CancelRequest request) {
+			return delegate.cancel(request);
+		}
+
+		/** 本次实际运行起点：处理器第一次上报 running/进度的时间，没有上报时退回开始时间。 */
+		private static long runStart(WatchedReporter watched, long startAt) {
+			return watched.runningAt() > 0L ? watched.runningAt() : startAt;
+		}
+
+		/** 取当前请求的调用者标识；老版本服务器没有下发时返回空串（按未知调用者排队）。 */
+		private static String callerOf(ProgressReporter progress) {
+			if (progress == null) {
+				return "";
+			}
+			try {
+				return progress.callerId();
+			} catch (Throwable t) {
+				return "";
+			}
+		}
+
+		/** 取当前请求的到达时间；未知时返回 0（资源锁会按当前时间处理）。 */
+		private static long arrivalOf(ProgressReporter progress) {
+			if (progress == null) {
+				return 0L;
+			}
+			try {
+				return progress.arrivalTimeMs();
+			} catch (Throwable t) {
+				return 0L;
+			}
+		}
+
+		/** 取处理器的耗时估计，异常或非法值按 0 处理。 */
+		private long estimateEta(LocalModelCall<?> call) {
+			try {
+				long eta = delegate.estimateEtaMs(call);
+				return eta > 0L ? eta : 0L;
+			} catch (Throwable t) {
+				System.err.println("[LocalModelDeploy] 估算任务耗时失败，按未知处理：" + t);
+				return 0L;
+			}
+		}
+	}
+
+	/**
+	 * 记录“第一次真正开始执行”的时间点：处理器上报 {@code running} 或进度时打点，
+	 * 其它上报原样透传。这样退避冷却按真实运行耗时算，而不是从排队开始时算；
+	 * 同时把处理器上报的预计总耗时转给服务队列，供排队任务计算“前面任务还要多久”。
+	 */
+	private static final class WatchedReporter implements ProgressReporter {
+		private final ProgressReporter delegate;
+		private final ServiceBackoff backoff;
+		private volatile long runningAt;
+
+		private WatchedReporter(ProgressReporter delegate, ServiceBackoff backoff) {
+			this.delegate = delegate == null ? ProgressReporter.NOOP : delegate;
+			this.backoff = backoff;
+		}
+
+		/** 第一次进入执行时的时间戳；处理器没有上报过 running/进度时为 0。 */
+		private long runningAt() {
+			return runningAt;
+		}
+
+		/** 记录开始执行的时间（只记第一次）。 */
+		private void markRunning() {
+			if (runningAt == 0L) {
+				runningAt = System.currentTimeMillis();
+			}
+		}
+
+		@Override
+		public void queued(String detail) {
+			delegate.queued(detail);
+		}
+
+		@Override
+		public void queued(String detail, long queueEtaMs, long taskEtaMs) {
+			delegate.queued(detail, queueEtaMs, taskEtaMs);
+		}
+
+		@Override
+		public void running(String detail) {
+			markRunning();
+			delegate.running(detail);
+		}
+
+		@Override
+		public void running(String detail, long etaMs) {
+			markRunning();
+			if (backoff != null) {
+				backoff.updateRunningEta(etaMs);
+			}
+			delegate.running(detail, etaMs);
+		}
+
+		@Override
+		public void progress(double ratio, String detail) {
+			markRunning();
+			delegate.progress(ratio, detail);
+		}
+
+		@Override
+		public void progress(double ratio, String detail, long etaMs) {
+			markRunning();
+			if (backoff != null) {
+				backoff.updateRunningEta(etaMs);
+			}
+			delegate.progress(ratio, detail, etaMs);
+		}
+
+		@Override
+		public boolean isCancelled() {
+			return delegate.isCancelled();
+		}
+
+		@Override
+		public String callerId() {
+			return delegate.callerId();
+		}
+
+		@Override
+		public long arrivalTimeMs() {
+			return delegate.arrivalTimeMs();
+		}
 	}
 
 	/** 每种模型的本地服务健康检查；没有检查器的类型不放入。 */
@@ -415,6 +853,13 @@ public class LocalModelConnectionService implements AutoCloseable {
 		}
 		clients.clear();
 		started = false;
+		LocalModelServiceStore store = recordStore;
+		if (store != null) {
+			LocalModelAdmin.uninstall(store);
+			store.close();
+			recordStore = null;
+		}
+		serviceEnabled.clear();
 		if (fileCache != null) {
 			System.out.println("[LocalModelCache] 关闭：" + fileCache.summary());
 		}
@@ -447,12 +892,20 @@ public class LocalModelConnectionService implements AutoCloseable {
 		// 本地模型服务由本进程独有：部署端点 + 回调端点，聊天入口只启回环网关
 		VoiceModelLocalServer.startInBackground(dataFolder);
 		LocalModelConnectionService service = LocalModelConnectionService.start(dataFolder,
-				new ResourceLock(DEFAULT_RESOURCE_AMOUNT, readMaxOvertakes()));
+				new ResourceLock(DEFAULT_RESOURCE_AMOUNT));
 		Runtime.getRuntime().addShutdownHook(new Thread(service::close, "local-model-deploy-shutdown"));
 		System.out.println("[LocalModelDeploy] 已单独启动本地模型服务（未启动聊天适配器）");
+		System.out.println("[LocalModelDeploy] 服务退避系数（上一次耗时 × 系数 = 冷却时长，0 表示关闭）："
+				+ describeBackoffs(service) + "；同一处理器两次执行间隔 " + ServiceBackoff.resolveDelayMs()
+				+ "ms（-D" + ServiceBackoff.DELAY_PROPERTY + " 可调）");
 		for (URI uri : service.deployUris()) {
 			System.out.println("[LocalModelDeploy] 服务器地址：" + uri);
 		}
+		System.out.println("[LocalModelDeploy] 管理页：http://127.0.0.1:" + VoiceModelLocalServer.DEFAULT_PORT
+				+ LocalModelAdmin.BASE_PATH + "（查看各服务开关与调用情况；非本机访问需带 ?token=<localVoiceToken>）");
+		System.out.println("[LocalModelDeploy] 调用记录：SQLite " + System.getProperty("user.dir") + File.separator
+				+ DEFAULT_DATA_FOLDER + File.separator + LocalModelServiceStore.FILE_NAME
+				+ "（可用 -D" + LocalModelServiceStore.LIMIT_PROPERTY + "=N 调整上限，0 表示关闭）");
 		System.out.println("[LocalModelDeploy] 远端地址可用 -D" + SERVER_PROPERTY
 				+ " 覆盖；本机网关端口可用 -D" + LocalModelGateway.PORT_PROPERTY + " 覆盖");
 		System.out.println("[LocalModelDeploy] 回调服务：0.0.0.0:" + VoiceModelLocalServer.DEFAULT_PORT

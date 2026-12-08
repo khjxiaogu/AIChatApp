@@ -271,10 +271,20 @@ public class DeepseekModelProvider implements ModelProvider{
 			jo.add("response_format", JsonBuilder.object("type", "json_object"));
 		if(request.category==ModelCategory.REASONING) {
 			jo.add("thinking", JsonBuilder.object("type","enabled"));
-			if(request.strength==ReasoningStrength.STRONG)
+			// 官方 reasoning_effort 只有 low/high/max；medium 映射到 high，weak 对应官方 low 档
+			switch(request.strength) {
+			case STRONG:
 				jo.addProperty("reasoning_effort", "max");
-			else
+				break;
+			case MEDIUM:
 				jo.addProperty("reasoning_effort", "high");
+				break;
+			case WEAK:
+			case NONE:
+			default:
+				jo.addProperty("reasoning_effort", "low");
+				break;
+			}
 		}else {
 			jo.add("thinking", JsonBuilder.object("type","disabled"));
 		}

@@ -7,7 +7,7 @@ import java.io.IOException;
  * <p>
  * 统一处理对象存储 ID / URL 两种写法：URL 由实现下载并转存成对象存储 ID，
  * 已经是 ID 的值原样返回。工具调用管理器在真正执行工具前调用本解析器，
- * 并可以按 {@link #isUrlContext()} 决定向模型展示“72位id”还是“http(s)链接”的参数说明。
+ * 并可以按 {@link #isUrlContext()} 决定向模型展示“对象存储id”还是“http(s)链接”的参数说明。
  * </p>
  */
 public interface ToolFileResolver {

@@ -269,7 +269,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
             MultiAgentConfig.Session session = new MultiAgentConfig.Session(id, false, true, name, name,
                     extraTools, multi.defaultCodex.deepCopy(), null, ticket,
                     Collections.singletonList(id), contextGroups, Collections.<String>emptyList(), false,
-                    "", "");
+                    "", "", null, null);
             JsonObject config = baseConfig(multi, session, "private:" + id, name, name,
                     Collections.singletonList(id), multi.toolsFor(session), multi.codexFor(session));
             config.addProperty("explicitSend", true);
@@ -287,7 +287,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                             + "你正在和用户 " + id + " 私聊，只处理这个用户。回复必须调用 "
                             + "send_private(user=\"" + id + "\", text=...)，正文不会自动发出。");
             MultiAgentSession agent = newSession(dataFolder, appFolder, config, id, false, id,
-                    prompt, bufferFile(dataFolder, "private-" + id));
+                    prompt, multi.injectPromptFor(session), bufferFile(dataFolder, "private-" + id));
             getSessions().add(agent);
             // 自动创建的会话也要有和启动时一致的技能/工具，否则 MCP 只能看到令牌工具
             try {
@@ -1359,7 +1359,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                                 + "你是群 " + groupId + " 的公屏总览 agent。群聊内容会累积到你的缓冲区；"
                                 + "需要发言时调用 send_group(text) 发到本群，正文不会自动发出。");
                 MultiAgentSession agent = newSession(dataFolder, appFolder, config, groupId, true,
-                        groupId, prompt, bufferFile(dataFolder, key));
+                        groupId, prompt, multi.injectPromptFor(session), bufferFile(dataFolder, key));
                 sessions.add(agent);
             }
 
@@ -1390,7 +1390,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                                 + "你正在和 QQ " + userId + " 私聊，只处理这个用户。回复必须调用 "
                                 + "send_private(user=\"" + userId + "\", text=...)，正文不会自动发出。");
                 MultiAgentSession agent = newSession(dataFolder, appFolder, config, userId, false,
-                        userId, prompt, bufferFile(dataFolder, key));
+                        userId, prompt, multi.injectPromptFor(session), bufferFile(dataFolder, key));
                 sessions.add(agent);
                 System.out.println("[Multi] 私聊会话已创建：" + agent.getPeer() + "（" + saveName + "）");
             }
@@ -1403,12 +1403,13 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
     }
 
     private static MultiAgentSession newSession(File dataFolder, File appFolder, JsonObject config,
-            String peer, boolean publicAgent, String peerId, String prompt, File bufferFile) throws Throwable {
+            String peer, boolean publicAgent, String peerId, String prompt, String turnPrompt,
+            File bufferFile) throws Throwable {
         String saveName = config.get("save").getAsString();
         File saveData = new File(new File(dataFolder, "saveData"), saveName);
         AIApplication app = AIApplicationRegistry.createInstance(dataFolder, appFolder);
         MultiAgentSession session = new MultiAgentSession("appuser", AIApplication.saveDataFromJson(saveData),
-                saveData, app, config, publicAgent, peerId, prompt, bufferFile);
+                saveData, app, config, publicAgent, peerId, prompt, turnPrompt, bufferFile);
         session.loadBuffer();
         return session;
     }

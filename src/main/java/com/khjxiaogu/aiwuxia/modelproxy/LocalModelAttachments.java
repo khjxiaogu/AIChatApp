@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
@@ -29,7 +30,9 @@ import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
  * </p>
  * <ul>
  *   <li>id 是随机 UUID，作用域是“请求 + id”，两者都对不上时读不到；调用报文只有收到它的客户端能看到；</li>
- *   <li>附件在请求完成后 {@link #release(String)} 释放，未释放的按 TTL（默认 10 分钟）自动过期；</li>
+ *   <li>附件在请求完成后 {@link #release(String)} 释放；任务从下发到结束期间会被 {@link #pin(String)}
+ *       固定，不因排队/执行太久而过期；未固定的按 TTL 兜底过期（默认 2 小时，
+ *       {@code -DlocalModelAttachmentTtlMinutes} 可调）；</li>
  *   <li>字节来源是惰性求值的 {@link Supplier}，只有真正被拉取时才读对象存储/文件；</li>
  *   <li>只有 URL、没有字节来源的附件不会在服务端下载；服务端直连模型（{@code localChannel}）
  *       需要字节时才会退回按 URL 下载一次。</li>
@@ -37,8 +40,8 @@ import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
  */
 public final class LocalModelAttachments {
 
-	/** 默认有效期：10 分钟。 */
-	private static final long DEFAULT_TTL_MS = 10 * 60 * 1000L;
+	/** 默认有效期：2 小时（要覆盖视频等长任务排队等待连接的时间）。 */
+	private static final long DEFAULT_TTL_MS = resolveDefaultTtlMs();
 	/** 服务端直连模型时按 URL 兜底下载的大小上限：256 MiB。 */
 	private static final long FALLBACK_URL_MAX_BYTES = 256L * 1024 * 1024;
 
@@ -58,7 +61,8 @@ public final class LocalModelAttachments {
 		final String filename;
 		final String url;
 		final Supplier<byte[]> source;
-		final long expiresAt;
+		/** 过期时间；请求真正下发前会被 {@link #touch(String)} 刷新。 */
+		volatile long expiresAt;
 
 		Entry(String reqid, String uid, String kind, String format, String filename, String url,
 				Supplier<byte[]> source, long expiresAt) {
@@ -77,9 +81,34 @@ public final class LocalModelAttachments {
 	private final long ttlMs;
 	/** key = reqid + "|" + id */
 	private final Map<String, Entry> entries = new ConcurrentHashMap<>();
+	/**
+	 * 仍在排队/执行中的请求：这些请求的附件不参与 TTL 过期，任务结束（{@link #release}）时一起清掉。
+	 * <p>
+	 * 本地模型任务可能在执行队列里排很久（视频/长音频），只要任务还没结束就不应该因为 TTL
+	 * 把附件判为过期。
+	 * </p>
+	 */
+	private final Set<String> pinned = ConcurrentHashMap.newKeySet();
 
 	public LocalModelAttachments(long ttlMs) {
 		this.ttlMs = ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
+	}
+
+	/** 读取附件 TTL：{@code -DlocalModelAttachmentTtlMinutes}，默认 120 分钟，最小 1 分钟。 */
+	private static long resolveDefaultTtlMs() {
+		String raw = System.getProperty("localModelAttachmentTtlMinutes", "").trim();
+		long minutes = 120L;
+		if (!raw.isEmpty()) {
+			try {
+				minutes = Long.parseLong(raw);
+			} catch (NumberFormatException ignored) {
+				minutes = 120L;
+			}
+		}
+		if (minutes < 1L) {
+			minutes = 1L;
+		}
+		return minutes * 60L * 1000L;
 	}
 
 	private static String key(String reqid, String id) {
@@ -105,7 +134,7 @@ public final class LocalModelAttachments {
 	/**
 	 * 登记一个附件，并带上内容键。
 	 * <p>
-	 * 内容键就是对象存储 id（72 位十六进制，可带扩展名）时，接收端可以直接在本地缓存里
+	 * 内容键就是对象存储 id（内容哈希，可带扩展名）时，接收端可以直接在本地缓存里
 	 * 找到同一份内容，不需要再发 {@code attachment.get}。来源不是按内容寻址的存储时传 null。
 	 * </p>
 	 *
@@ -153,6 +182,22 @@ public final class LocalModelAttachments {
 	}
 
 	/**
+	 * 标记某个请求仍在排队/执行：在它结束前，附件不因 TTL 过期。
+	 *
+	 * @param reqid 请求 ID
+	 */
+	public void pin(String reqid) {
+		if (reqid != null && !reqid.isEmpty()) {
+			pinned.add(reqid);
+		}
+	}
+
+	/** 该请求是否处于排队/执行中（附件不参与 TTL 过期）。 */
+	public boolean isPinned(String reqid) {
+		return reqid != null && !reqid.isEmpty() && pinned.contains(reqid);
+	}
+
+	/**
 	 * 读取附件字节（完整内容）。
 	 * <p>
 	 * 只有 URL、没有字节来源的附件（服务端直连模型时）会按 URL 下载一次；这也是客户端
@@ -166,7 +211,9 @@ public final class LocalModelAttachments {
 	public byte[] read(String reqid, String id) {
 		purge();
 		Entry entry = entries.get(key(reqid, id));
-		if (entry == null || System.currentTimeMillis() > entry.expiresAt) {
+		if (entry == null || (!isPinned(reqid) && System.currentTimeMillis() > entry.expiresAt)) {
+			System.err.println("[LocalModel] 附件不存在或已过期：reqid=" + reqid + " id=" + id
+					+ "（当前登记数=" + entries.size() + "）");
 			return null;
 		}
 		try {
@@ -198,10 +245,30 @@ public final class LocalModelAttachments {
 	public AttachmentInfo info(String reqid, String id) {
 		purge();
 		Entry entry = entries.get(key(reqid, id));
-		if (entry == null || System.currentTimeMillis() > entry.expiresAt) {
+		if (entry == null || (!isPinned(reqid) && System.currentTimeMillis() > entry.expiresAt)) {
 			return null;
 		}
 		return new AttachmentInfo(entry.kind, entry.format, entry.filename);
+	}
+
+	/**
+	 * 刷新某个请求全部附件的过期时间。
+	 * <p>
+	 * 请求可能因为“所有本地模型连接都在执行长任务”而在服务端等待很久才真正下发，
+	 * 附件从登记时刻起算会提前过期。真正把请求发给连接器之前调用本方法，让有效期从
+	 * 下发时刻重新开始，覆盖执行与客户端拉取附件的时间。
+	 * </p>
+	 *
+	 * @param reqid 请求 ID
+	 */
+	public void touch(String reqid) {
+		String prefix = (reqid == null ? "" : reqid) + "|";
+		long expiresAt = System.currentTimeMillis() + ttlMs;
+		for (Map.Entry<String, Entry> entry : entries.entrySet()) {
+			if (entry.getKey().startsWith(prefix)) {
+				entry.getValue().expiresAt = expiresAt;
+			}
+		}
 	}
 
 	/**
@@ -211,11 +278,17 @@ public final class LocalModelAttachments {
 	 */
 	public void release(String reqid) {
 		String prefix = (reqid == null ? "" : reqid) + "|";
+		int removed = 0;
 		Iterator<Map.Entry<String, Entry>> it = entries.entrySet().iterator();
 		while (it.hasNext()) {
 			if (it.next().getKey().startsWith(prefix)) {
 				it.remove();
+				removed++;
 			}
+		}
+		pinned.remove(reqid);
+		if (removed > 0) {
+			System.out.println("[LocalModel] 释放附件：reqid=" + reqid + " 数量=" + removed);
 		}
 	}
 
@@ -225,18 +298,28 @@ public final class LocalModelAttachments {
 		return entries.size();
 	}
 
-	/** 清理过期条目。 */
+	/** 清理过期条目；仍在排队/执行中的请求不清理。 */
 	private void purge() {
 		long now = System.currentTimeMillis();
 		List<String> expired = new ArrayList<>();
 		for (Map.Entry<String, Entry> entry : entries.entrySet()) {
+			String key = entry.getKey();
+			if (isPinned(reqidOf(key))) {
+				continue;
+			}
 			if (now > entry.getValue().expiresAt) {
-				expired.add(entry.getKey());
+				expired.add(key);
 			}
 		}
 		for (String key : expired) {
 			entries.remove(key);
 		}
+	}
+
+	/** 从 {@code reqid|id} 键里取 reqid。 */
+	private static String reqidOf(String key) {
+		int bar = key.indexOf('|');
+		return bar < 0 ? key : key.substring(0, bar);
 	}
 
 	/** 附件元信息。 */

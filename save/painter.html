@@ -6,6 +6,8 @@
     <title>AI智能绘画</title>
     <link rel="stylesheet" href="sidebar.css">
     <link rel="stylesheet" href="ai-ui.css">
+    <!-- 公共主题变量与返回主页按钮（page-common.css） -->
+    <link rel="stylesheet" href="page-common.css">
     <!-- Vue 2 CDN -->
     <script src="vue.js"></script>
     <script src="modeltree.js"></script>
@@ -358,6 +360,24 @@
             /* 与思维链一致：保留模型输出里的换行与连续空格 */
             white-space: pre-wrap;
         }
+        /* 历史压缩标记：本轮把较早对话挤出了上下文，本页面选择展示它（只显示在回复最前面，不进上下文） */
+        .compact-marker {
+            display: inline-block;
+            margin: 0 0 6px;
+            padding: 1px 8px;
+            border-radius: 999px;
+            border: 1px dashed #cbd5e1;
+            background: #f8fafc;
+            font-size: 0.72rem;
+            line-height: 1.6;
+            color: #64748b;
+            user-select: none;
+        }
+        html:not(.day-mode) .compact-marker {
+            border-color: #3f4a5f;
+            background: #1a2233;
+            color: #94a3b8;
+        }
         .message-image {
             margin-top: 8px;
             max-width: 200px;
@@ -654,6 +674,31 @@
             font-size: 1.1rem;
             color: #1e2a3e;
         }
+        /* 设置弹层头部：标题 + 返回主页 */
+        .url-modal .settings-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 8px;
+        }
+        .url-modal .settings-head h3 {
+            margin: 0;
+        }
+        .url-modal .settings-head .ui-back {
+            min-height: 32px;
+            padding: 0 12px;
+            font-size: 0.85rem;
+        }
+        @media (max-width: 480px) {
+            .url-modal {
+                padding: 20px 18px;
+            }
+            .url-modal .settings-head .ui-back {
+                padding: 0 10px;
+                font-size: 0.8rem;
+            }
+        }
         .url-modal p {
             margin: 0 0 16px;
             font-size: 0.85rem;
@@ -775,6 +820,22 @@
             display: flex;
             align-items: center;
             gap: 10px;
+        }
+        /* 返回主页入口只在侧栏提供（见 sidebar.css 的 .sidebar-header-actions） */
+        @media (max-width: 480px) {
+            .chat-header {
+                gap: 6px;
+                padding: 10px 12px;
+            }
+            .chat-header h2 {
+                font-size: 1.1rem;
+            }
+            .chat-header .conv-id {
+                max-width: 90px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
         }
 
         /* ---- 设置弹窗内的开关行 ---- */
@@ -1219,7 +1280,10 @@
     <div class="chat-sidebar" :class="{ open: showSidebar }">
         <div class="sidebar-header">
             <h3>对话列表</h3>
-            <button class="sidebar-close" @click.stop="showSidebar = false">&times;</button>
+            <div class="sidebar-header-actions">
+                <a class="ui-back" href="index" title="返回主页"><span class="ui-back-icon" aria-hidden="true">←</span>主页</a>
+                <button class="sidebar-close" @click.stop="showSidebar = false">&times;</button>
+            </div>
         </div>
         <div class="sidebar-action-btn" @click="createNewChat">+ 新建对话</div>
         <div class="chat-list" v-if="chatList.length">
@@ -1243,7 +1307,6 @@
         <button class="sidebar-toggle" @click="loadChatList(); showSidebar = true">&#9776;</button>
         <h2>绘画</h2>
         <div class="header-right">
-            
             <div class="conv-id">{{ conversationId }}</div>
         </div>
     </div>
@@ -1349,6 +1412,8 @@
                             <div v-if="item.author" class="quote-block-author">引用{{ item.author }}<span v-if="item.id" class="quote-block-id"> · 消息id {{ item.id }}</span></div>
                             <div class="quote-block-text">{{ item.content }}</div>
                         </div>
+                        <!-- 历史压缩标记：服务端只在显示内容里写，是否展示由本页面决定 -->
+                        <div v-if="item.type === 'compact'" class="compact-marker" title="本轮较早的对话已被压缩进摘要，不再占用上下文">{{ item.text }}</div>
                         <div v-if="item.type === 'text' && item.content" class="final-content">{{ item.content }}</div>
                         <painter-media v-if="item.type === 'image' || item.type === 'video'" :part="item"></painter-media>
                     </div>
@@ -1407,7 +1472,10 @@
     <!-- 设置弹窗：主题 / 图片安全 / 思维链折叠 / 模型 -->
     <div class="url-modal-overlay" v-if="showSettings" @click.self="closeSettings">
         <div class="url-modal">
-            <h3>设置</h3>
+            <div class="settings-head">
+                <h3>设置</h3>
+                <a class="ui-back" href="index" title="返回主页"><span class="ui-back-icon" aria-hidden="true">←</span>主页</a>
+            </div>
             <div class="setting-row">
                 <span class="setting-row-label">白天模式</span>
                 <button class="setting-switch" :class="{ 'is-on': isDayMode }" @click.stop="setDayMode(!isDayMode)" :aria-pressed="isDayMode ? 'true' : 'false'">
@@ -1558,7 +1626,7 @@ function fetchVideoById(videoId) {
 
 /**
  * 判断一个媒体地址是否已经是可以直接播放/显示的地址。
- * <p>对象存储 id 是 72 位内容哈希（可带扩展名），需要换成本站取用地址；
+ * <p>对象存储 id（16 位短 id 或 48 位完整 Base64，可带扩展名）需要换成本站取用地址；
  * 即梦等云端生成的视频直接给出 http(s) 地址，data URL 也能直接用。</p>
  */
 function isMediaUrl(value) {
@@ -2169,12 +2237,15 @@ var main=new Vue({
             return !!(seg && seg.toolStatus
                 && (seg.toolStatus.state === 'queued' || seg.toolStatus.state === 'running'));
         },
-        // 状态文案：排队中 / 执行中 / 执行中 xx%
+        // 状态文案：排队中（可带第几位）/ 执行中 / 执行中 xx%
         toolStatusText(seg) {
             if (!seg || !seg.toolStatus)
                 return '';
-            if (seg.toolStatus.state === 'queued')
-                return '排队中';
+            if (seg.toolStatus.state === 'queued') {
+                // 只显示本任务排第几，不显示队列总长度
+                const queue = seg.toolStatus.queue;
+                return queue ? '排队中 · 第 ' + queue + ' 位' : '排队中';
+            }
             const pct = this.toolProgressPercent(seg);
             return pct === null ? '执行中' : '执行中 ' + pct + '%';
         },
@@ -2541,6 +2612,12 @@ var main=new Vue({
                         video_id: absolute ? '' : raw,
                         video_url: absolute ? raw : (raw ? fetchVideoById(raw) : ''),
                         description: item.description || '',
+                    });
+                } else if (item.type === 'compact') {
+                    // 历史压缩标记：只在显示内容里，不进入上下文；本页面选择展示它
+                    result.contentItems.push({
+                        type: 'compact',
+                        text: item.text || '已压缩历史记录',
                     });
                 } else {
                     const t = item.description || item.result || '';

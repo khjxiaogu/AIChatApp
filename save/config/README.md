@@ -44,7 +44,7 @@ save/
 | `image-generation.json` | 图片/视频生成凭据。图片（Seedream/即梦）用 `accessKey` / `secretKey`；视频改用即梦 **Seedance 2.5**（火山方舟 Ark API），需要额外配置 `apiKey`，可选 `videoModel`（默认 `doubao-seedance-2-5-260628`）、`videoDuration`（默认 10 秒，最大 15 秒）、`videoResolution`（默认 480p）、`videoRatio`（默认 9:16）等，详见下方「Seedance 2.5 视频」 | 忽略（含密钥） |
 | `tencent-docs.json` | 腾讯文档在线表格 API 凭据：`file_id` / `client_id` / `access_token` 等；配置 `client_secret` + `refresh_token` 后 Token 过期自动刷新并回写。字段见下方「腾讯文档表格」 | 忽略（含密钥） |
 | `feishu-bitable.json` | 飞书多维表格凭据与连接标识：`app_id` / `app_secret` / `access_token` / 连接级 `app_token` / `base_url`；具体数据表 `table_id`、视图/建列行为由调用方传参。字段见下方「飞书多维表格」 | 忽略（含密钥） |
-| `jimeng-video.txt` | 即梦视频脚本提示词：群聊 `seedvideo` 与绘画页（配置了视频 `apiKey` 时自动注册 `jimeng_video`）都把它作为视频脚本 agent 的系统提示词（内置参考图名字会追加在后面），agent 产出的整段脚本就是视频生成提示词。内置参考图由脚本 agent 自行挑选并附加，调用者只给想法（可选再补非内置的72位图片id，作为图1开始的外部参考图）。文件不存在时退回工具内置提示词；旧文件名 `jimeng_video.txt` 仍兼容 | 入库 |
+| `jimeng-video.txt` | 即梦视频脚本提示词：群聊 `seedvideo` 与绘画页（配置了视频 `apiKey` 时自动注册 `jimeng_video`）都把它作为视频脚本 agent 的系统提示词（内置参考图名字会追加在后面），agent 产出的整段脚本就是视频生成提示词。内置参考图由脚本 agent 自行挑选并附加，调用者只给想法（可选再补非内置的对象存储 id，作为图1开始的外部参考图）。文件不存在时退回工具内置提示词；旧文件名 `jimeng_video.txt` 仍兼容 | 入库 |
 | `voice-tags.txt` | 语音标签提示词。让模型按「谁在说话 + 情感」切分台词，供语音合成使用 | 入库 |
 | `local-voice.json` | 本地语音模型 bot 映射，形如 `{"角色名": "botid"}` | 忽略（部署本地） |
 | `volcano-voice.json` | 火山声音复刻 bot 映射，形如 `{"角色名": "voice_type"}` | 忽略（部署本地） |

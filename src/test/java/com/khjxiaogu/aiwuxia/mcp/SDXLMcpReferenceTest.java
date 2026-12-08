@@ -13,7 +13,7 @@ package com.khjxiaogu.aiwuxia.mcp;
  */
 public class SDXLMcpReferenceTest {
 
-	/** 测试用的对象存储 id（72 位十六进制内容哈希）。 */
+	/** 测试用的对象存储 id。 */
 	private static final String ID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
 
 	/**

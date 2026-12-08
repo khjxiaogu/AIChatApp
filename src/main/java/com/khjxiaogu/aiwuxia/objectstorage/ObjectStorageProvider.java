@@ -13,6 +13,20 @@ public interface ObjectStorageProvider {
 	public boolean exists(String fn,Consumer<UsageIntf<?>> addUsage);
 	public String upload(String fn,byte[] data,Consumer<UsageIntf<?>> addUsage) throws IOException;
 	/**
+	 * 删除一个对象（用于过期文件清理）。
+	 * <p>
+	 * 默认实现返回 {@code false}（不支持删除），调用方应把它理解为“只取消登记、文件仍在存储里”。
+	 * 本地存储实现了物理删除；远端对象存储如无删除权限保持默认即可。
+	 * </p>
+	 *
+	 * @param fn 对象键（任意 id 写法由实现自行归一化）
+	 * @return 是否真的删除了对象
+	 * @throws IOException 删除失败
+	 */
+	default boolean delete(String fn) throws IOException {
+		return false;
+	}
+	/**
 	 * 内容的内联地址（通常是 {@code data:} URL），供只接受内联数据的调用方使用。
 	 * <p>
 	 * 默认实现会下载对象内容再编码成 data URL；本地存储按文件名猜 MIME 的实现可以覆盖它，
@@ -67,10 +81,10 @@ public interface ObjectStorageProvider {
 	/**
 	 * 按内容寻址上传，并给对象键追加扩展名。
 	 * <p>
-	 * 键仍然是 72 位的内容哈希（SHA-256 + 长度），只是末尾多一个扩展名，例如
-	 * {@code <72位哈希>.mp4}。带扩展名的键便于下游按 MIME/文件名识别媒体类型
+	 * 键仍然是内容哈希（SHA-256 + 长度），只是末尾多一个扩展名，例如
+	 * {@code <内容哈希>.mp4}。带扩展名的键便于下游按 MIME/文件名识别媒体类型
 	 * （远端对象存储的下载链接会因此得到正确的后缀），现有的多媒体 ID 解析规则
-	 * （72 位哈希 + 可选扩展名）同样接受这种键。
+	 * （任意受支持的 id 写法 + 可选扩展名）同样接受这种键。
 	 * </p>
 	 * <p>
 	 * 注意：{@link LocalStorage} 会忽略媒体扩展名，统一使用无后缀的哈希作为键，并改为按

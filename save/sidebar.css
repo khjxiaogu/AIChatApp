@@ -4,7 +4,9 @@
  * 统一的结构与类名：
  *   .sidebar-overlay                     遮罩层（点击关闭，随抽屉显隐）
  *   .chat-sidebar[.open]                 抽屉本体（默认移出屏幕，加 .open 滑入）
- *     .sidebar-header > h3 + .sidebar-close
+ *     .sidebar-header > h3 + .sidebar-header-actions
+ *       .ui-back                          返回主页（复用 page-common.css）
+ *       .sidebar-close                    关闭抽屉
  *     .sidebar-action-btn                抽屉内的操作按钮（编辑当前对话 / 新建对话）
  *     .chat-list > .chat-item[.active] > .chat-info > .chat-name + .chat-time
  *     .chat-empty                        没有对话时的占位
@@ -66,6 +68,24 @@
     display: flex;
     align-items: center;
     gap: 8px;
+}
+
+.sidebar-header-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+/* 返回主页：复用 page-common.css 的 .ui-back，抽屉内使用紧凑尺寸 */
+.sidebar-header-actions .ui-back {
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 0.8rem;
+}
+
+.sidebar-header-actions .ui-back .ui-back-icon {
+    font-size: 14px;
 }
 
 .sidebar-close {
@@ -293,5 +313,9 @@ html.day-mode .sidebar-toggle:hover {
     /* 触屏没有 hover，操作按钮保持可见 */
     .chat-item-actions {
         opacity: 0.9;
+    }
+    /* 保证触屏上的返回主页按钮有足够的点击高度 */
+    .sidebar-header-actions .ui-back {
+        min-height: 36px;
     }
 }

@@ -29,6 +29,8 @@ import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -53,7 +55,13 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import com.google.gson.Gson;
@@ -64,7 +72,9 @@ import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 import com.khjxiaogu.aiwuxia.apps.AIApplication;
 import com.khjxiaogu.aiwuxia.apps.AIApplicationRegistry;
+import com.khjxiaogu.aiwuxia.apps.AIWorldMain;
 import com.khjxiaogu.aiwuxia.apps.ApplicationAttributes;
+import com.khjxiaogu.aiwuxia.apps.WorldSaveCache;
 import com.khjxiaogu.aiwuxia.llm.LLMConnector;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
@@ -85,6 +95,7 @@ import com.khjxiaogu.aiwuxia.mcp.SvsMcp;
 import com.khjxiaogu.aiwuxia.mcp.client.McpClientManager;
 import com.khjxiaogu.aiwuxia.mcp.server.McpAccessTokenStore;
 import com.khjxiaogu.aiwuxia.mcp.server.McpBuiltinTools;
+import com.khjxiaogu.aiwuxia.mcp.server.McpFileRegistry;
 import com.khjxiaogu.aiwuxia.mcp.server.McpServer;
 import com.khjxiaogu.aiwuxia.mcp.server.McpServerEndpoint;
 import com.khjxiaogu.aiwuxia.mcp.server.McpUrlAttachmentTool;
@@ -99,9 +110,12 @@ import com.khjxiaogu.aiwuxia.mcp.server.McpToolSource;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelHandshaker;
 import com.khjxiaogu.aiwuxia.mcp.SDXLMcp.LoraConfigurations;
+import com.khjxiaogu.aiwuxia.objectstorage.Base64IdStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.DelegatingStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.LocalStorage;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectRedirects;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
+import com.khjxiaogu.aiwuxia.objectstorage.ShortIdIndex;
 import com.khjxiaogu.aiwuxia.objectstorage.TOStorage;
 import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
@@ -111,6 +125,7 @@ import com.khjxiaogu.aiwuxia.state.session.AISession.ExtraData;
 import com.khjxiaogu.aiwuxia.state.session.ChatIdentity;
 import com.khjxiaogu.aiwuxia.state.session.PainterSession;
 import com.khjxiaogu.aiwuxia.state.session.WebSocketAISession;
+import com.khjxiaogu.aiwuxia.state.session.WorldSession;
 import com.khjxiaogu.aiwuxia.tools.NameTranslator;
 import com.khjxiaogu.aiwuxia.tts.TtsApiEndpoint;
 import com.khjxiaogu.aiwuxia.utils.ConfigPaths;
@@ -118,6 +133,7 @@ import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.HttpRequestBuilder;
 import com.khjxiaogu.aiwuxia.utils.JsonBuilder;
 import com.khjxiaogu.aiwuxia.utils.JsonBuilder.JsonObjectBuilder;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.utils.SiteConfig;
 import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
 import com.khjxiaogu.webserver.annotations.Adapter;
@@ -176,6 +192,8 @@ public class AIChatService implements ServiceClass, CommandHandler {
 
 	/** SQLite数据库连接，用于存储对话列表、权限、费用等信息 */
 	protected Connection database;
+	/** 世界存档列表缓存（world_saves 表）；读档界面直接查它，不再扫描存档目录。 */
+	private WorldSaveCache worldSaveCache;
 
 	/** 日志记录器，标签为"聊天" */
 	public final SimpleLogger logger = new SimpleLogger("聊天");
@@ -183,6 +201,40 @@ public class AIChatService implements ServiceClass, CommandHandler {
 
 	/** 当前活跃的WebSocket会话映射，键为对话ID，值为对应的WebSocket会话对象 */
 	protected Map<String, AISession> uidsockets = new ConcurrentHashMap<>();
+
+	/**
+	 * chatId → 会话加载锁。
+	 * <p>
+	 * 「查缓存 → 没有就加载 → 放缓存」必须对同一个 chatId 串行：两个并发握手（多标签页同时打开、
+	 * 重连和初次打开撞在一起）各自都会看到缓存为空并各建一个会话实例。两个实例各自持有自己的
+	 * 连接与历史，断开后会各自输出一次 {@code UnLoaded}，还会互相覆盖同一份存档。
+	 * </p>
+	 */
+	private final Map<String, Object> sessionLoadLocks = new ConcurrentHashMap<>();
+
+	/**
+	 * 会话引用归零后到真正卸载之间的等待时间（毫秒）。
+	 * <p>
+	 * 断线/刷新时先不卸载，留一个窗口给重连：窗口内连接恢复（引用增加）会取消计时，
+	 * 计时到点仍然没有引用才关闭会话。可用 {@code -DsessionReleaseDelayMs} 覆盖，
+	 * 设为 0 或负数表示立即卸载。
+	 * </p>
+	 */
+	private static final long SESSION_RELEASE_DELAY_MS = Math.max(0L,
+			Long.getLong("sessionReleaseDelayMs", 10_000L));
+
+	/** 延迟卸载线程命名序号。 */
+	private static final AtomicInteger RELEASE_THREAD_SEQ = new AtomicInteger();
+
+	/** 延迟卸载计时器：少量线程即可，计时到点后复核引用并关闭会话。 */
+	private final ScheduledExecutorService sessionReleaseTimer = Executors.newScheduledThreadPool(2, r -> {
+		Thread thread = new Thread(r, "session-release-" + RELEASE_THREAD_SEQ.incrementAndGet());
+		thread.setDaemon(true);
+		return thread;
+	});
+
+	/** chatId → 待执行的卸载任务；同一个会话只保留一个计时器，重连时取消。 */
+	private final Map<String, ScheduledFuture<?>> pendingReleases = new ConcurrentHashMap<>();
 	/** 绘画师图片存储，使用DelegatingStorage（本地+TOS）持久化存储 */
 	protected ObjectStorageProvider painterStorage;
 	/** MCP 生成内容统一使用的本地存储（save/mcp_files），图片、语音等都放在这里 */
@@ -411,6 +463,8 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		}
 		this.urlbase=urlbase;
 		initModelNames();
+		// 全局短 id 索引（save/object_ids.db）：只服务 LLM 与 URL 边界，必须早于对象存储初始化
+		ShortIdIndex.init(new File(path, "object_ids.db"));
 		defaultRule=FileUtil.readString(new File(path,"apps/custom/prompt.txt"));
 		
 		File lfn=ConfigPaths.sdxlLoras(path);
@@ -554,6 +608,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 				stmt.execute(createPaymentOrderPidIndex);
 			}
 			migrateChatsSchema();
+			worldSaveCache = new WorldSaveCache(database);
 		} catch (SQLException e) {
 			logger.severe("信息数据库初始化失败！");
 			throw e;
@@ -569,18 +624,21 @@ public class AIChatService implements ServiceClass, CommandHandler {
 			File tosConfigFile = ConfigPaths.objectStorage(parent);
 			if (tosConfigFile.exists()) {
 				JsonObject tosCfg = JsonParser.parseString(FileUtil.readString(tosConfigFile)).getAsJsonObject();
-				painterStorage = new DelegatingStorage(new File(parent, "painter_images"), new TOStorage(tosCfg));
+				painterStorage = Base64IdStorage
+						.wrap(new DelegatingStorage(new File(parent, "painter_images"), new TOStorage(tosCfg)));
 				logger.info("绘画图片存储: 本地+TOS");
 			} else {
-				painterStorage = new LocalStorage(new File(parent, "painter_images"));
+				painterStorage = Base64IdStorage.wrap(new LocalStorage(new File(parent, "painter_images")));
 				logger.info("绘画图片存储: 仅本地");
 			}
 		} catch (Exception e) {
-			painterStorage = new LocalStorage(new File(parent, "painter_images"));
+			painterStorage = Base64IdStorage.wrap(new LocalStorage(new File(parent, "painter_images")));
 			logger.info("绘画图片存储: 仅本地 (TOS初始化失败)");
 		}
 		// MCP 生成的所有内容（图片、语音等）只使用本地存储，统一通过 /aichat/mcp/media 访问
-		mcpStorage = new LocalStorage(new File(parent, "mcp_files"));
+		// 存储层 id 默认是完整 Base64（程序内部流转用）；磁盘键是内容哈希；
+		// 短 id 只在 LLM/URL 边界由链接构造器生成
+		mcpStorage = Base64IdStorage.wrap(new LocalStorage(new File(parent, "mcp_files")));
 		logger.info("MCP 内容存储: 仅本地（save/mcp_files）");
 		initPainterTools();
 		// MCP 服务端（把本地 ToolData 暴露给外部）与客户端（把外部 ToolData 接入本地）初始化。
@@ -734,9 +792,10 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		}
 		String text = result.getText();
 		String videoId = lastVideoId(result);
-		if (videoId != null && (text == null || text.isEmpty() || !text.contains(videoId))) {
-			text = text == null || text.isEmpty() ? "视频生成成功，视频id为：" + videoId + "。"
-					: text + "\n视频id为：" + videoId + "。";
+		// 文本是给模型看的（LLM 边界）→ 用短 id；附件/历史里的仍是完整 id
+		if (videoId != null && (text == null || text.isEmpty() || !text.contains(ObjectId.shortId(videoId)))) {
+			text = text == null || text.isEmpty() ? "视频生成成功，视频id为：" + ObjectId.shortId(videoId) + "。"
+					: text + "\n视频id为：" + ObjectId.shortId(videoId) + "。";
 		}
 		return ToolResult.text(text).withSuccess(result.isSuccess());
 	}
@@ -835,7 +894,8 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		String key = uid == null ? "" : uid;
 		return painterImageGenerators.computeIfAbsent(key, k -> SDXLMcp.createRemoteLocalModel(
 				k.isEmpty() ? null : k, painterStorage, lora,
-				(imageId, output) -> urlbase + "/painter/image?image_id=" + imageId, true));
+				// 对外链接里的图片 id 统一用 Base64 写法；该入口同时兼容旧的十六进制 id
+				(imageId, output) -> urlbase + "/painter/image?image_id=" + ObjectId.shortId(imageId), true));
 	}
 
 	/**
@@ -1047,7 +1107,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		// 本地语音合成：列出可用说话人 + 用 VoiceTagger 标注后合成并存入 MCP 统一对象存储
 		registry.registerAll(new LocalVoiceMcp(mcpStorage).getTools());
 		// 本地 SVS（歌声转换）：统一走 LocalModel 的 svs 模型通道，不直接访问 localemp；
-		// audio_url 本身就是要交给 localemp 的链接，不属于需要转存的附件参数。
+		// audio 参数按项目通用的链接/文件id处理，由本地模型端解析成 localemp 可下载的地址。
 		registry.registerAll(new SvsMcp(mcpStorage, ConfigPaths.svsVoices(path)).getTools());
 		// 本地 H3 视频：生成、简单动图、视频截帧、视频配音直接暴露给 MCP 服务端。
 		// 不包含 h3_video_agent 子 agent（它需要会话/子 agent 上下文，不适合外部直调）。
@@ -1106,11 +1166,36 @@ public class AIChatService implements ServiceClass, CommandHandler {
 				}
 			});
 		}
+		String toolPrefix = config.has("toolPrefix") && !config.get("toolPrefix").isJsonNull()
+				? config.get("toolPrefix").getAsString() : null;
 		mcpEndpoint = new McpServerEndpoint(registry, mcpTokenStore, "MCP", "0.0.1",
-				this::resolveMcpMediaUrl, mcpStorage);
+				this::resolveMcpMediaUrl, mcpStorage, true, openMcpFileRegistry(path), urlbase + "/mcp", toolPrefix);
 		logger.info("MCP 服务端已启用：/aichat/mcp，固定调用费 " + McpServer.CALL_COST + " 额外配额 + 工具内部用量"
 				+ "，已暴露 SDXL 图片工具、本地语音工具与 H3 视频工具"
 				+ (exposeSessionTools ? "，并暴露在线会话工具" : ""));
+	}
+
+	/**
+	 * 打开 MCP 文件登记表（上传与工具产出共用）。
+	 * <p>
+	 * 打不开只影响上传/文件列表与保留期清理，不影响 MCP 工具调用。
+	 * </p>
+	 *
+	 * @param path 服务数据根目录
+	 * @return 文件登记表；不可用时返回 null
+	 */
+	private McpFileRegistry openMcpFileRegistry(File path) {
+		try {
+			McpFileRegistry registry = McpFileRegistry.open(new File(path, "mcp_file_index.db"));
+			if (registry != null) {
+				logger.info("MCP 文件登记已启用：保留 " + (registry.getRetentionMs() / 3600000d) + " 小时");
+			}
+			return registry;
+		} catch (Throwable ex) {
+			logger.printStackTrace(ex);
+			logger.warning("MCP 文件登记初始化失败：" + ex.getMessage());
+			return null;
+		}
 	}
 
 	/**
@@ -1118,6 +1203,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	 * <p>
 	 * MCP 生成的所有内容统一存放在 {@link #mcpStorage}，对外只暴露同一个入口
 	 * {@code /aichat/mcp/media?file_id=...}，不再区分为图片/语音或直接返回 TOS/本地链接。
+	 * 链接里的 id 由服务端生成（{@link ObjectId}）；不管是短 id、完整 id 还是历史写法，都先归一化再输出。
 	 * </p>
 	 *
 	 * @param id       多媒体 id
@@ -1128,11 +1214,16 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		if (id == null || id.isEmpty()) {
 			return id;
 		}
+		// 链接里只放 id 主体：扩展名（例如旧 SVS 回传的 .response）不该出现在 file_id 里
+		String displayId = ObjectId.shortIdOrNull(ObjectId.bodyOf(id));
+		if (displayId == null) {
+			return id;
+		}
 		try {
-			return urlbase + "/mcp/media?file_id=" + java.net.URLEncoder.encode(id, "UTF-8");
+			return urlbase + "/mcp/media?file_id=" + java.net.URLEncoder.encode(displayId, "UTF-8");
 		} catch (java.io.UnsupportedEncodingException ex) {
 			// UTF-8 一定可用；这里只是编译期受检异常兜底
-			return urlbase + "/mcp/media?file_id=" + id;
+			return urlbase + "/mcp/media?file_id=" + displayId;
 		}
 	}
 
@@ -1311,7 +1402,14 @@ public class AIChatService implements ServiceClass, CommandHandler {
 
 						try {
 							ApplicationAttributes attr;
-							apps.put(name, attr=new ApplicationAttributes(AIApplicationRegistry.createInstance(parent, fn, meta),name));
+							AIApplication instance = AIApplicationRegistry.createInstance(parent, fn, meta);
+							if (instance instanceof AIWorldMain) {
+								AIWorldMain world = (AIWorldMain) instance;
+								world.setSaveCache(worldSaveCache);
+								// 启动时只补齐缓存里没有的槽；之后菜单/读档操作只查 SQLite，不载入存档 JSON
+								world.backfillSaveCache();
+							}
+							apps.put(name, attr=new ApplicationAttributes(instance,name));
 							// 可见性：优先读取新的 access 字段；为兼容旧配置回退到 trial 标记
 							if (meta.has("access")) {
 								attr.access=ApplicationAttributes.normalizeAccess(meta.get("access").getAsString());
@@ -2053,6 +2151,18 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	public ResultDTO aiUiCss() throws IOException {
 		return new ResultDTO(200, new File(parent, "ai-ui.css"));
 	}
+	/**
+	 * HTTP GET端点：返回page-common.css（浅色卡片类页面的公共样式）。
+	 *
+	 * @return 包含文件内容的ResultDTO
+	 * @throws IOException 如果文件读取失败
+	 */
+	@HttpMethod("GET")
+	@HttpPath("/page-common.css")
+	@Adapter
+	public ResultDTO pageCommonCss() throws IOException {
+		return new ResultDTO(200, new File(parent, "page-common.css"));
+	}
 	@HttpMethod("GET")
 	@HttpPath("/sidebar.css")
 	@Adapter
@@ -2113,6 +2223,17 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	@Adapter
 	public ResultDTO aigal() throws IOException {
 		return new ResultDTO(200, new File(parent, "galgame.html"));
+	}
+
+	/**
+	 * HTTP GET端点：世界模型演出页面（基于 galgame.html 的立绘/背景/对话协议）。
+	 * <p>默认应用 fengxiworld，可用 ?app=应用目录名 覆盖；用户 ID 用 ?uid=... 传入。</p>
+	 */
+	@HttpMethod("GET")
+	@HttpPath("/aiworld")
+	@Adapter
+	public ResultDTO aiworld() throws IOException {
+		return new ResultDTO(200, new File(parent, "world.html"));
 	}
 
 	/**
@@ -2451,12 +2572,20 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	@HttpPath("/painter/image")
 	@Adapter
 	public ResultDTO painterGetImage(@Query("image_id") String imageId) {
+		// 本地模型只回传了“对象存储 url + id”：按 id 访问时校验后直接 302 跳到对象存储
+		ObjectRedirects.Redirect redirect = ObjectRedirects.get().redirectOf(imageId);
+		if (redirect != null) {
+			ResultDTO result = new ResultDTO(302);
+			result.setHeader(HttpHeaderNames.LOCATION, redirect.url);
+			result.setHeader(HttpHeaderNames.CACHE_CONTROL, "no-store");
+			return result;
+		}
 		byte[] data = loadPainterMedia(imageId);
 		if (data == null) {
 			return new ResultDTO(404, "image not found");
 		}
 		ResultDTO result = new ResultDTO(200, data);
-		result.addHeader(HttpHeaderNames.CONTENT_TYPE, LocalStorage.detectMimeType(data, imageId));
+		result.addHeader(HttpHeaderNames.CONTENT_TYPE, LocalStorage.detectMimeType(data, storageKeyOf(imageId)));
 		result.setHeader(HttpHeaderNames.CACHE_CONTROL, "public,max-age=2592000");
 		// 图片 id 是公开内容哈希；允许跨域读取，前端才能 fetch 成 Blob 后触发下载
 		// （<a download> 对跨域链接无效，站点配置成其它 host 时会变成直接打开图片）。
@@ -2495,7 +2624,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	/**
 	 * 校验绘画媒体 id：只允许内容哈希与扩展名，避免路径穿越。
 	 *
-	 * @param id 对象存储键
+	 * @param id 对象存储 id
 	 * @return 是否安全
 	 */
 	private static boolean isSafePainterMediaId(String id) {
@@ -2509,9 +2638,27 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	}
 
 	/**
+	 * 把绘画媒体入参（可能是 Base64 写法）归一化成存储使用的十六进制键。
+	 * <p>
+	 * 只用于按扩展名推断 MIME 等本地判断；真正的读取仍然由对象存储自己解码，
+	 * 因此不是对象 id 的值原样返回。
+	 * </p>
+	 *
+	 * @param id 媒体 id
+	 * @return 十六进制存储键；识别不了时返回原值
+	 */
+	private static String storageKeyOf(String id) {
+		if (id == null) {
+			return null;
+		}
+		String key = ObjectId.toHexResolved(id);
+		return key == null ? id : key;
+	}
+
+	/**
 	 * 读取绘画媒体对象内容。
 	 *
-	 * @param id 对象存储键
+	 * @param id 对象存储键（两种 id 写法都可）
 	 * @return 文件字节，id 非法或对象不存在时返回 null
 	 */
 	private byte[] loadPainterMedia(String id) {
@@ -2544,13 +2691,21 @@ public class AIChatService implements ServiceClass, CommandHandler {
 			res.write(400, "invalid " + kind + " id");
 			return;
 		}
+		// 本地模型只回传了“对象存储 url + id”：按 id 访问时校验后直接 302 跳到对象存储
+		ObjectRedirects.Redirect redirect = ObjectRedirects.get().redirectOf(id);
+		if (redirect != null) {
+			res.setHeader(HttpHeaderNames.CACHE_CONTROL, "no-store");
+			res.redirect(redirect.url);
+			return;
+		}
 		byte[] data = loadPainterMedia(id);
 		if (data == null) {
 			res.write(404, kind + " not found");
 			return;
 		}
 		Map<String, String> headers = new LinkedHashMap<>();
-		headers.put(HttpHeaderNames.CONTENT_TYPE.toString(), LocalStorage.detectMimeType(data, id));
+		headers.put(HttpHeaderNames.CONTENT_TYPE.toString(),
+				LocalStorage.detectMimeType(data, storageKeyOf(id)));
 		headers.put(HttpHeaderNames.CACHE_CONTROL.toString(), "public,max-age=2592000");
 		headers.put(HttpHeaderNames.ACCEPT_RANGES.toString(), "bytes");
 		headers.put("X-Content-Type-Options", "nosniff");
@@ -2885,30 +3040,65 @@ public class AIChatService implements ServiceClass, CommandHandler {
 			try (ResultSet rs = ps.executeQuery()) {
 				if (rs.next() && rs.getString(1).equals(uid)) {
 					AISession state = uidsockets.get(cid);
+					if (state != null) {
+						return state;
+					}
 					String app = rs.getString(2);
 					ApplicationAttributes attr = apps.get(app);
-					if (state == null) {
-						if (attr == null) {
-							return null;
-						}
-						File data = new File(saveData, cid + ".json");
-						if (data.exists()) {
-							try {
-								state=loadSession(uid, cid,attr, data);
-							} catch (JsonSyntaxException | IOException e) {
-								getLogger().printStackTrace(e);
-								logger.info("AI " + cid + " Load Error");
-							}
-						} else
-							return null;
+					if (attr == null) {
+						return null;
 					}
-
-					return state;
+					File data = new File(saveData, cid + ".json");
+					if (!data.exists()) {
+						return null;
+					}
+					// 与 /chatsocket 共用同一把加载锁，避免两边同时各加载一个实例；
+					// 这里加载的是「临时会话」：不进活跃表，调用方用完自行决定是否关闭。
+					Object loadLock = sessionLoadLocks.computeIfAbsent(cid, key -> new Object());
+					synchronized (loadLock) {
+						state = uidsockets.get(cid);
+						if (state != null) {
+							return state;
+						}
+						try {
+							return loadSession(uid, cid, attr, data);
+						} catch (JsonSyntaxException | IOException e) {
+							getLogger().printStackTrace(e);
+							logger.info("AI " + cid + " Load Error");
+						}
+					}
 				}
 			}
 		}
 		return null;
 	}
+
+	/**
+	 * 关闭由 {@link #getOrLoadSession(String, String)} 临时加载、或由 {@link #createSession}
+	 * 新建后未进活跃表的会话。
+	 * <p>
+	 * 这类会话没有连接，也不会被延迟卸载机制回收；如果调用方用完不关，每调用一次导出/配置接口
+	 * 就会多留一个会话实例（命令执行器、历史容器、工具管理器）。活跃表里的会话（{@code uidsockets}
+	 * 里就是它）由延迟卸载负责关闭，这里跳过，避免把正在用的会话关掉。
+	 * </p>
+	 *
+	 * @param session 可能是 null、活跃会话或临时会话
+	 */
+	private void closeTemporarySession(AISession session) {
+		if (session == null || !(session instanceof ChatIdentity)) {
+			return;
+		}
+		String chatId = ((ChatIdentity) session).getChatId();
+		if (uidsockets.get(chatId) == session) {
+			return;
+		}
+		try {
+			session.close();
+		} catch (Throwable t) {
+			logger.printStackTrace(t);
+		}
+	}
+
 	/**
 	 * HTTP POST端点：导出指定对话的历史记录为UTF-8文本文件（带BOM头）。
 	 * 文件内容由AI应用提供的{@link AIApplication#constructBackLog(AISession)}生成。
@@ -2922,8 +3112,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	@Adapter
 	@HttpMethod("POST")
 	public ResultDTO export(@Query("uid") String uid, @Query("chatid") String cid) {
+		AISession state = null;
 		try {
-			AISession state = this.getOrLoadSession(cid, uid);
+			state = this.getOrLoadSession(cid, uid);
 			if(state!=null) {
 				ByteArrayOutputStream baos = new ByteArrayOutputStream();
 				try {
@@ -2948,6 +3139,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		} catch (SQLException e) {
 			getLogger().printStackTrace(e);
 			return new ResultDTO(500, "Internal Server Error");
+		} finally {
+			// 临时加载出来的会话用完即关，避免每导出一次就漏一个会话实例
+			closeTemporarySession(state);
 		}
 		return new ResultDTO(401, "Unauthorized");
 	}
@@ -2955,8 +3149,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	@Adapter
 	@HttpMethod("POST")
 	public ResultDTO exportMemory(@Query("uid") String uid, @Query("chatid") String cid) {
+		AISession state = null;
 		try {
-			AISession state = this.getOrLoadSession(cid, uid);
+			state = this.getOrLoadSession(cid, uid);
 			if(state!=null) {
 				String memory=state.getMemory();
 				if(memory==null) {
@@ -2990,6 +3185,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		} catch (SQLException e) {
 			getLogger().printStackTrace(e);
 			return new ResultDTO(500, "Internal Server Error");
+		} finally {
+			// 临时加载出来的会话用完即关，避免每导出一次就漏一个会话实例
+			closeTemporarySession(state);
 		}
 		return new ResultDTO(401, "Unauthorized");
 	}
@@ -3126,40 +3324,44 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		}
 		AISession state =null;
 		try {
-			state = this.getOrLoadSession(rcid, uid);
-		} catch (SQLException e) {
-			// TODO Auto-generated catch block
-			e.printStackTrace();
-		}
-		ApplicationAttributes attr=apps.get(app);
-		if(attr.paidOnly&&!this.hasAnyPaidTokenRemaining(uid)) {
-			return new ResultDTO(403,"补充配额不足，无法创建存档");
-		}
-		File data = new File(saveData, rcid + ".json");
-		if (state == null) {
 			try {
-				state=createSession(uid,rcid,attr,data,"");
-			} catch (IOException e) {
+				state = this.getOrLoadSession(rcid, uid);
+			} catch (SQLException e) {
+				// TODO Auto-generated catch block
 				e.printStackTrace();
-				return new ResultDTO(500,"加载失败");
 			}
-		}
-		if(state.onModifyAttempt()) {
-			try {
-				state.getExtra().put("charaset",obj.get("gameSetting").getAsString());
-				state.getExtra().put("rules",obj.get("coreRule").getAsString());
-				state.getExtra().put("limit",obj.get("contextLimit").getAsString());
-				state.getExtra().put("brief",obj.get("brief").getAsString());
-				state.flush();
-			}finally {
-				state.onModifyComplete();
+			ApplicationAttributes attr=apps.get(app);
+			if(attr.paidOnly&&!this.hasAnyPaidTokenRemaining(uid)) {
+				return new ResultDTO(403,"补充配额不足，无法创建存档");
 			}
-		
+			File data = new File(saveData, rcid + ".json");
+			if (state == null) {
+				try {
+					state=createSession(uid,rcid,attr,data,"");
+				} catch (IOException e) {
+					e.printStackTrace();
+					return new ResultDTO(500,"加载失败");
+				}
+			}
+			if(state.onModifyAttempt()) {
+				try {
+					state.getExtra().put("charaset",obj.get("gameSetting").getAsString());
+					state.getExtra().put("rules",obj.get("coreRule").getAsString());
+					state.getExtra().put("limit",obj.get("contextLimit").getAsString());
+					state.getExtra().put("brief",obj.get("brief").getAsString());
+					state.flush();
+				}finally {
+					state.onModifyComplete();
+				}
 			
-			return new ResultDTO(200,JsonBuilder.object().add("brief", state.getExtra().get("brief")).add("gameSetting", state.getExtra().get("charaset")).add("coreRule", state.getExtra().get("rules")).add("contextLimit",Integer.parseInt(state.getExtra().get("limit"))).add("url", "custom?chatid="+rcid).add("chatid",rcid).end());		
+				
+				return new ResultDTO(200,JsonBuilder.object().add("brief", state.getExtra().get("brief")).add("gameSetting", state.getExtra().get("charaset")).add("coreRule", state.getExtra().get("rules")).add("contextLimit",Integer.parseInt(state.getExtra().get("limit"))).add("url", "custom?chatid="+rcid).add("chatid",rcid).end());		
+			}
+			return new ResultDTO(400,"该对话正在生成中，禁止修改");
+		} finally {
+			// 临时加载/新建的会话用完即关；活跃表里的会话由延迟卸载机制负责
+			closeTemporarySession(state);
 		}
-		return new ResultDTO(400,"该对话正在生成中，禁止修改");
-	
 	}
 	/**
 	 * WebSocket端点：建立与前端对话页面的WebSocket连接。
@@ -3203,46 +3405,554 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		} catch (SQLException e) {
 			getLogger().printStackTrace(e);
 		}
-		AISession state = uidsockets.get(cid);
-		if (state == null) {
-			ApplicationAttributes attr = apps.get(app);
-			if (attr == null) {
-				res.write(400, "App does not exist");
-				return;
-			}
-			File data = new File(saveData, cid + ".json");
-			if (data.exists())
-				try {
-					state = loadSession(uid, cid, attr, data);
-					state.onLoad();
-					logger.info("AI " + cid + " Loaded");
-				} catch (JsonSyntaxException | IOException e) {
-					getLogger().printStackTrace(e);
-					logger.info("AI " + cid + " Load Error");
-				}
+		// 世界应用走专用端点：不允许再用聊天存档机制为它建会话
+		ApplicationAttributes appAttr = apps.get(app);
+		if (appAttr != null && appAttr.app instanceof AIWorldMain) {
+			res.write(400, "世界应用请通过 /aiworld 页面进入");
+			return;
+		}
+		AISession state;
+		// 同一个 chatid 的「查缓存→加载→放缓存」串行执行：避免并发握手各建一个会话实例
+		Object loadLock = sessionLoadLocks.computeIfAbsent(cid, key -> new Object());
+		synchronized (loadLock) {
+			state = uidsockets.get(cid);
 			if (state == null) {
-				try{
-					if (isCreate) {
-						state = createSession(uid, cid, attr, data,STATUS_NORMAL);
-						state.flush();
-						logger.info("AI " + cid + " Created");
-					}else {
-						state = loadSession(uid,cid,attr,data);
-						state.flush();
-						logger.info("AI " + cid + " Created");
-					}
-				}catch(IOException e) {
-					e.printStackTrace();
-					res.write(500,"加载失败");
+				ApplicationAttributes attr = apps.get(app);
+				if (attr == null) {
+					res.write(400, "App does not exist");
 					return;
 				}
-				
+				File data = new File(saveData, cid + ".json");
+				if (data.exists())
+					try {
+						state = loadSession(uid, cid, attr, data);
+						state.onLoad();
+						logger.info("AI " + cid + " Loaded");
+					} catch (JsonSyntaxException | IOException e) {
+						getLogger().printStackTrace(e);
+						logger.info("AI " + cid + " Load Error");
+					}
+				if (state == null) {
+					try{
+						if (isCreate) {
+							state = createSession(uid, cid, attr, data,STATUS_NORMAL);
+							state.flush();
+							logger.info("AI " + cid + " Created");
+						}else {
+							state = loadSession(uid,cid,attr,data);
+							state.flush();
+							logger.info("AI " + cid + " Created");
+						}
+					}catch(IOException e) {
+						e.printStackTrace();
+						res.write(500,"加载失败");
+						return;
+					}
+					
+				}
+				uidsockets.put(cid, state);
 			}
 		}
-		uidsockets.put(cid, state);
 		
 		res.suscribeWebsocketEvents((WebsocketEvents) state);
 	}
+
+	// ==================== 世界应用专用端点 ====================
+	// 世界应用（AIWorldMain）不再走 chatid / chats 表 / saveData/<chatid>.json：
+	// 会话 id 为 world:<appId>:<uid>:<slot>，世界、快照、会话都在各自的存档槽目录里。
+	// 主界面/读档/游戏都在同一个页面（/aiworld）里切换视图；
+	// 主界面与读档界面只读磁盘清单，不创建会话，只有进入游戏（/worldsocket）才建立会话。
+
+	/**
+	 * 接口传入的存档槽：空串表示默认槽；非法值返回 {@code null}，调用方必须拒绝。
+	 * <p>
+	 * 拒绝的包括路径字符、超长名和内部保留名（{@code snapshots}/{@code slots}），
+	 * 保证撤回用的回合快照不会被当成存档读取。
+	 * </p>
+	 *
+	 * @param slot 原始参数
+	 * @return 规范化槽名；非法时返回 null
+	 */
+	private static String requestedSlot(String slot) {
+		if (slot == null || slot.trim().isEmpty()) {
+			return AIWorldMain.DEFAULT_SLOT;
+		}
+		return AIWorldMain.isValidSlot(slot) ? AIWorldMain.normalizeSlot(slot) : null;
+	}
+
+	/**
+	 * 世界存档列表 + 主界面配置（只读磁盘，不创建会话）。
+	 * <p>
+	 * 返回 {@code menu}（{@code meta.json} 的 {@code menu} 字段，背景/图层等）与
+	 * 该用户全部存档槽的摘要，供主界面与读档界面渲染。
+	 * </p>
+	 *
+	 * @param app 应用目录名
+	 * @param uid 用户 ID
+	 * @return 世界应用信息与存档列表
+	 */
+	@HttpPath("/world/saves")
+	@Adapter
+	@HttpMethod("GET")
+	public ResultDTO worldSaves(@Query("app") String app, @Query("uid") String uid) {
+		ApplicationAttributes attr = apps.get(app);
+		if (attr == null || !(attr.app instanceof AIWorldMain)) {
+			return new ResultDTO(400, "应用不存在");
+		}
+		AIWorldMain world = (AIWorldMain) attr.app;
+		// 兼容旧版单存档：根目录有存档文件的先整理成新格式的存档槽（列表前执行）
+		migrateLegacyWorldSave(world, app, uid);
+		// 列表只查 SQLite 缓存；不在菜单/读档操作里载入任何存档 JSON
+		List<JsonObject> saves = worldSaveCache == null ? new ArrayList<>() : worldSaveCache.list(app, uid);
+		JsonArray savesJson = new JsonArray();
+		for (JsonObject save : saves) {
+			savesJson.add(save);
+		}
+		return new ResultDTO(200, JsonBuilder.object()
+				.add("app", app)
+				.add("name", attr.getName())
+				.add("menu", readWorldMenuMeta(app))
+				.add("maxSaves", AIWorldMain.MAX_SAVES)
+				.add("saves", savesJson)
+				.end());
+	}
+
+	/**
+	 * 旧版单存档迁移（读档列表 / 进入默认槽 / 删除默认槽前触发）：
+	 * 把用户根目录的旧存档整理进 {@code slots/default/}（默认槽已被占用时改用空闲的
+	 * {@code slots/legacy} 槽位），并把旧聊天记录复制成该槽的 {@code session.json}。
+	 * <p>
+	 * 迁移只搬用户根目录下的旧文件，新格式存档都在 {@code slots/} 下，
+	 * 因此不会影响任何正在运行的会话，可以每次列表都尝试一次。
+	 * </p>
+	 */
+	private void migrateLegacyWorldSave(AIWorldMain world, String app, String uid) {
+		String slot = null;
+		try {
+			slot = world.migrateLegacySave(uid);
+		} catch (Throwable t) {
+			logger.printStackTrace(t);
+		}
+		// 旧聊天记录迁到刚整理的槽；已经迁移过世界存档的默认槽/legacy 槽也补一次
+		if (slot != null) {
+			migrateLegacyChat(world, app, uid, slot);
+		}
+		migrateLegacyChat(world, app, uid, AIWorldMain.DEFAULT_SLOT);
+		migrateLegacyChat(world, app, uid, "legacy");
+	}
+
+	/**
+	 * 旧版聊天记录迁移：世界应用以前的玩家对话存在 {@code save/saveData/<chatid>.json}，
+	 * 复制成该存档槽的 {@code session.json}。
+	 * <p>只在槽里还没有会话存档、且槽里已经有世界存档（说明这局开过场）时执行，
+	 * 避免把旧记录塞进一个还没开始的新槽；已经有会话存档时绝不覆盖。</p>
+	 */
+	private void migrateLegacyChat(AIWorldMain world, String app, String uid, String slot) {
+		File session = world.sessionFile(uid, slot);
+		if (session.isFile()) {
+			return;
+		}
+		if (!new File(world.worldSlotDir(uid, slot), "save.json").isFile()) {
+			return;
+		}
+		String chatId = findLatestLegacyWorldChat(app, uid);
+		if (chatId == null) {
+			return;
+		}
+		File source = new File(saveData, chatId + ".json");
+		if (!source.isFile()) {
+			return;
+		}
+		try {
+			File dir = session.getParentFile();
+			if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
+				return;
+			}
+			Files.copy(source.toPath(), session.toPath(), StandardCopyOption.REPLACE_EXISTING);
+			logger.info("世界旧聊天记录已迁移：" + source.getPath() + " -> " + session.getPath());
+		} catch (Throwable t) {
+			logger.printStackTrace(t);
+		}
+	}
+
+	/** 该用户在世界应用下最近的一条旧聊天 id；没有则返回 null。 */
+	private String findLatestLegacyWorldChat(String app, String uid) {
+		try (PreparedStatement ps = database.prepareStatement(
+				"SELECT chatid FROM chats WHERE uid = ? AND app = ? AND status != ? ORDER BY time DESC LIMIT 1")) {
+			ps.setString(1, uid);
+			ps.setString(2, app);
+			ps.setString(3, STATUS_REMOVED);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (rs.next()) {
+					return rs.getString(1);
+				}
+			}
+		} catch (SQLException e) {
+			logger.printStackTrace(e);
+		}
+		return null;
+	}
+
+	/**
+	 * 新建一个空存档槽。
+	 * <p>只生成槽位 id，不创建会话也不创建世界；进入游戏、第一次连上 {@code /worldsocket} 时才创建。
+	 * 每个用户最多 {@link AIWorldMain#MAX_SAVES} 个存档，达到上限时返回 {@code code=save_limit}。</p>
+	 *
+	 * @param app 应用目录名
+	 * @param uid 用户 ID
+	 * @return 新槽位 id
+	 */
+	@HttpPath("/world/new")
+	@Adapter
+	@HttpMethod("POST")
+	public ResultDTO worldNew(@Query("app") String app, @Query("uid") String uid) {
+		ApplicationAttributes attr = apps.get(app);
+		if (attr == null || !(attr.app instanceof AIWorldMain)) {
+			return new ResultDTO(400, "应用不存在");
+		}
+		AIWorldMain world = (AIWorldMain) attr.app;
+		// 先整理旧版单存档，避免“旧存档没算进数量”导致能多建一个
+		migrateLegacyWorldSave(world, app, uid);
+		if (countWorldSaves(world, uid) >= AIWorldMain.MAX_SAVES) {
+			return new ResultDTO(400, JsonBuilder.object()
+					.add("code", "save_limit")
+					.add("error", "存档数量已达上限（" + AIWorldMain.MAX_SAVES + "），请先删除一个存档")
+					.end());
+		}
+		File slotsDir = new File(world.worldUserDir(uid), "slots");
+		if (!slotsDir.isDirectory() && !slotsDir.mkdirs()) {
+			return new ResultDTO(500, "创建存档目录失败");
+		}
+		String slot = Long.toString(System.currentTimeMillis(), 36);
+		for (int i = 0; i < 100 && new File(slotsDir, slot).exists(); i++) {
+			slot = Long.toString(System.currentTimeMillis() + i + 1, 36);
+		}
+		return new ResultDTO(200, JsonBuilder.object().add("slot", slot).end());
+	}
+
+	/** 统计该用户当前有多少个可读档的存档槽（含默认槽）。 */
+	private int countWorldSaves(AIWorldMain world, String uid) {
+		int count = 0;
+		if (worldSlotHasSave(world.worldSlotDir(uid, AIWorldMain.DEFAULT_SLOT))) {
+			count++;
+		}
+		File[] dirs = new File(world.worldUserDir(uid), "slots").listFiles();
+		if (dirs != null) {
+			for (File dir : dirs) {
+				if (dir == null || !dir.isDirectory() || !AIWorldMain.isValidSlot(dir.getName())
+						|| AIWorldMain.DEFAULT_SLOT.equals(dir.getName())) {
+					continue;
+				}
+				if (worldSlotHasSave(dir)) {
+					count++;
+				}
+			}
+		}
+		return count;
+	}
+
+	/** 存档槽里是否有可读档的数据。 */
+	private static boolean worldSlotHasSave(File dir) {
+		return new File(dir, "save.json").isFile() || new File(dir, "session.json").isFile();
+	}
+
+	/**
+	 * 重命名存档：更新该槽的 {@code save.json} 与列表缓存。
+	 * <p>传空名称表示恢复用玩家名显示；名称最长 30 字。</p>
+	 *
+	 * @param app  应用目录名
+	 * @param uid  用户 ID
+	 * @param slot 存档槽
+	 * @param name 新名称
+	 * @return 重命名结果
+	 */
+	@HttpPath("/world/rename")
+	@Adapter
+	@HttpMethod("POST")
+	public ResultDTO worldRename(@Query("app") String app, @Query("uid") String uid,
+			@Query("slot") String slot, @Query("name") String name) {
+		ApplicationAttributes attr = apps.get(app);
+		if (attr == null || !(attr.app instanceof AIWorldMain)) {
+			return new ResultDTO(400, "应用不存在");
+		}
+		if (!AIWorldMain.isValidSlot(slot)) {
+			return new ResultDTO(400, "存档槽不合法");
+		}
+		AIWorldMain world = (AIWorldMain) attr.app;
+		try {
+			world.renameSave(uid, slot, name);
+			String title = name == null ? "" : name.trim();
+			if (title.length() > 30) {
+				title = title.substring(0, 30);
+			}
+			return new ResultDTO(200, JsonBuilder.object().add("title", title).end());
+		} catch (IOException e) {
+			logger.printStackTrace(e);
+			return new ResultDTO(500, "重命名失败");
+		}
+	}
+
+	/**
+	 * 删除一个存档槽：先关闭该槽的活动会话，再删除槽目录。
+	 * <p>默认槽是用户根目录，只删除存档文件，保留其下的 {@code slots/}。</p>
+	 *
+	 * @param app  应用目录名
+	 * @param uid  用户 ID
+	 * @param slot 存档槽
+	 * @return 删除结果
+	 */
+	@HttpPath("/world/delete")
+	@Adapter
+	@HttpMethod("POST")
+	public ResultDTO worldDelete(@Query("app") String app, @Query("uid") String uid, @Query("slot") String slot) {
+		ApplicationAttributes attr = apps.get(app);
+		if (attr == null || !(attr.app instanceof AIWorldMain)) {
+			return new ResultDTO(400, "应用不存在");
+		}
+		if (!AIWorldMain.isValidSlot(slot)) {
+			return new ResultDTO(400, "存档槽不合法");
+		}
+		AIWorldMain world = (AIWorldMain) attr.app;
+		String sid = world.sessionId(app, uid, slot);
+		// 删除旧版默认槽前先迁移，保证删到的是真正的存档文件
+		if (AIWorldMain.DEFAULT_SLOT.equals(slot)) {
+			migrateLegacyWorldSave(world, app, uid);
+		}
+		cancelRelease(sid);
+		AISession active = uidsockets.remove(sid);
+		if (active != null) {
+			// 强制结束：连接要先断开，否则另一个页面会一直连着一个已关闭的会话
+			if (active instanceof WebSocketAISession) {
+				((WebSocketAISession) active).closeConnections();
+			}
+			try {
+				active.close();
+			} catch (Throwable t) {
+				logger.printStackTrace(t);
+			}
+		}
+		deleteWorldSlot(world.worldSlotDir(uid, slot));
+		if (worldSaveCache != null) {
+			worldSaveCache.delete(app, uid, AIWorldMain.normalizeSlot(slot));
+		}
+		return new ResultDTO(200, JsonBuilder.object().add("deleted", true).end());
+	}
+
+	/**
+	 * WebSocket端点：世界模型专用连接。
+	 * <p>
+	 * 只按 {@code app + userId + slot} 建连：不创建 {@code chats}/{@code chatdata} 记录，
+	 * 也不读写 {@code save/saveData/<chatid>.json}。会话存档位于该存档槽目录下的
+	 * {@code session.json}；{@code slot} 省略时使用默认槽（旧版单存档目录）。
+	 * </p>
+	 *
+	 * @param req 请求对象
+	 * @param res 响应对象
+	 */
+	@HttpPath("/worldsocket")
+	public void worldSocket(Request req, Response res) {
+		String app = req.getQuery().get("app");
+		String uid = req.getQuery().get("userId");
+		String slot = requestedSlot(req.getQuery().get("slot"));
+		if (slot == null) {
+			res.write(400, "存档槽不合法");
+			return;
+		}
+		ApplicationAttributes attr = apps.get(app);
+		if (attr == null || !(attr.app instanceof AIWorldMain)) {
+			res.write(400, "World app does not exist");
+			return;
+		}
+		AIWorldMain world = (AIWorldMain) attr.app;
+		String sid = world.sessionId(app, uid, slot);
+		// 与聊天会话共用加载锁语义：同一个世界会话只加载一次
+		Object loadLock = sessionLoadLocks.computeIfAbsent(sid, key -> new Object());
+		AISession state;
+		synchronized (loadLock) {
+			state = uidsockets.get(sid);
+			if (state == null) {
+				// 旧版单存档：进入默认槽前先把它整理成 slots/default（此时肯定没有活动会话）
+				if (AIWorldMain.DEFAULT_SLOT.equals(slot)) {
+					migrateLegacyWorldSave(world, app, uid);
+				}
+				File data = world.sessionFile(uid, slot);
+				boolean existed = data.isFile();
+				try {
+					state = loadWorldSession(uid, sid, attr, data, slot);
+					// 已有存档才走 onLoad；全新槽位由 onOpen 的 provideInitial 负责开场，避免重复弹命名
+					if (existed) {
+						state.onLoad();
+					}
+					logger.info("AI " + sid + " Loaded");
+				} catch (JsonSyntaxException | IOException e) {
+					getLogger().printStackTrace(e);
+					res.write(500, "加载失败");
+					return;
+				}
+				uidsockets.put(sid, state);
+			}
+		}
+		res.suscribeWebsocketEvents((WebsocketEvents) state);
+	}
+
+	/**
+	 * 世界会话状态：给页面提供显示名，并告诉它该槽是否已有会话存档。
+	 *
+	 * @param app  应用目录名
+	 * @param uid  用户 ID
+	 * @param slot 存档槽
+	 * @return 世界应用信息
+	 */
+	@HttpPath("/worldstatus")
+	@Adapter
+	@HttpMethod("GET")
+	public ResultDTO worldStatus(@Query("app") String app, @Query("uid") String uid, @Query("slot") String slot) {
+		ApplicationAttributes attr = apps.get(app);
+		if (attr == null || !(attr.app instanceof AIWorldMain)) {
+			return new ResultDTO(400, "应用不存在");
+		}
+		String resolvedSlot = requestedSlot(slot);
+		if (resolvedSlot == null) {
+			return new ResultDTO(400, "存档槽不合法");
+		}
+		AIWorldMain world = (AIWorldMain) attr.app;
+		return new ResultDTO(200, JsonBuilder.object()
+				.add("app", app)
+				.add("name", attr.getName())
+				.add("slot", resolvedSlot)
+				.add("hasSave", world.sessionFile(uid, resolvedSlot).isFile())
+				.end());
+	}
+
+	/**
+	 * 世界会话的历史导出（不依赖 chatid）。
+	 *
+	 * @param uid  用户 ID
+	 * @param app  应用目录名
+	 * @param slot 存档槽
+	 * @return UTF-8 文本文件
+	 */
+	@HttpPath("/world/export")
+	@Adapter
+	@HttpMethod("POST")
+	public ResultDTO worldExport(@Query("uid") String uid, @Query("app") String app, @Query("slot") String slot) {
+		String resolvedSlot = requestedSlot(slot);
+		if (resolvedSlot == null) {
+			return new ResultDTO(400, "存档槽不合法");
+		}
+		AISession state = null;
+		try {
+			state = getOrLoadWorldSession(app, uid, resolvedSlot);
+			if (state != null) {
+				ByteArrayOutputStream baos = new ByteArrayOutputStream();
+				try {
+					baos.write(0xEF);
+					baos.write(0xBB);
+					baos.write(0xBF); // UTF-8 BOM
+					baos.write(state.constructBackLog().getBytes(StandardCharsets.UTF_8));
+				} catch (IOException e) {
+					getLogger().printStackTrace(e);
+					return new ResultDTO(500, "内部服务器错误");
+				}
+				ResultDTO res = new ResultDTO(200, baos.toByteArray());
+				res.addHeader(HttpHeaderNames.CONTENT_DISPOSITION,
+						"attachment; filename=\"" + new String(("故事导出-" + state.getBrief() + ".txt")
+								.getBytes(StandardCharsets.UTF_8), StandardCharsets.ISO_8859_1) + "\"");
+				res.addHeader(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=utf-8");
+				res.addHeader(HttpHeaderNames.CACHE_CONTROL, "private, no-store, no-cache, must-revalidate");
+				res.addHeader(HttpHeaderNames.PRAGMA, "no-cache");
+				res.addHeader(HttpHeaderNames.EXPIRES, "0");
+				return res;
+			}
+		} catch (IOException e) {
+			getLogger().printStackTrace(e);
+			return new ResultDTO(500, "Internal Server Error");
+		} finally {
+			closeTemporarySession(state);
+		}
+		return new ResultDTO(401, "Unauthorized");
+	}
+
+	/** 世界专用会话：不存在就加载一份（不放进活跃表，调用方负责关闭）。 */
+	private AISession getOrLoadWorldSession(String app, String uid, String slot) throws IOException {
+		ApplicationAttributes attr = apps.get(app);
+		if (attr == null || !(attr.app instanceof AIWorldMain)) {
+			return null;
+		}
+		AIWorldMain world = (AIWorldMain) attr.app;
+		String sid = world.sessionId(app, uid, slot);
+		AISession state = uidsockets.get(sid);
+		if (state != null) {
+			return state;
+		}
+		Object loadLock = sessionLoadLocks.computeIfAbsent(sid, key -> new Object());
+		synchronized (loadLock) {
+			state = uidsockets.get(sid);
+			if (state != null) {
+				return state;
+			}
+			return loadWorldSession(uid, sid, attr, world.sessionFile(uid, slot), slot);
+		}
+	}
+
+	/** 构造世界专用会话（{@link WorldSession}），存档读写对应的存档槽目录。 */
+	private AISession loadWorldSession(String uid, String sid, ApplicationAttributes attr, File data, String slot)
+			throws IOException {
+		AISession session = new WorldSession(this, uid, sid, attr.app, attr, data,
+				AIApplication.saveDataFromJson(data));
+		// 世界应用通过会话 extra 里的 worldSlot 决定读写哪个存档槽
+		session.getExtra().put("worldSlot", AIWorldMain.normalizeSlot(slot));
+		return session;
+	}
+
+	/** 读取应用 {@code meta.json} 里的 {@code menu} 配置（主界面背景/图层等），失败返回空对象。 */
+	private JsonObject readWorldMenuMeta(String app) {
+		File metaFile = new File(new File(parent, "apps"), app + "/meta.json");
+		if (!metaFile.isFile()) {
+			return new JsonObject();
+		}
+		try {
+			JsonObject meta = JsonParser.parseString(FileUtil.readString(metaFile)).getAsJsonObject();
+			JsonElement menu = meta.get("menu");
+			return menu != null && menu.isJsonObject() ? menu.getAsJsonObject() : new JsonObject();
+		} catch (Throwable t) {
+			getLogger().printStackTrace(t);
+			return new JsonObject();
+		}
+	}
+
+	/** 删除一个存档槽目录（默认槽现在也是 slots/default，不再需要特殊保留逻辑）。 */
+	private void deleteWorldSlot(File dir) {
+		if (dir == null || !dir.isDirectory()) {
+			return;
+		}
+		File[] files = dir.listFiles();
+		if (files == null) {
+			return;
+		}
+		for (File file : files) {
+			deleteRecursively(file);
+		}
+	}
+
+	/** 递归删除文件/目录。 */
+	private void deleteRecursively(File file) {
+		if (file == null) {
+			return;
+		}
+		if (file.isDirectory()) {
+			File[] children = file.listFiles();
+			if (children != null) {
+				for (File child : children) {
+					deleteRecursively(child);
+				}
+			}
+		}
+		if (!file.delete()) {
+			logger.warning("删除存档文件失败：" + file);
+		}
+	}
+
 	/**
 	 * 根据用户 ID、对话 ID 修改备注。
 	 * 若对应的 chats 记录存在且未被移除，且 chatdata 中已有记录则更新，否则插入新记录。
@@ -3494,19 +4204,80 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	}
 
 	/**
-	 * 释放指定的WebSocket会话，从活跃会话映射中移除。 当WebSocket连接关闭时调用。
+	 * 请求卸载会话：引用（连接/生成/后台任务）归零后开始计时。
+	 * <p>
+	 * 延迟卸载的语义：
+	 * </p>
+	 * <ul>
+	 *   <li>引用归零时排一个 {@link #SESSION_RELEASE_DELAY_MS} 的计时器，同一个会话只保留一个；</li>
+	 *   <li>计时期间引用恢复（例如刷新后重连）由 {@link #cancelRelease(String)} 取消计时，会话继续复用；</li>
+	 *   <li>计时到点后再复核一次引用，仍为 0 才真正关闭并从活跃会话表移除。</li>
+	 * </ul>
+	 * <p>
+	 * 延迟窗口内复用同一个会话对象，可以避免「断开→立刻卸载→重连又加载」的抖动，
+	 * 也保证朗读等后台任务能把迟到的帧补发给重连后的连接。
+	 * </p>
 	 *
-	 * @param painterSession 要释放的会话对象
+	 * @param session 要释放的会话对象
 	 */
-	public void markRelease(ChatIdentity painterSession) {
-		logger.info("AI " + painterSession.getChatId() + " UnLoaded");
+	public void markRelease(ChatIdentity session) {
+		if (session == null)
+			return;
+		if (SESSION_RELEASE_DELAY_MS <= 0L) {
+			// 配置为立即卸载：直接走复核+关闭
+			releaseNow(session);
+			return;
+		}
+		final String chatId = session.getChatId();
+		pendingReleases.compute(chatId, (id, running) -> {
+			// 已有计时器就不重置：引用归零的时间点才是计时起点
+			if (running != null && !running.isDone() && !running.isCancelled())
+				return running;
+			try {
+				return sessionReleaseTimer.schedule(() -> releaseIfStillIdle(session),
+						SESSION_RELEASE_DELAY_MS, TimeUnit.MILLISECONDS);
+			} catch (RejectedExecutionException ex) {
+				// 服务正在关闭：退化为立即卸载，避免会话残留
+				releaseNow(session);
+				return null;
+			}
+		});
+	}
+
+	/**
+	 * 取消待执行的卸载计时器（连接重新建立 / 会话被重新使用时调用）。
+	 *
+	 * @param chatId 对话ID
+	 */
+	public void cancelRelease(String chatId) {
+		if (chatId == null)
+			return;
+		ScheduledFuture<?> pending = pendingReleases.remove(chatId);
+		if (pending != null) {
+			pending.cancel(false);
+			logger.info("AI " + chatId + " 取消卸载（引用恢复）");
+		}
+	}
+
+	/** 计时到点：复核引用，仍然为空才卸载。 */
+	private void releaseIfStillIdle(ChatIdentity session) {
+		pendingReleases.remove(session.getChatId());
+		releaseNow(session);
+	}
+
+	/** 真正卸载：认领成功（仍无引用且未被卸载过）后关闭会话并从活跃会话表移除。 */
+	private void releaseNow(ChatIdentity session) {
+		if (!session.claimRelease())
+			return;
+		String chatId = session.getChatId();
+		// 只有表里还是同一个会话实例时才摘除；同一存档被新实例接管时不碰它
+		uidsockets.remove(chatId, session);
+		logger.info("AI " + chatId + " UnLoaded");
 		try {
-			painterSession.close();
+			session.close();
 		} catch (IOException e) {
 			e.printStackTrace();
 		}
-		uidsockets.remove(painterSession.getChatId());
-		
 	}
 
 	@Override

@@ -29,6 +29,7 @@ import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.state.Role;
 import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.utils.TextCounter;
 import com.khjxiaogu.aiwuxia.vision.JimengImageGenerator;
 import com.khjxiaogu.aiwuxia.vision.SeedanceVideoGenerator;
@@ -83,16 +84,22 @@ public class SeedreamMcp {
 					List<String> errors = new ArrayList<>();
 					try {
 						for (String refImg : refs) {
-							if (refImg.length() == 72) {
-								if (tos.exists(refImg.trim(), output == null ? null : output::addUsage)) {
-									links.add(tos.getPreferredUrl(refImg.trim(), output == null ? null : output::addUsage));
-								} else {
-									errors.add("参考图" + refImg.trim() + "已清理或不存在；");
-								}
+							String refId = refImg.trim();
+							if (refId.isEmpty()) {
+								continue;
 							}
-							String link = refImages.get(refImg.trim());
+							// 两种引用互斥：对象存储图片 id（两种写法都接受）或内置参考图名字
+							if (ObjectId.isId(refId)) {
+								if (tos.exists(refId, output == null ? null : output::addUsage)) {
+									links.add(tos.getPreferredUrl(refId, output == null ? null : output::addUsage));
+								} else {
+									errors.add("参考图" + refId + "已清理或不存在；");
+								}
+								continue;
+							}
+							String link = refImages.get(refId);
 							if (link == null) {
-								errors.add("参考图" + refImg.trim() + "不存在；");
+								errors.add("参考图" + refId + "不存在；");
 							} else
 								links.add(link);
 
@@ -112,8 +119,10 @@ public class SeedreamMcp {
 					CompletableFuture<String> cf = jig.generateImage(links, jo.get("prompt").getAsString())
 							.thenApply(t -> {
 								try {
+									// 结果文本给模型看，用短 id；内部附件/历史仍是完整 id
 									return "图片生成成功，图片id："
-											+ tos.uploadIfNotExists(t, output == null ? null : output::addUsage);
+											+ ObjectId.shortId(tos.uploadIfNotExists(t,
+													output == null ? null : output::addUsage));
 								} catch (IOException e) {
 									e.printStackTrace();
 									throw new RuntimeException(e);
@@ -162,12 +171,12 @@ public class SeedreamMcp {
 	 * 创建即梦视频生成工具。
 	 * <p>
 	 * 视频生成接入即梦 Seedance 2.5（火山方舟 Ark API），工具名保持 {@code jimeng_video}
-	 * 以兼容既有提示词与配置。工具接收用户的想法，可选接收非内置的72位图片id；视频脚本交给一个带工具的脚本 agent 产出：
+	 * 以兼容既有提示词与配置。工具接收用户的想法，可选接收非内置的对象存储图片id；视频脚本交给一个带工具的脚本 agent 产出：
 	 * </p>
 	 * <ul>
 	 *   <li>系统提示词取 {@code config/jimeng-video.txt}（即梦视频提示词），末尾追加内置参考图清单；</li>
-	 *   <li>调用者传入的72位图片id先被直接附加，占据图1开始的编号；</li>
-	 *   <li>脚本 agent 从清单里自行挑选内置参考图，用附加参考图工具（内置名字或72位图片id）继续往后附加，
+	 *   <li>调用者传入的对象存储图片id先被直接附加，占据图1开始的编号；</li>
+	 *   <li>脚本 agent 从清单里自行挑选内置参考图，用附加参考图工具（内置名字或图片id）继续往后附加，
 	 *       工具返回参考图编号或错误；内置参考图不需要调用者指定；</li>
 	 *   <li>脚本 agent 还可以用图片识别工具查看图片id对应的图片；</li>
 	 *   <li>脚本 agent 还拿到停止生成开关 {@value #REJECT_TOOL_NAME}：发现用户输入有问题时调用它并写清问题原因，
@@ -230,7 +239,7 @@ public class SeedreamMcp {
 		final int fallbackDuration = Math.max(4, Math.min(15, defaultDuration > 0 ? defaultDuration : 10));
 		String system = buildVideoSystemPrompt(systemPrompt, refImages);
 		return new ToolData.Builder("jimeng_video",
-				"使用即梦 Seedance 2.5 生成视频发送。工具会把视频想法交给视频脚本 agent，由它自行挑选并附加内置参考图、写即梦视频脚本并据此生成视频；调用者只需给想法，最多再补充非内置的72位图片id参考图，并可指定 4-15 秒的视频时长。如果脚本 agent 发现想法本身存在严重问题（违法违规、涉及真实人物隐私、需求自相矛盾等），工具会停止生成并直接返回问题原因，此时请把原因转告用户，不要原样重试。")
+				"使用即梦 Seedance 2.5 生成视频发送。工具会把视频想法交给视频脚本 agent，由它自行挑选并附加内置参考图、写即梦视频脚本并据此生成视频；调用者只需给想法，最多再补充非内置的对象存储图片id参考图，并可指定 4-15 秒的视频时长。如果脚本 agent 发现想法本身存在严重问题（违法违规、涉及真实人物隐私、需求自相矛盾等），工具会停止生成并直接返回问题原因，此时请把原因转告用户，不要原样重试。")
 				.putParam("prompt", "用简略清晰的语言描述整个视频的内容梗概，无需详细描述动作场景和角色特征，也不要写参考图。", "视频想法")
 				.putUrlParam("reference", "参考图（非内置参考图，多张用英文逗号分隔）", "参考图")
 				.putParam("duration", "可选：视频时长（秒），4-15 的整数，默认 " + fallbackDuration
@@ -266,7 +275,7 @@ public class SeedreamMcp {
 						for (String refImg : externalRefs.split(",")) {
 							String id = refImg.trim();
 							if (!id.isEmpty())
-								user.append("- @图片").append(++index).append(" 图片id：").append(id).append("\n");
+								user.append("- @图片").append(++index).append(" 图片id：").append(ObjectId.shortId(id)).append("\n");
 						}
 					}
 					if (!refImages.isEmpty())
@@ -310,9 +319,10 @@ public class SeedreamMcp {
 	}
 
 	/**
-	 * 解析调用者传入的外部参考图（72位图片id），按顺序加进本次请求的参考图列表。
+	 * 解析调用者传入的外部参考图（对象存储图片 id），按顺序加进本次请求的参考图列表。
 	 * <p>
-	 * 内置参考图不由调用者指定，出现非72位的内容直接返回参数错误。
+	 * 内置参考图不由调用者指定，出现无法识别的内容直接返回参数错误。图片 id 接受：
+	 * 对象存储 id（短 id 或完整 id）。
 	 * </p>
 	 *
 	 * @param raw    调用者传入的参考图参数，可为 null
@@ -328,8 +338,8 @@ public class SeedreamMcp {
 			String id = refImg.trim();
 			if (id.isEmpty())
 				continue;
-			if (id.length() != 72)
-				return "参数错误：外部参考图只接受72位图片id（内置参考图由脚本 agent 自行选用），无法识别：" + id;
+			if (!ObjectId.isId(id))
+				return "参数错误：外部参考图只接受对象存储图片 id（内置参考图由脚本 agent 自行选用），无法识别：" + id;
 			if (links.size() >= MAX_VIDEO_REFERENCE_IMAGES)
 				return "参数错误：外部参考图超过上限" + MAX_VIDEO_REFERENCE_IMAGES + "张。";
 			try {
@@ -382,8 +392,8 @@ public class SeedreamMcp {
 	/**
 	 * 创建附加参考图工具。
 	 * <p>
-	 * 工具把一张图片（72位图片id或内置参考图名字）解析成链接加进本次视频请求的参考图列表，
-	 * 返回从 1 开始的参考图编号，失败时返回原因。
+	 * 工具把一张图片（对象存储图片 id 或内置参考图名字）解析成链接加进本次视频请求的参考图列表，
+	 * 返回从 1 开始的参考图编号，失败时返回原因。图片 id 接受对象存储 id。
 	 * </p>
 	 *
 	 * @param refImages 内置参考图
@@ -405,8 +415,9 @@ public class SeedreamMcp {
 					String link = refImages.get(name);
 					System.out.println(readDescription(data));
 					if (link == null) {
-						if (name.length() != 72)
-							return "参数错误：参考图“" + name + "”不是内置参考图，也不是72位图片id。";
+						if (!ObjectId.isId(name))
+							return "参数错误：参考图“" + name + "”不是内置参考图，也不是对象存储图片 id"
+									+ "。";
 						try {
 							if (!tos.exists(name, output == null ? null : output::addUsage))
 								return "参考图" + name + "已清理或不存在。";

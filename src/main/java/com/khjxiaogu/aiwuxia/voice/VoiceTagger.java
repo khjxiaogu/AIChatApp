@@ -44,23 +44,38 @@ public class VoiceTagger {
 		emotions.add("厌恶");
 	}
 	public CompletableFuture<JsonArray> extractTalkContent(String role,String text,Consumer<UsageIntf<?>> state) {
-		return extractTalkContent(role, text, null, state);
+		return extractTalkContent(role, text, null, null, state);
 	}
 
 	/**
-	 * 分句 + 情感标注，可携带一段朗读风格提示。
+	 * 分句 + 情感标注，可携带一段朗读指导。
+	 *
+	 * @param role      第一人称说话人，可为 null
+	 * @param text      要朗读的话语
+	 * @param guidance  朗读指导，可为 null 或空白
+	 * @param state     用量接收方
+	 * @return 带情感标注的分段数组
+	 */
+	public CompletableFuture<JsonArray> extractTalkContent(String role,String text,String guidance,Consumer<UsageIntf<?>> state) {
+		return extractTalkContent(role, text, null, guidance, state);
+	}
+
+	/**
+	 * 分句 + 情感标注，可携带上下文与朗读指导。
 	 * <p>
-	 * 风格提示来自 OpenAI 兼容接口的 {@code instructions}：它只参与“选择情感与语气”的推理，
+	 * 上下文（前情、场景、对话背景）与朗读指导（语气、表演风格）都只参与“选择情感与语气”的推理，
 	 * 不改变要朗读的文本；输出仍然会被校验为固定情感集合，避免自由文本影响标注结构。
+	 * 两者都拼在 {@code **待处理角色话语**} 标记之前，标注模型只提取该标记之后的内容。
 	 * </p>
 	 *
 	 * @param role      第一人称说话人，可为 null
 	 * @param text      要朗读的话语
-	 * @param styleHint 朗读风格提示，可为 null 或空白
+	 * @param context   上下文，可为 null 或空白
+	 * @param guidance  朗读指导，可为 null 或空白
 	 * @param state     用量接收方
 	 * @return 带情感标注的分段数组
 	 */
-	public CompletableFuture<JsonArray> extractTalkContent(String role,String text,String styleHint,Consumer<UsageIntf<?>> state) {
+	public CompletableFuture<JsonArray> extractTalkContent(String role,String text,String context,String guidance,Consumer<UsageIntf<?>> state) {
 		//Iterator<HistoryItem> revit=hist.reverseIterator();
 		String lastText=text;
 		//ArrayList<String> foreWords=new ArrayList<>();
@@ -89,8 +104,10 @@ public class VoiceTagger {
 			prompt.append(s);*/
 		if(role!=null)
 			prompt.append("**第一人称说话人**\n").append(role).append("\n");
-		if(styleHint!=null&&!styleHint.trim().isEmpty())
-			prompt.append("**朗读风格要求（仅用于选择情感与语气，不得改变朗读内容）**\n").append(styleHint.trim())
+		if(context!=null&&!context.trim().isEmpty())
+			prompt.append("**上下文**\n").append(context.trim()).append("\n");
+		if(guidance!=null&&!guidance.trim().isEmpty())
+			prompt.append("**朗读风格要求（仅用于选择情感与语气，不得改变朗读内容）**\n").append(guidance.trim())
 					.append("\n");
 		prompt.append("**待处理角色话语**\n");
 		prompt.append(lastText);

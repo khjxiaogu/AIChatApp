@@ -3,7 +3,6 @@ package com.khjxiaogu.aiwuxia.utils;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
@@ -13,15 +12,20 @@ import java.util.regex.Pattern;
  * 例如 {@code fca846c4...0018044a}。服务端对象存储、语音 id 与本地模型部署侧的磁盘缓存
  * 都用同一套键，因此“服务端对象 id”可以直接当作“部署侧缓存键”使用。
  * </p>
+ * <p>
+ * 对象 id 对外还可能是短 id 或完整的 Base64 写法（见 {@link ObjectId}），本类只负责把各种
+ * 写法都归一化成磁盘缓存使用的内容哈希键。
+ * </p>
  */
 public final class ContentHash {
 
 	/** 键长度：64 位摘要 + 8 位长度。 */
 	public static final int KEY_LENGTH = 72;
 
-	/** 完整的键：72 位小写十六进制，可带媒体扩展名（不含 {@code .caption} 这类附属文件后缀）。 */
-	private static final Pattern KEY_PATTERN = Pattern.compile(
-			"[0-9a-f]{72}(?:\\.(?:png|jpe?g|gif|webp|svg|bmp|mp4|webm|mov|mkv|mp3|wav|ogg|m4a|flac))?");
+	/** 媒体扩展名（缓存键里允许、且归一化时会被去掉的后缀）。 */
+	private static final Pattern MEDIA_SUFFIX = Pattern.compile(
+			"\\.(?:png|jpe?g|gif|webp|svg|bmp|mp4|webm|mov|mkv|mp3|wav|ogg|m4a|flac)",
+			Pattern.CASE_INSENSITIVE);
 
 	private ContentHash() {
 	}
@@ -46,24 +50,29 @@ public final class ContentHash {
 	}
 
 	/**
-	 * 把“对象 id”归一化成缓存键：忽略大小写与末尾的媒体扩展名。
+	 * 把“对象 id”归一化成缓存键：两种写法都接受，忽略大小写与末尾的媒体扩展名。
 	 * <p>
-	 * 对象存储 id 可能是裸键（{@code <72 位哈希>}），也可能带扩展名
-	 * （{@code <72 位哈希>.mp4}）。缓存文件统一用裸键命名。
+	 * 对象存储 id 可能是内容哈希裸键（{@code <内容哈希>}），也可能是短 id 或完整的 Base64
+	 * 写法，两种都可以带扩展名（{@code <id>.mp4}）。缓存文件统一用裸的十六进制键命名。
 	 * </p>
 	 *
 	 * @param value 对象 id、附件里的内容键或任意字符串
 	 * @return 72 位小写十六进制键；不是内容键时返回 {@code null}
 	 */
 	public static String normalize(String value) {
-		if (value == null) {
+		String key = ObjectId.toHexResolved(value);
+		if (key == null) {
 			return null;
 		}
-		String text = value.trim().toLowerCase(Locale.ROOT);
-		if (text.length() < KEY_LENGTH || !KEY_PATTERN.matcher(text).matches()) {
+		int dot = key.indexOf('.');
+		if (dot < 0) {
+			return key;
+		}
+		// 与旧行为一致：只有媒体扩展名会被去掉，.caption 这类附属文件后缀不算内容键
+		if (!MEDIA_SUFFIX.matcher(key.substring(dot)).matches()) {
 			return null;
 		}
-		return text.substring(0, KEY_LENGTH);
+		return key.substring(0, dot);
 	}
 
 	/**
@@ -83,11 +92,6 @@ public final class ContentHash {
 	 * @return 十六进制字符串
 	 */
 	public static String hex(byte[] bytes) {
-		StringBuilder builder = new StringBuilder(bytes.length * 2);
-		for (byte value : bytes) {
-			builder.append(Character.forDigit((value >> 4) & 0xF, 16));
-			builder.append(Character.forDigit(value & 0xF, 16));
-		}
-		return builder.toString();
+		return ObjectId.hex(bytes);
 	}
 }

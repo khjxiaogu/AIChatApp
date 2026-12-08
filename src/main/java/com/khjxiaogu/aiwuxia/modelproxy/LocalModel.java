@@ -131,6 +131,25 @@ public class LocalModel {
     }
 
     /**
+     * 接管转发一个请求给外部合成服务（不设超时、不参与排队核对）。
+     * <p>
+     * 适用于“外部服务只负责合成、不回任何心跳/排队报文”的场景：请求送出后一直等回调，
+     * 任务的生命周期由本地模型连接器自己的心跳上报负责；只有取消（Future 被取消）才放弃等待。
+     * 与 {@link #require(ModelType, String, JsonObject)} 的区别见
+     * {@link LocalModelHandshaker#forward(ModelType, String, JsonObject)}。
+     * </p>
+     *
+     * @param modelType 请求的模型类型
+     * @param reqid     请求唯一 ID
+     * @param request   完整的请求 JSON 对象
+     * @return 包含响应数据的 CompletableFuture
+     */
+    public static CompletableFuture<ModelGenerationResult> forward(ModelType modelType, String reqid,
+            JsonObject request) {
+        return lhs.forward(modelType, reqid, request);
+    }
+
+    /**
      * 通用模型请求方法，可指定等待本地模型回传的上限。
      * <p>
      * 视频生成这类长任务必须放大 {@code timeoutMs}，否则会按默认 5 分钟判为超时。
@@ -242,6 +261,56 @@ public class LocalModel {
 
     public static CompletableFuture<ModelGenerationResult> registerTask(String reqid) {
         return lhs.registerTask(reqid);
+    }
+
+    /**
+     * 请求取消一个正在执行的本地模型任务。
+     * <p>
+     * 是否真的能取消由执行方（本地模型连接器）按任务的实际实现决定：取消成功时结果里带有
+     * 执行方给出的“未消费部分”返还比例，调用方按该比例退还预扣配额；取消失败时任务继续执行。
+     * </p>
+     *
+     * @param reqid 请求 ID
+     * @return 取消结果
+     */
+    public static CompletableFuture<LocalModelHandshaker.CancelOutcome> cancelTask(String reqid) {
+        return lhs.cancel(reqid);
+    }
+
+    /**
+     * 请求取消一个正在执行的本地模型任务，并给出取消原因。
+     *
+     * @param reqid  请求 ID
+     * @param reason 取消原因，可为 null
+     * @return 取消结果
+     */
+    public static CompletableFuture<LocalModelHandshaker.CancelOutcome> cancelTask(String reqid, String reason) {
+        return lhs.cancel(reqid, reason);
+    }
+
+    /**
+     * 按工具调用的进度接收方取消它发起的本地模型任务。
+     *
+     * @param sink   传给 {@code send/require} 的进度接收方（通常是工具 job）
+     * @param reason 取消原因，可为 null
+     * @return 取消结果
+     */
+    public static CompletableFuture<LocalModelHandshaker.CancelOutcome> cancelTask(Consumer<ToolProgress> sink,
+            String reason) {
+        return lhs.cancelBySink(sink, reason);
+    }
+
+    /**
+     * 取走某个工具 job 最近一次成功的取消结果（取走后清除）。
+     * <p>
+     * 工具可能把取消异常包成自己的失败结果，结算方用本方法取回返还比例，按比例退还预扣配额。
+     * </p>
+     *
+     * @param sink 工具传给 {@code send/require} 的进度接收方
+     * @return 取消结果；没有成功取消过时返回 null
+     */
+    public static LocalModelHandshaker.CancelOutcome takeCancelOutcome(Consumer<ToolProgress> sink) {
+        return lhs.takeCancelOutcome(sink);
     }
 
     /**

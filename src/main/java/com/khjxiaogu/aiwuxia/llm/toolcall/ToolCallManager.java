@@ -26,6 +26,7 @@ import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.scheme.Choice.ToolCall;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 
 /**
@@ -449,7 +450,7 @@ public class ToolCallManager {
 	 * 在工具执行前解析 URL 参数。
 	 * <p>
 	 * 只处理 {@link ToolData#urlParams} 声明的参数；参数可以是单个值、JSON 数组或
-	 * 逗号分隔列表。非 URL 值由解析器原样返回，因此原有 72 位 ID 不受影响。
+	 * 逗号分隔列表。非 URL 值由解析器原样返回，因此已有的对象存储 ID（两种写法）不受影响。
 	 * 声明为“本地模型侧下载”（{@link ToolData#deferredUrlParams}）的参数完全不经过这里，
 	 * 由工具把 URL 原样登记成附件，交给本地模型客户端下载。
 	 * </p>
@@ -973,7 +974,7 @@ public class ToolCallManager {
 	}
 
 	/**
-	 * 取消一个任务。
+	 * 取消一个任务：先尽力中止它正在执行的本地模型请求，再取消 future 与任务状态。
 	 *
 	 * @param taskId 任务 ID
 	 * @return 是否取消成功
@@ -983,19 +984,46 @@ public class ToolCallManager {
 		if (task == null || !task.isRunning()) {
 			return false;
 		}
-		task.cancel();
-		task.getFuture().cancel(true);
+		cancelRunningTask(task, "任务已取消");
 		finishTask(task);
 		return true;
 	}
 
 	/** 取消全部运行中的任务（会话关闭时调用）。 */
 	public void cancelAllTasks() {
+		cancelAllRunning("会话关闭");
+	}
+
+	/**
+	 * 取消全部运行中的任务，并尝试取消它们正在执行的本地模型请求。
+	 * <p>
+	 * 模型请求被用户取消/停止生成时调用：每个运行中的任务先把 {@link ToolJob} 交给
+	 * {@link LocalModel#cancelTask(java.util.function.Consumer, String)} 尽力中止本地生成，
+	 * 再取消 future 与任务状态。取消是尽力而为：已经完成的、没有定位到本地模型请求的任务会被跳过。
+	 * </p>
+	 *
+	 * @param reason 取消原因（写入本地模型取消请求），可为 null
+	 */
+	public void cancelAllRunning(String reason) {
+		String detail = reason == null || reason.trim().isEmpty() ? "任务已取消" : reason;
 		for (ToolTask task : getRunningTasks()) {
-			task.cancel();
-			task.getFuture().cancel(true);
+			cancelRunningTask(task, detail);
 			finishTask(task);
 		}
+	}
+
+	/** 取消单个运行中任务：先尽力中止本地模型请求，再取消 future 与任务状态。 */
+	private void cancelRunningTask(ToolTask task, String reason) {
+		ToolJob<?> job = task.getJob();
+		if (job != null) {
+			try {
+				LocalModel.cancelTask(job, reason);
+			} catch (Throwable ignored) {
+				// 取消是尽力而为：任务可能已经结束或没有定位到本地模型请求
+			}
+		}
+		task.cancel();
+		task.getFuture().cancel(true);
 	}
 
 	/** 关闭管理器：取消全部任务，此后不再登记或通知新任务。 */

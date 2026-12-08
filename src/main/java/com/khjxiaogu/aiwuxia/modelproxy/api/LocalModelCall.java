@@ -73,7 +73,19 @@ public final class LocalModelCall<P> {
 	 * @return 信封
 	 */
 	public static LocalModelCall<SvsParams> svs(String reqid, SvsParams params) {
-		return new LocalModelCall<>(ModelType.SVS, reqid, params, null);
+		return svs(reqid, params, null);
+	}
+
+	/**
+	 * 创建带附件的 SVS 调用。
+	 *
+	 * @param reqid       请求 ID
+	 * @param params      SVS 参数
+	 * @param attachments 附件引用（音源可以是对象存储 id，字节由接收端按需拉取）
+	 * @return 信封
+	 */
+	public static LocalModelCall<SvsParams> svs(String reqid, SvsParams params, List<AttachmentRef> attachments) {
+		return new LocalModelCall<>(ModelType.SVS, reqid, params, attachments);
 	}
 
 	/**

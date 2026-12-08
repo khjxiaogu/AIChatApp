@@ -2,10 +2,15 @@ package com.khjxiaogu.aiwuxia.tts;
 
 import java.nio.charset.StandardCharsets;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -31,11 +36,13 @@ import com.khjxiaogu.aiwuxia.mcp.protocol.McpProtocol;
 import com.khjxiaogu.aiwuxia.mcp.server.McpAccessTokenStore;
 import com.khjxiaogu.aiwuxia.mcp.server.McpServer;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContents;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
 import com.khjxiaogu.aiwuxia.voice.LocalVoiceApi;
+import com.khjxiaogu.aiwuxia.voice.VoiceModel;
 import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
 import com.khjxiaogu.webserver.web.CallBack;
 import com.khjxiaogu.webserver.web.lowlayer.HttpOutputStream;
@@ -49,20 +56,24 @@ import com.khjxiaogu.webserver.web.lowlayer.Response;
  * </p>
  * <ul>
  *   <li>{@code POST /aichat/tts/v1/audio/speech} —— 文本转语音，返回二进制音频流；</li>
- *   <li>{@code GET /aichat/tts/v1/audio/voices} —— 列出本地语音配置中的角色名（扩展端点）；</li>
- *   <li>{@code GET /aichat/tts/v1/models} —— 列出可作为 {@code model} 传入的模型 ID；</li>
+ *   <li>{@code GET /aichat/tts/v1/audio/voices} —— 列出各语音后端已配置的角色名（扩展端点）；</li>
+ *   <li>{@code GET /aichat/tts/v1/audio/voices/{人名}/models} —— 按人名返回支持的语音模型（扩展端点）；</li>
+ *   <li>{@code GET /aichat/tts/v1/models} —— 模型列表（支持 {@code ?voice=人名} 过滤）；</li>
  *   <li>{@code GET /aichat/tts/v1} —— 接口索引。</li>
  * </ul>
  * <p>
- * 鉴权复用 MCP 访问令牌（{@code Authorization: Bearer mcp_xxx}）。语音合成只接入本地语音后端
- * （{@link LocalVoiceApi}），并沿用项目内朗读链路：先由
- * {@link com.khjxiaogu.aiwuxia.voice.VoiceTagger} 做分句与情感标注，再交给本地语音模型合成。
+ * 鉴权复用 MCP 访问令牌（{@code Authorization: Bearer mcp_xxx}）。语音合成接入全部已注册的
+ * 语音后端（{@link VoiceModelHandler}）：本地语音（{@link LocalVoiceApi}，先做
+ * {@link com.khjxiaogu.aiwuxia.voice.VoiceTagger} 分句与情感标注再合成）、小米 MiMo、火山豆包。
+ * {@code model} 传对应后端的模型 ID 即可切换；缺省时按“哪个后端支持该人名”自动选择。
+ * OpenAI 官方模型名（tts-1 等）是本地后端的别名。
  * </p>
  * <p>
- * 合成分两阶段：情感标注（VoiceTagger 的 LLM 调用）在请求线程内同步等待，失败时返回准确的
+ * 本地合成分两阶段：情感标注（VoiceTagger 的 LLM 调用）在请求线程内同步等待，失败时返回准确的
  * 4xx/5xx；本地语音合成若立即完成也走同步路径，耗时较长时才用
  * {@link Response#openStream(int)} 接管响应，立即返回并在线程池里等待结果、分块写出音频，
- * 避免长时间占用 Netty 事件循环。并发由 {@code -DttsMaxConcurrent} 限制。
+ * 避免长时间占用 Netty 事件循环。远端后端（MiMo / 豆包）一次返回完整音频，直接同步写出。
+ * 并发由 {@code -DttsMaxConcurrent} 限制。
  * </p>
  */
 public final class TtsApiEndpoint implements CallBack {
@@ -75,13 +86,13 @@ public final class TtsApiEndpoint implements CallBack {
 	/** 本地语音后端对应的模型 ID。 */
 	public static final String LOCAL_MODEL_ID = "gptsovits";
 
-	/** 对外暴露的模型 ID：真实 ID + OpenAI 官方 TTS 模型名，方便现成客户端直接使用。 */
-	private static final List<String> MODEL_IDS = Collections.unmodifiableList(
-			Arrays.asList(LOCAL_MODEL_ID, "tts-1", "tts-1-hd", "gpt-4o-mini-tts"));
+	/** OpenAI 官方 TTS 模型名：作为本地后端的别名，方便现成客户端直接使用。 */
+	private static final List<String> OPENAI_MODEL_IDS = Collections
+			.unmodifiableList(Arrays.asList("tts-1", "tts-1-hd", "gpt-4o-mini-tts"));
 
-	/** 可接受的模型别名（大小写不敏感）。 */
-	private static final List<String> MODEL_ALIASES = Collections.unmodifiableList(Arrays.asList("local",
-			"aiwuxia", "aiwuxia-local", "gptsovits"));
+	/** 本地后端的额外别名（大小写不敏感）。 */
+	private static final List<String> LOCAL_MODEL_ALIASES = Collections
+			.unmodifiableList(Arrays.asList("local", "aiwuxia", "aiwuxia-local"));
 
 	/** 模型列表里使用的固定创建时间，避免每次请求都变化。 */
 	private static final long MODEL_CREATED = 1735689600L;
@@ -95,6 +106,8 @@ public final class TtsApiEndpoint implements CallBack {
 	private static final int DEFAULT_MAX_INPUT_LENGTH = 4096;
 	/** 默认朗读风格提示长度上限。 */
 	private static final int DEFAULT_MAX_INSTRUCTIONS_LENGTH = 500;
+	/** 默认上下文长度上限（前情/场景通常比风格提示长）。 */
+	private static final int DEFAULT_MAX_CONTEXT_LENGTH = 2000;
 	/** 默认等待本地语音合成的上限：本地 HTTP TTS 的读超时为 120 秒，这里取同一量级。 */
 	private static final long DEFAULT_TIMEOUT_MS = 120_000L;
 	/** 默认并发上限：语音合成是重任务，超过后直接 429，避免请求堆积。 */
@@ -159,6 +172,13 @@ public final class TtsApiEndpoint implements CallBack {
 				handleModels(request, response);
 				return;
 			default:
+				// 扩展端点：/audio/voices/{人名}/models —— 按人名返回支持的语音模型
+				if (path.startsWith("/audio/voices/") && path.endsWith("/models")) {
+					String name = path.substring("/audio/voices/".length(),
+							path.length() - "/models".length());
+					handleVoiceModels(request, response, name);
+					return;
+				}
 				throw error(404, "invalid_request_error", null, "not_found", "未知端点：" + path);
 			}
 		} catch (ApiError e) {
@@ -178,7 +198,8 @@ public final class TtsApiEndpoint implements CallBack {
 		JsonObject endpoints = new JsonObject();
 		endpoints.addProperty("speech", "POST " + BASE_PATH + "/audio/speech");
 		endpoints.addProperty("voices", "GET " + BASE_PATH + "/audio/voices");
-		endpoints.addProperty("models", "GET " + BASE_PATH + "/models");
+		endpoints.addProperty("voice_models", "GET " + BASE_PATH + "/audio/voices/{voice}/models");
+		endpoints.addProperty("models", "GET " + BASE_PATH + "/models[?voice=人名]");
 		JsonObject result = new JsonObject();
 		result.addProperty("object", "api");
 		result.addProperty("name", "AIWuxia OpenAI 兼容 TTS");
@@ -189,35 +210,114 @@ public final class TtsApiEndpoint implements CallBack {
 		writeJson(response, 200, result);
 	}
 
-	/** {@code GET /models}：OpenAI 模型列表格式。 */
+	/**
+	 * {@code GET /models}：OpenAI 模型列表格式。
+	 * <p>
+	 * 不带 {@code voice} 时列出全部已注册的语音后端（本地 / MiMo / 豆包）及本地后端的 OpenAI
+	 * 模型名别名；带 {@code ?voice=人名} 时只返回支持该人名的模型，便于客户端按角色选择后端。
+	 * </p>
+	 */
 	private void handleModels(Request request, Response response) {
 		requireMethod(request, response, "GET, OPTIONS", "GET");
+		String voice = queryParam(request, "voice");
 		JsonArray data = new JsonArray();
-		for (String id : MODEL_IDS) {
-			JsonObject model = new JsonObject();
-			model.addProperty("id", id);
-			model.addProperty("object", "model");
-			model.addProperty("created", MODEL_CREATED);
-			model.addProperty("owned_by", "aiwuxia");
-			data.add(model);
+		if (voice != null && !voice.trim().isEmpty()) {
+			for (VoiceModelHandler.ModelInfo info : VoiceModelHandler.listModels(voice.trim())) {
+				data.add(modelJson(info));
+			}
+		} else {
+			for (VoiceModelHandler.ModelInfo info : VoiceModelHandler.describeAll()) {
+				data.add(modelJson(info));
+			}
+			// 本地后端的 OpenAI 模型名别名（现成客户端默认会传 tts-1 等）
+			for (String alias : OPENAI_MODEL_IDS) {
+				JsonObject model = new JsonObject();
+				model.addProperty("id", alias);
+				model.addProperty("object", "model");
+				model.addProperty("created", MODEL_CREATED);
+				model.addProperty("owned_by", "aiwuxia");
+				VoiceModel localModel = VoiceModelHandler.findModel(LOCAL_MODEL_ID);
+				model.addProperty("name", localModel == null ? alias : localModel.getDisplayName() + " 别名");
+				data.add(model);
+			}
 		}
 		JsonObject result = new JsonObject();
 		result.addProperty("object", "list");
+		if (voice != null && !voice.trim().isEmpty()) {
+			result.addProperty("voice", voice.trim());
+		}
 		result.add("data", data);
 		writeJson(response, 200, result);
 	}
 
-	/** {@code GET /audio/voices}：列出本地语音配置里的角色名。 */
+	/** 把一个后端的描述转成 OpenAI 风格的模型条目。 */
+	private static JsonObject modelJson(VoiceModelHandler.ModelInfo info) {
+		JsonObject model = new JsonObject();
+		model.addProperty("id", info.id);
+		model.addProperty("object", "model");
+		model.addProperty("created", MODEL_CREATED);
+		model.addProperty("owned_by", "aiwuxia");
+		model.addProperty("name", info.name);
+		model.addProperty("available", info.available);
+		model.addProperty("default", info.preferred);
+		return model;
+	}
+
+	/**
+	 * {@code GET /audio/voices/{人名}/models}：按人名返回支持的语音模型。
+	 * <p>
+	 * 人名按 UTF-8 百分号解码；返回的 {@code data} 每项包含模型 {@code id}（可直接作为
+	 * {@code POST /audio/speech} 的 {@code model}）、显示名、配置状态与当前可用状态，
+	 * {@code default} 标记不指定模型时实际会选中的后端。人名没有配置任何音色时返回空数组。
+	 * </p>
+	 */
+	private void handleVoiceModels(Request request, Response response, String rawName) {
+		requireMethod(request, response, "GET, OPTIONS", "GET");
+		String name = decodePathSegment(rawName);
+		if (name == null || name.trim().isEmpty()) {
+			throw error(400, "invalid_request_error", "voice", "voice_required", "缺少人名");
+		}
+		name = name.trim();
+		JsonArray data = new JsonArray();
+		List<VoiceModelHandler.ModelInfo> infos = VoiceModelHandler.listModels(name);
+		for (VoiceModelHandler.ModelInfo info : infos) {
+			data.add(info.toJson());
+		}
+		JsonObject result = new JsonObject();
+		result.addProperty("object", "list");
+		result.addProperty("voice", name);
+		if (infos.isEmpty()) {
+			result.addProperty("message",
+					"该人名没有配置任何语音音色（检查 save/config/local-voice.json、save/mimovoice/ 与 save/config/volcano-voice.json）");
+		}
+		result.add("data", data);
+		writeJson(response, 200, result);
+	}
+
+	/** {@code GET /audio/voices}：列出各语音后端已配置的角色名。 */
 	private void handleVoices(Request request, Response response) {
 		requireMethod(request, response, "GET, OPTIONS", "GET");
-		boolean online = LocalModel.hasOnlineService(ModelType.AUDIO);
 		JsonArray data = new JsonArray();
-		for (String name : VoiceModelHandler.listLocalSpeakers()) {
+		for (String name : VoiceModelHandler.listSpeakers()) {
+			List<VoiceModelHandler.ModelInfo> infos = VoiceModelHandler.listModels(name);
+			String backend = null;
+			boolean available = false;
+			JsonArray modelIds = new JsonArray();
+			for (VoiceModelHandler.ModelInfo info : infos) {
+				modelIds.add(info.id);
+				if (backend == null) {
+					backend = info.id;
+				}
+				available = available || info.available;
+			}
 			JsonObject voice = new JsonObject();
 			voice.addProperty("id", name);
 			voice.addProperty("object", "audio.voice");
-			voice.addProperty("backend", LOCAL_MODEL_ID);
-			voice.addProperty("available", online);
+			if (backend != null) {
+				voice.addProperty("backend", backend);
+			}
+			voice.addProperty("available", available);
+			voice.add("models", modelIds);
 			data.add(voice);
 		}
 		JsonObject result = new JsonObject();
@@ -248,12 +348,6 @@ public final class TtsApiEndpoint implements CallBack {
 		}
 		JsonObject body = readJsonObject(request);
 
-		String model = JsonConfig.getNonBlankString(body, "model");
-		if (model == null) {
-			model = LOCAL_MODEL_ID;
-		}
-		requireSupportedModel(model);
-
 		String input = JsonConfig.getString(body, "input");
 		if (input == null || input.trim().isEmpty()) {
 			throw error(400, "invalid_request_error", "input", "input_required", "缺少要朗读的文本 input");
@@ -268,16 +362,42 @@ public final class TtsApiEndpoint implements CallBack {
 		if (voice == null) {
 			throw error(400, "invalid_request_error", "voice", "voice_required", "缺少音色 voice");
 		}
-		List<String> voices = VoiceModelHandler.listLocalSpeakers();
-		if (!voices.contains(voice)) {
-			throw error(400, "invalid_request_error", "voice", "voice_not_found",
-					"voice 必须是本地语音配置中的角色名；当前可用：" + preview(voices));
+
+		// 模型：显式指定时只认那一个后端（选了不支持该人名的后端就报错，不静默换后端）；
+		// 缺省时按“哪个后端支持这个人名”自动选择（本地优先），与聊天页的朗读选择一致。
+		String model = JsonConfig.getNonBlankString(body, "model");
+		String modelId;
+		VoiceModel target;
+		if (model != null) {
+			// 接受已注册后端（gptsovits / mimo / volcano）与本地后端的 OpenAI 别名
+			modelId = resolveModelId(model);
+			target = VoiceModelHandler.findModel(modelId);
+			if (target == null) {
+				throw error(503, "server_error", null, "tts_unavailable",
+						"没有可用的语音后端（检查 -DlocalVoiceToken / -Dmimotoken / -Dvolcsecret）");
+			}
+			if (!target.supportsVoice(voice)) {
+				List<String> voiceNames = new ArrayList<>(target.getVoiceNames());
+				Collections.sort(voiceNames);
+				throw error(400, "invalid_request_error", "voice", "voice_not_found",
+						"voice 必须是模型 " + target.getDisplayName() + " 中配置的角色名；当前可用："
+								+ preview(voiceNames));
+			}
+		} else {
+			target = VoiceModelHandler.resolve(voice, "");
+			if (target == null) {
+				throw error(400, "invalid_request_error", "voice", "voice_not_found",
+						"没有配置该人名的语音模型；可用音色：" + preview(VoiceModelHandler.listSpeakers()));
+			}
+			modelId = target.getModelId();
 		}
+		final String resolvedModelId = modelId;
+		final LocalVoiceApi local = target instanceof LocalVoiceApi ? (LocalVoiceApi) target : null;
 
 		String requestedFormat = TtsAudioFormat.normalize(JsonConfig.getString(body, "response_format"));
 		if (requestedFormat != null && !TtsAudioFormat.isLocalSupported(requestedFormat)) {
 			throw error(400, "invalid_request_error", "response_format", "unsupported_response_format",
-					"本地语音后端只输出 mp3 或 wav，不支持 " + requestedFormat);
+					"语音后端只输出 mp3 或 wav，不支持 " + requestedFormat);
 		}
 
 		JsonElement speedElement = body.get("speed");
@@ -295,8 +415,27 @@ public final class TtsApiEndpoint implements CallBack {
 			// 本地语音后端没有变速能力，这里只做参数校验，不改变语速
 		}
 
-		// instructions：作为朗读风格提示交给情感标注，只影响逐句情感/语气选择
+		// context：可选的上下文（前情、场景、对话背景），只影响分句与情感/语气，不会被朗读
+		String context = JsonConfig.getString(body, "context");
+		if (context != null) {
+			context = context.trim();
+			if (context.isEmpty()) {
+				context = null;
+			} else {
+				int maxContext = positiveInt("ttsMaxContextLength", DEFAULT_MAX_CONTEXT_LENGTH);
+				if (context.length() > maxContext) {
+					throw error(400, "invalid_request_error", "context", "context_too_long",
+							"context 长度 " + context.length() + " 超过上限 " + maxContext);
+				}
+			}
+		}
+
+		// instructions（OpenAI 标准字段，即“指导”，也接受同义的 guidance）：
+		// 作为朗读风格提示交给情感标注，只影响逐句情感/语气选择
 		String instructions = JsonConfig.getString(body, "instructions");
+		if (instructions == null) {
+			instructions = JsonConfig.getString(body, "guidance");
+		}
 		if (instructions != null) {
 			instructions = instructions.trim();
 			if (instructions.isEmpty()) {
@@ -310,13 +449,10 @@ public final class TtsApiEndpoint implements CallBack {
 			}
 		}
 
-		LocalVoiceApi local = VoiceModelHandler.getLocalVoice();
-		if (local == null) {
-			throw error(503, "server_error", null, "tts_unavailable",
-					"本地语音未启用：启动时需提供 -DlocalVoiceToken，并配置 save/config/local-voice.json");
-		}
-		if (!LocalModel.hasOnlineService(ModelType.AUDIO)) {
-			throw error(503, "server_error", null, "local_tts_offline", "本地语音服务不在线，请先连接本地语音模型");
+		// 本地后端还需要 audio 客户端在线；远端后端（MiMo / 豆包）没有额外的在线检查
+		if (local != null && !LocalModel.hasOnlineService(ModelType.AUDIO)) {
+			throw error(503, "server_error", null, "local_tts_offline",
+					LocalModelServiceMessages.AUDIO_UNAVAILABLE);
 		}
 		if (!slots.tryAcquire()) {
 			response.setHeader("Retry-After", "5");
@@ -337,52 +473,61 @@ public final class TtsApiEndpoint implements CallBack {
 		boolean handedOver = false;
 		try {
 			Consumer<UsageIntf<?>> usageListener = billing.usageListener();
-			// 第一阶段（同步）：VoiceTagger 分句 + 情感标注。这一步的失败属于请求级错误，
-			// 同步等待才能返回准确的 4xx/5xx；同时保证响应不会晚于框架兜底逻辑写出。
-			JsonArray segments;
-			try {
-				segments = local.extractTalk(voice, input, instructions, usageListener).get(remaining(deadline),
-						TimeUnit.MILLISECONDS);
-			} catch (TimeoutException e) {
-				throw error(504, "server_error", null, "tts_timeout", "情感标注超时，请稍后重试");
-			} catch (ExecutionException e) {
-				throw mapSynthesisError(e.getCause() == null ? e : e.getCause());
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				throw error(500, "server_error", null, "tts_interrupted", "语音合成被中断");
-			}
-			// 第二阶段：本地合成。若本地模型立刻返回（成功或失败），直接同步写响应，
-			// 状态码与 Content-Type 都更准确；只有真正耗时的合成才转入异步流式阶段。
-			String declaredFormat = requestedFormat == null ? TtsAudioFormat.MP3 : requestedFormat;
-			CompletableFuture<ModelGenerationResult> future = local.synthesizeSegments(voice, segments, messageId,
-					usageListener);
-			ModelGenerationResult quick;
-			try {
-				quick = future.get(0, TimeUnit.MILLISECONDS);
-			} catch (TimeoutException e) {
-				quick = null;
-			} catch (ExecutionException e) {
-				throw mapSynthesisError(e.getCause() == null ? e : e.getCause());
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				throw error(500, "server_error", null, "tts_interrupted", "语音合成被中断");
-			}
-			if (quick != null) {
-				writeCompletedAudio(response, quick, model);
+			if (local == null) {
+				// 远端后端（MiMo / 豆包）一次返回完整音频：同步等待后直接写响应，
+				// 与本地语音的“立即完成”路径共用同一套状态码与 Content-Type 处理。
+				ModelGenerationResult result = awaitRemoteAudio(target, voice, token, input, context, instructions,
+						messageId, deadline, usageListener);
+				writeCompletedAudio(response, result, resolvedModelId);
 				billing.commit();
 			} else {
-				// 合成耗时较长：用 HttpOutputStream 接管响应后立即返回，在线程池里等结果写音频，
-				// 避免长时间占用 Netty 事件循环。响应头必须在 openStream 之前设置。
-				writeAudioHeaders(response, declaredFormat, model);
-				HttpOutputStream out = response.openStream(200);
+				// 第一阶段（同步）：VoiceTagger 分句 + 情感标注。这一步的失败属于请求级错误，
+				// 同步等待才能返回准确的 4xx/5xx；同时保证响应不会晚于框架兜底逻辑写出。
+				JsonArray segments;
 				try {
-					long timeoutMs = remaining(deadline);
-					executor.execute(() -> streamAudio(out, future, declaredFormat, voice, timeoutMs, billing));
-				} catch (Throwable t) {
-					closeQuietly(out);
-					throw t;
+					segments = local.extractTalk(voice, input, context, instructions, usageListener).get(
+							remaining(deadline), TimeUnit.MILLISECONDS);
+				} catch (TimeoutException e) {
+					throw error(504, "server_error", null, "tts_timeout", "情感标注超时，请稍后重试");
+				} catch (ExecutionException e) {
+					throw mapSynthesisError(e.getCause() == null ? e : e.getCause());
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw error(500, "server_error", null, "tts_interrupted", "语音合成被中断");
 				}
-				handedOver = true;
+				// 第二阶段：本地合成。若本地模型立刻返回（成功或失败），直接同步写响应，
+				// 状态码与 Content-Type 都更准确；只有真正耗时的合成才转入异步流式阶段。
+				String declaredFormat = requestedFormat == null ? TtsAudioFormat.MP3 : requestedFormat;
+				CompletableFuture<ModelGenerationResult> future = local.synthesizeSegments(voice, segments, messageId,
+						usageListener);
+				ModelGenerationResult quick;
+				try {
+					quick = future.get(0, TimeUnit.MILLISECONDS);
+				} catch (TimeoutException e) {
+					quick = null;
+				} catch (ExecutionException e) {
+					throw mapSynthesisError(e.getCause() == null ? e : e.getCause());
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw error(500, "server_error", null, "tts_interrupted", "语音合成被中断");
+				}
+				if (quick != null) {
+					writeCompletedAudio(response, quick, resolvedModelId);
+					billing.commit();
+				} else {
+					// 合成耗时较长：用 HttpOutputStream 接管响应后立即返回，在线程池里等结果写音频，
+					// 避免长时间占用 Netty 事件循环。响应头必须在 openStream 之前设置。
+					writeAudioHeaders(response, declaredFormat, resolvedModelId);
+					HttpOutputStream out = response.openStream(200);
+					try {
+						long timeoutMs = remaining(deadline);
+						executor.execute(() -> streamAudio(out, future, declaredFormat, voice, timeoutMs, billing));
+					} catch (Throwable t) {
+						closeQuietly(out);
+						throw t;
+					}
+					handedOver = true;
+				}
 			}
 		} catch (ApiError e) {
 			billing.fail(e.getMessage());
@@ -395,6 +540,41 @@ public final class TtsApiEndpoint implements CallBack {
 			if (!handedOver) {
 				slots.release();
 			}
+		}
+	}
+
+	/**
+	 * 调用远端语音后端（MiMo / 豆包）并等待完整音频。
+	 * <p>
+	 * 远端后端不支持项目内的分句/情感标注链路，{@code context} 与 {@code instructions} 由后端自行
+	 * 决定是否采用（默认实现会忽略）；等待上限与整体请求截止时间一致。
+	 * </p>
+	 *
+	 * @param target        目标后端
+	 * @param voice         音色（角色名）
+	 * @param token         已认证令牌（取用户标识）
+	 * @param input         要朗读的文本
+	 * @param context       上下文，可为 null
+	 * @param instructions  朗读指导，可为 null
+	 * @param messageId     请求唯一 ID
+	 * @param deadline      整体截止时间（毫秒时间戳）
+	 * @param usageListener 用量接收方
+	 * @return 音频结果
+	 */
+	private static ModelGenerationResult awaitRemoteAudio(VoiceModel target, String voice,
+			McpAccessTokenStore.Token token, String input, String context, String instructions, String messageId,
+			long deadline, Consumer<UsageIntf<?>> usageListener) {
+		CompletableFuture<ModelGenerationResult> future = target.getAudioData(voice, token.getUid(), input, messageId,
+				context, instructions, usageListener);
+		try {
+			return future.get(remaining(deadline), TimeUnit.MILLISECONDS);
+		} catch (TimeoutException e) {
+			throw error(504, "server_error", null, "tts_timeout", "语音合成超时，请稍后重试");
+		} catch (ExecutionException e) {
+			throw mapSynthesisError(e.getCause() == null ? e : e.getCause());
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw error(500, "server_error", null, "tts_interrupted", "语音合成被中断");
 		}
 	}
 
@@ -418,7 +598,8 @@ public final class TtsApiEndpoint implements CallBack {
 		String failure = null;
 		try {
 			ModelGenerationResult result = future.get(timeoutMs, TimeUnit.MILLISECONDS);
-			if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+			byte[] audio = result == null ? null : result.data();
+			if (audio == null || audio.length == 0) {
 				failure = "本地语音没有返回音频数据";
 				log(failure + "：voice=" + voice);
 				return;
@@ -431,7 +612,7 @@ public final class TtsApiEndpoint implements CallBack {
 				log("本地语音实际输出 " + actualFormat + "，但响应头已按 " + declaredFormat + " 声明（voice=" + voice
 						+ "）");
 			}
-			out.write(result.bodyData);
+			out.write(audio);
 			out.flush();
 			wrote = true;
 		} catch (TimeoutException e) {
@@ -473,7 +654,8 @@ public final class TtsApiEndpoint implements CallBack {
 
 	/** 同步写出已经完成的音频，Content-Type 使用本地模型的实际输出格式。 */
 	private static void writeCompletedAudio(Response response, ModelGenerationResult result, String model) {
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+		byte[] audio = result == null ? null : result.data();
+		if (audio == null || audio.length == 0) {
 			throw error(500, "server_error", null, "tts_empty", "本地语音模型没有返回音频数据");
 		}
 		String format = TtsAudioFormat.normalize(result.format);
@@ -481,7 +663,7 @@ public final class TtsApiEndpoint implements CallBack {
 			format = TtsAudioFormat.MP3;
 		}
 		writeAudioHeaders(response, format, model);
-		response.write(200, result.bodyData);
+		response.write(200, audio);
 	}
 
 	/** 安静关闭响应流：客户端断开等情况下的关闭失败无需处理。 */
@@ -600,14 +782,77 @@ public final class TtsApiEndpoint implements CallBack {
 				"该端点不支持 " + method + " 方法，允许：" + allow);
 	}
 
-	/** 校验 model 字段是否可识别。 */
-	private static void requireSupportedModel(String model) {
-		String normalized = model.trim().toLowerCase(Locale.ROOT);
-		if (MODEL_IDS.contains(normalized) || MODEL_ALIASES.contains(normalized)) {
-			return;
+	/**
+	 * 把请求里的 {@code model} 解析成实际后端的模型标识。
+	 * <p>
+	 * 缺省与 OpenAI 官方模型名（tts-1 等）都落到本地后端；其余必须是已注册后端的模型标识
+	 * （见 {@link VoiceModelHandler#describeAll()}）。
+	 * </p>
+	 *
+	 * @param model 请求里的 model 字段
+	 * @return 后端模型标识
+	 * @throws ApiError 模型未注册
+	 */
+	private static String resolveModelId(String model) {
+		String normalized = model == null ? "" : model.trim();
+		if (normalized.isEmpty()) {
+			return LOCAL_MODEL_ID;
+		}
+		String lower = normalized.toLowerCase(Locale.ROOT);
+		if (LOCAL_MODEL_ALIASES.contains(lower) || OPENAI_MODEL_IDS.contains(lower)
+				|| LOCAL_MODEL_ID.equals(lower)) {
+			return LOCAL_MODEL_ID;
+		}
+		VoiceModel found = VoiceModelHandler.findModel(normalized);
+		if (found != null) {
+			return found.getModelId();
 		}
 		throw error(400, "invalid_request_error", "model", "model_not_found",
-				"未知模型 " + model + "；可用模型：" + String.join(", ", MODEL_IDS));
+				"未知模型 " + model + "；可用模型：" + String.join(", ", availableModelIds()));
+	}
+
+	/** 当前可作为 {@code model} 使用的全部模型标识（已注册后端 + 本地别名的规范名）。 */
+	private static List<String> availableModelIds() {
+		Set<String> ids = new LinkedHashSet<>();
+		for (VoiceModelHandler.ModelInfo info : VoiceModelHandler.describeAll()) {
+			ids.add(info.id);
+		}
+		ids.add(LOCAL_MODEL_ID);
+		ids.addAll(OPENAI_MODEL_IDS);
+		return new ArrayList<>(ids);
+	}
+
+	/**
+	 * 读取查询参数。
+	 *
+	 * @param request 请求对象
+	 * @param name    参数名
+	 * @return 参数值；不存在时返回 null
+	 */
+	private static String queryParam(Request request, String name) {
+		try {
+			Map<String, String> query = request.getQuery();
+			return query == null ? null : query.get(name);
+		} catch (Throwable t) {
+			return null;
+		}
+	}
+
+	/**
+	 * 解码路径片段（人名）：百分号编码 → UTF-8 文本，兼容不是合法编码的写法。
+	 *
+	 * @param raw 原始路径片段
+	 * @return 解码后的文本
+	 */
+	private static String decodePathSegment(String raw) {
+		if (raw == null) {
+			return null;
+		}
+		try {
+			return URLDecoder.decode(raw, StandardCharsets.UTF_8.name());
+		} catch (Throwable t) {
+			return raw;
+		}
 	}
 
 	/** 读取请求体文本。 */

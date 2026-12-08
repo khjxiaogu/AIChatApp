@@ -5,7 +5,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -32,6 +34,12 @@ import com.google.gson.JsonParser;
  * <p>
  * 文本报文（请求、响应、进度、能力集合）仍然走 JSON，只有文件内容走本协议。
  * </p>
+ * <p>
+ * 取消任务也走文本报文：服务器发 {@link #TYPE_CANCEL}，执行方回 {@link #TYPE_CANCEL_RESULT}。
+ * 是否可取消由执行方按任务的实际实现决定；取消成功时执行方给出“未消费部分”的返还比例
+ * （{@link #FIELD_REFUND}，0~1），服务器据此退还预扣配额，剩余部分视为已经消费、不再退还。
+ * 任务还在排队（没有开始调用本地模型）时该比例固定为 {@code 1}。
+ * </p>
  */
 public final class LocalModelProtocol {
 
@@ -43,8 +51,44 @@ public final class LocalModelProtocol {
 	public static final String FIELD_DATA = "data";
 	/** 响应格式字段。 */
 	public static final String FIELD_FORMAT = "format";
+	/** 对象存储重定向结果：文件 id（48 位 Base64，可带扩展名）。 */
+	public static final String FIELD_FILE_ID = "file_id";
+	/** 对象存储重定向结果：对象存储地址（http(s)）。 */
+	public static final String FIELD_URL = "url";
+	/** 对象存储重定向结果：内容类型（可选）。 */
+	public static final String FIELD_CONTENT_TYPE = "content_type";
+	/** 对象存储重定向结果：文件大小（可选，字节）。 */
+	public static final String FIELD_SIZE = "size";
+	/**
+	 * 对象存储重定向结果：对象存储费（可选，token）。
+	 * <p>
+	 * 只在“客户端自行上传对象存储”并以 url/id 方式返回结果时附带；服务端不区分模型类型，
+	 * 统一按“对象存储费”记账。按字节回传的结果不会带这个字段。
+	 * </p>
+	 */
+	public static final String FIELD_STORAGE_TOKENS = "storage_tokens";
 	/** 错误说明字段。 */
 	public static final String FIELD_ERROR = "error";
+	/**
+	 * 取消结果字段：是否成功取消。
+	 * <p>
+	 * 只有执行方（本地模型连接器）知道任务当前能不能停：排队阶段没开始消耗可以直接取消，
+	 * 已经下发给本地软件的任务则要看该模型的实际实现。{@code false} 表示任务会继续执行，
+	 * 服务器不能按“已取消”处理。
+	 * </p>
+	 */
+	public static final String FIELD_SUCCESS = "success";
+	/**
+	 * 取消结果字段：返还比例（0~1）。
+	 * <p>
+	 * 取消成功时由执行方给出本次任务<b>未消费部分</b>占预扣配额的比例：服务器按该比例退还预扣
+	 * 配额，剩余部分视为已经消费、照常扣除。排队中取消时该比例固定为 {@code 1}（还没有产生
+	 * 任何本地模型消费）。
+	 * </p>
+	 */
+	public static final String FIELD_REFUND = "refund";
+	/** 取消报文里的说明字段（取消原因或取消结果说明）。 */
+	public static final String FIELD_REASON = "reason";
 	/** 能力集合字段。 */
 	public static final String FIELD_MODEL_TYPES = "model_types";
 	/**
@@ -64,26 +108,82 @@ public final class LocalModelProtocol {
 	 * </p>
 	 */
 	public static final String FLAG_CHUNKED = "chunked";
+	/**
+	 * 能力标记：支持取消任务。
+	 * <p>
+	 * 声明该标记的连接可以接收 {@code cancel} 报文，并按 {@code cancel.result} 回执“是否取消成功
+	 * + 返还比例”。未声明的连接（例如老版本连接器、浏览器接入页）不会收到取消报文，服务器
+	 * 直接按“不支持取消”处理，避免发出无人应答的报文。
+	 * </p>
+	 */
+	public static final String FLAG_CANCEL = "cancel";
 	/** 已知能力标记（用于文档与校验；未知标记按普通字符串保存，便于将来扩展）。 */
 	public static final List<String> KNOWN_FLAGS = java.util.Collections
-			.unmodifiableList(java.util.Arrays.asList(FLAG_CHUNKED));
+			.unmodifiableList(java.util.Arrays.asList(FLAG_CHUNKED, FLAG_CANCEL));
 	/** 任务状态字段。 */
 	public static final String FIELD_STATUS = "status";
 	/** 进度比例字段（0~1，可选）。 */
 	public static final String FIELD_PROGRESS = "progress";
 	/** 预计总耗时字段（毫秒，可选）；没有真实进度时前端据此按 10% 步进到 90%。 */
 	public static final String FIELD_ETA = "eta";
+	/**
+	 * 排队预计时长字段（毫秒，可选）。
+	 * <p>
+	 * 只用于 {@link #STATUS_QUEUED}：表示“还要等多久才开始执行”，由执行方在任务入队时按
+	 * 队列里前面所有任务的预计耗时累计算出；配合 {@link #FIELD_ETA}（本任务预计耗时）可以得到
+	 * “任务预计完成”的时间。
+	 * </p>
+	 */
+	public static final String FIELD_QUEUE_ETA = "queue_eta";
 	/** 进度说明字段（可选）。 */
 	public static final String FIELD_MESSAGE = "message";
+	/**
+	 * 调用者标识字段（服务器 → 连接器，可选）。
+	 * <p>
+	 * 服务器为每个真实用户生成一个随机、与真实 uid 无关的标识，只用于连接器做“同类任务按调用者
+	 * 公平轮转”的排队；真实用户 ID 与请求来源不会发给连接器。
+	 * </p>
+	 */
+	public static final String FIELD_CALLER = "caller";
 
 	/** 报文类型：进度上报。 */
 	public static final String TYPE_PROGRESS = "progress";
+	/**
+	 * 报文类型：服务器请求取消某个任务。
+	 * <p>
+	 * 报文形如 {@code {"type":"cancel","reqid":"...","reason":"..."}}。是否真的能取消由执行方
+	 * 决定：执行方必须回一条 {@link #TYPE_CANCEL_RESULT} 报文，说明是否取消成功以及未消费部分
+	 * 的返还比例。
+	 * </p>
+	 */
+	public static final String TYPE_CANCEL = "cancel";
+	/**
+	 * 报文类型：执行方返回取消结果。
+	 * <p>
+	 * 报文形如 {@code {"type":"cancel.result","reqid":"...","success":true,"refund":1,"reason":"..."}}。
+	 * </p>
+	 */
+	public static final String TYPE_CANCEL_RESULT = "cancel.result";
 	/** 报文类型：能力集合变更/回执。 */
 	public static final String TYPE_CAPABILITIES = "capabilities";
 	/** 报文类型：客户端按需拉取附件。 */
 	public static final String TYPE_ATTACHMENT_GET = "attachment.get";
 	/** 报文类型：附件拉取失败。 */
 	public static final String TYPE_ATTACHMENT_ERROR = "attachment.error";
+	/**
+	 * 报文类型：连接器定期上报的排队状态（当前队列顺序）。
+	 * <p>
+	 * 报文形如 {@code {"type":"queue_state","queued":["r2","r1"],"running":["r3"]}}：
+	 * {@code queued} 是<b>整个节点</b>仍在排队（尚未开始执行）的请求 ID，按计划执行顺序排列
+	 * （不按模型类型分组）；{@code running} 给出已经开始执行的任务。服务器据此核对已下发的任务
+	 * 是否还在连接器上，连续多次缺失即判定任务失败，不必等超时。
+	 * </p>
+	 */
+	public static final String TYPE_QUEUE_STATE = "queue_state";
+	/** 排队状态报文里的排队请求字段（按节点整体排序的请求 ID 数组）。 */
+	public static final String FIELD_QUEUED = "queued";
+	/** 排队状态报文里的执行中请求字段。 */
+	public static final String FIELD_RUNNING = "running";
 	/** 附件 ID 字段。 */
 	public static final String FIELD_ATTACHMENT_ID = "id";
 	/**
@@ -162,6 +262,131 @@ public final class LocalModelProtocol {
 		return TYPE_CAPABILITIES.equalsIgnoreCase(typeOf(message));
 	}
 
+	/** 是否是“请求取消任务”报文。 */
+	public static boolean isCancel(JsonObject message) {
+		return TYPE_CANCEL.equalsIgnoreCase(typeOf(message));
+	}
+
+	/** 是否是“取消结果”报文。 */
+	public static boolean isCancelResult(JsonObject message) {
+		return TYPE_CANCEL_RESULT.equalsIgnoreCase(typeOf(message));
+	}
+
+	/** 是否是连接器定期上报的排队状态报文。 */
+	public static boolean isQueueState(JsonObject message) {
+		return TYPE_QUEUE_STATE.equalsIgnoreCase(typeOf(message));
+	}
+
+	/** 请求里的调用者标识；没有或为空时返回空串。 */
+	public static String caller(JsonObject message) {
+		if (message == null || !message.has(FIELD_CALLER) || message.get(FIELD_CALLER).isJsonNull()) {
+			return "";
+		}
+		String caller = message.get(FIELD_CALLER).getAsString();
+		return caller == null ? "" : caller.trim();
+	}
+
+	/**
+	 * 构造排队状态报文。
+	 * <p>
+	 * 排队顺序是整个节点共享的一条队列（不按模型类型分组）：数组顺序就是节点计划执行顺序。
+	 * </p>
+	 *
+	 * @param queued  仍在该节点排队（尚未开始执行）的请求 ID，按计划执行顺序；可为 null
+	 * @param running 已经开始执行的任务 ID；可为 null
+	 * @return 报文
+	 */
+	public static JsonObject queueState(Collection<String> queued, Collection<String> running) {
+		JsonObject message = new JsonObject();
+		message.addProperty(FIELD_TYPE, TYPE_QUEUE_STATE);
+		message.add(FIELD_QUEUED, requestIdArray(queued));
+		message.add(FIELD_RUNNING, requestIdArray(running));
+		return message;
+	}
+
+	/** 把请求 ID 集合转成去空白的 JSON 数组。 */
+	private static JsonArray requestIdArray(Collection<String> reqids) {
+		JsonArray array = new JsonArray();
+		if (reqids != null) {
+			for (String reqid : reqids) {
+				if (reqid != null && !reqid.trim().isEmpty()) {
+					array.add(reqid.trim());
+				}
+			}
+		}
+		return array;
+	}
+
+	/**
+	 * 解析排队状态里的节点排队顺序。
+	 * <p>
+	 * 兼容早期按模型类型分组的 {@code queues} 报文：没有 {@code queued} 字段时按分组顺序展开成
+	 * 一条队列。
+	 * </p>
+	 *
+	 * @param message 报文
+	 * @return 排队中的请求 ID（按上报顺序），永不为 null
+	 */
+	public static List<String> queuedRequests(JsonObject message) {
+		if (message == null) {
+			return new ArrayList<>();
+		}
+		List<String> result = readRequestIdArray(message.get(FIELD_QUEUED));
+		if (!result.isEmpty()) {
+			return result;
+		}
+		// 兼容旧版：{"queues":[{"type":"sdxl","reqids":[...]}...]}
+		JsonElement legacyGroups = message.get("queues");
+		if (legacyGroups != null && legacyGroups.isJsonArray()) {
+			for (JsonElement group : legacyGroups.getAsJsonArray()) {
+				if (group == null || !group.isJsonObject()) {
+					continue;
+				}
+				result.addAll(readRequestIdArray(group.getAsJsonObject().get("reqids")));
+			}
+		}
+		return result;
+	}
+
+	/** 读取请求 ID 数组；元素不是字符串或为空时跳过。 */
+	private static List<String> readRequestIdArray(JsonElement element) {
+		List<String> result = new ArrayList<>();
+		if (element == null || !element.isJsonArray()) {
+			return result;
+		}
+		for (JsonElement id : element.getAsJsonArray()) {
+			if (id != null && id.isJsonPrimitive()) {
+				String reqid = id.getAsString();
+				if (reqid != null && !reqid.trim().isEmpty()) {
+					result.add(reqid.trim());
+				}
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * 解析排队状态里的执行中请求。
+	 *
+	 * @param message 报文
+	 * @return 执行中的请求 ID，永不为 null
+	 */
+	public static List<String> runningRequests(JsonObject message) {
+		return message == null ? new ArrayList<>() : readRequestIdArray(message.get(FIELD_RUNNING));
+	}
+
+	/**
+	 * 排队状态里全部“仍在节点上”的请求 ID：排队中的（按上报顺序）+ 执行中的。
+	 *
+	 * @param message 报文
+	 * @return 请求 ID 集合，永不为 null
+	 */
+	public static Set<String> pendingRequestIds(JsonObject message) {
+		Set<String> result = new LinkedHashSet<>(queuedRequests(message));
+		result.addAll(runningRequests(message));
+		return result;
+	}
+
 	/** 请求 ID；没有时返回空串。 */
 	public static String reqid(JsonObject message) {
 		if (message == null || !message.has(FIELD_REQID) || message.get(FIELD_REQID).isJsonNull()) {
@@ -175,10 +400,105 @@ public final class LocalModelProtocol {
 	public static String requestModelType(JsonObject request) {
 		String type = typeOf(request);
 		if (type.isEmpty() || TYPE_PROGRESS.equalsIgnoreCase(type) || TYPE_CAPABILITIES.equalsIgnoreCase(type)
-				|| TYPE_ATTACHMENT_GET.equalsIgnoreCase(type) || TYPE_ATTACHMENT_ERROR.equalsIgnoreCase(type)) {
+				|| TYPE_ATTACHMENT_GET.equalsIgnoreCase(type) || TYPE_ATTACHMENT_ERROR.equalsIgnoreCase(type)
+				|| TYPE_CANCEL.equalsIgnoreCase(type) || TYPE_CANCEL_RESULT.equalsIgnoreCase(type)
+				|| TYPE_QUEUE_STATE.equalsIgnoreCase(type)) {
 			return "";
 		}
 		return type;
+	}
+
+	/**
+	 * 构造“请求取消任务”报文。
+	 *
+	 * @param reqid  要取消的请求 ID
+	 * @param reason 取消原因，可为 null
+	 * @return 报文
+	 */
+	public static JsonObject cancel(String reqid, String reason) {
+		JsonObject message = new JsonObject();
+		message.addProperty(FIELD_TYPE, TYPE_CANCEL);
+		message.addProperty(FIELD_REQID, reqid == null ? "" : reqid);
+		if (reason != null && !reason.trim().isEmpty()) {
+			message.addProperty(FIELD_REASON, reason.trim());
+		}
+		return message;
+	}
+
+	/**
+	 * 构造“取消结果”报文。
+	 *
+	 * @param reqid   请求 ID
+	 * @param success 是否取消成功
+	 * @param refund  未消费部分的返还比例（0~1）；取消失败时按 0 处理
+	 * @param reason  说明，可为 null
+	 * @return 报文
+	 */
+	public static JsonObject cancelResult(String reqid, boolean success, double refund, String reason) {
+		JsonObject message = new JsonObject();
+		message.addProperty(FIELD_TYPE, TYPE_CANCEL_RESULT);
+		message.addProperty(FIELD_REQID, reqid == null ? "" : reqid);
+		message.addProperty(FIELD_SUCCESS, success);
+		message.addProperty(FIELD_REFUND, clampRatio(success ? refund : 0d));
+		if (reason != null && !reason.trim().isEmpty()) {
+			message.addProperty(FIELD_REASON, reason.trim());
+		}
+		return message;
+	}
+
+	/**
+	 * 取消结果里“是否取消成功”；没有该字段或不是布尔值时按失败处理。
+	 *
+	 * @param message 报文
+	 * @return 是否取消成功
+	 */
+	public static boolean cancelSuccess(JsonObject message) {
+		if (message == null || !message.has(FIELD_SUCCESS) || message.get(FIELD_SUCCESS).isJsonNull()) {
+			return false;
+		}
+		try {
+			return message.get(FIELD_SUCCESS).getAsBoolean();
+		} catch (RuntimeException ex) {
+			return false;
+		}
+	}
+
+	/**
+	 * 取消结果里的返还比例（0~1）；没有该字段或非法时返回 0。
+	 * <p>
+	 * 取消失败时服务器不会退还任何预扣配额，因此这里不做“默认 1”的兜底：只有执行方明确给出
+	 * 比例才退款，避免把协议缺字段误当成全额返还。
+	 * </p>
+	 *
+	 * @param message 报文
+	 * @return 返还比例
+	 */
+	public static double cancelRefund(JsonObject message) {
+		if (message == null || !message.has(FIELD_REFUND) || message.get(FIELD_REFUND).isJsonNull()) {
+			return 0d;
+		}
+		try {
+			return clampRatio(message.get(FIELD_REFUND).getAsDouble());
+		} catch (RuntimeException ex) {
+			return 0d;
+		}
+	}
+
+	/** 取消报文/取消结果里的说明；没有时返回空串。 */
+	public static String cancelReason(JsonObject message) {
+		if (message == null || !message.has(FIELD_REASON) || message.get(FIELD_REASON).isJsonNull()) {
+			return "";
+		}
+		String reason = message.get(FIELD_REASON).getAsString();
+		return reason == null ? "" : reason.trim();
+	}
+
+	/** 把返还比例限制在 0~1，NaN 按 0 处理。 */
+	private static double clampRatio(double ratio) {
+		if (Double.isNaN(ratio)) {
+			return 0d;
+		}
+		return Math.max(0d, Math.min(1d, ratio));
 	}
 
 	/** 能力集合转字符串列表。 */
@@ -263,6 +583,27 @@ public final class LocalModelProtocol {
 	 * @return 报文
 	 */
 	public static JsonObject progress(String reqid, String status, Double progress, String detail, Long etaMs) {
+		return progress(reqid, status, progress, detail, etaMs, null);
+	}
+
+	/**
+	 * 构造带预计耗时与排队预计时长的进度报文。
+	 * <p>
+	 * {@code queueEtaMs} 只在排队状态有意义：它是任务入队时按前面所有任务的预计耗时累加出来的
+	 * “还要等多久才开始”。{@code etaMs} 始终表示本任务预计要花的总时长，因此
+	 * {@code queueEtaMs + etaMs} 就是任务预计完成时间（从当前时刻算）。
+	 * </p>
+	 *
+	 * @param reqid      请求 ID
+	 * @param status     状态（{@link #STATUS_QUEUED} / {@link #STATUS_RUNNING}）
+	 * @param progress   进度比例，可为 null
+	 * @param detail     说明，可为 null
+	 * @param etaMs      本任务预计总耗时（毫秒），可为 null
+	 * @param queueEtaMs 排队预计时长（毫秒），可为 null
+	 * @return 报文
+	 */
+	public static JsonObject progress(String reqid, String status, Double progress, String detail, Long etaMs,
+			Long queueEtaMs) {
 		JsonObject message = new JsonObject();
 		message.addProperty(FIELD_TYPE, TYPE_PROGRESS);
 		message.addProperty(FIELD_REQID, reqid);
@@ -272,6 +613,9 @@ public final class LocalModelProtocol {
 		}
 		if (etaMs != null && etaMs > 0) {
 			message.addProperty(FIELD_ETA, etaMs);
+		}
+		if (queueEtaMs != null && queueEtaMs > 0) {
+			message.addProperty(FIELD_QUEUE_ETA, queueEtaMs);
 		}
 		if (detail != null && !detail.trim().isEmpty()) {
 			message.addProperty(FIELD_MESSAGE, detail.trim());
@@ -353,6 +697,77 @@ public final class LocalModelProtocol {
 		message.addProperty(FIELD_REQID, reqid);
 		message.addProperty(FIELD_ERROR, error == null ? "unknown error" : error);
 		return message;
+	}
+
+	/**
+	 * 构造“对象存储重定向”结果报文：只回传文件 id 与对象存储地址，不回传文件字节。
+	 * <p>
+	 * 服务端收到后先对 url 做 HEAD 形式校验，通过才登记重定向并结束任务；之后按这个 id
+	 * 访问文件时直接 302 跳到对象存储。报文形如
+	 * {@code {"reqid":"...","file_id":"<48位id>","url":"https://...","format":"mp3","size":12345}}。
+	 * </p>
+	 *
+	 * @param reqid       请求 ID
+	 * @param fileId      文件 id（48 位 Base64，可带扩展名）
+	 * @param url         对象存储地址（http(s)）
+	 * @param format      格式/扩展名，可为空
+	 * @param contentType 内容类型，可为空
+	 * @param size        文件大小，未知时为 -1
+	 * @return 报文
+	 */
+	public static JsonObject resultUrl(String reqid, String fileId, String url, String format, String contentType,
+			long size) {
+		return resultUrl(reqid, fileId, url, format, contentType, size, 0L);
+	}
+
+	/**
+	 * 构造“对象存储重定向”结果报文，并附带对象存储费。
+	 * <p>
+	 * 费用只在客户端自行上传对象存储时附带，默认按 500 token/MiB 计算；服务端不区分模型类型，
+	 * 统一记作“对象存储费”。
+	 * </p>
+	 *
+	 * @param reqid         请求 ID
+	 * @param fileId        文件 id
+	 * @param url           对象存储地址
+	 * @param format        格式/扩展名，可为空
+	 * @param contentType   内容类型，可为空
+	 * @param size          文件大小，未知时为 -1
+	 * @param storageTokens 对象存储费（token），0 表示不带
+	 * @return 报文
+	 */
+	public static JsonObject resultUrl(String reqid, String fileId, String url, String format, String contentType,
+			long size, long storageTokens) {
+		JsonObject message = new JsonObject();
+		message.addProperty(FIELD_REQID, reqid);
+		message.addProperty(FIELD_FILE_ID, fileId);
+		message.addProperty(FIELD_URL, url);
+		if (format != null && !format.isEmpty()) {
+			message.addProperty(FIELD_FORMAT, format);
+		}
+		if (contentType != null && !contentType.isEmpty()) {
+			message.addProperty(FIELD_CONTENT_TYPE, contentType);
+		}
+		if (size > 0L) {
+			message.addProperty(FIELD_SIZE, size);
+		}
+		if (storageTokens > 0L) {
+			message.addProperty(FIELD_STORAGE_TOKENS, storageTokens);
+		}
+		return message;
+	}
+
+	/**
+	 * 是否是“对象存储重定向”结果报文（没有 data、带 file_id 与 url）。
+	 *
+	 * @param message 报文
+	 * @return 是重定向结果时返回 true
+	 */
+	public static boolean isUrlResult(JsonObject message) {
+		return message != null
+				&& !message.has(FIELD_DATA)
+				&& message.has(FIELD_FILE_ID) && !message.get(FIELD_FILE_ID).isJsonNull()
+				&& message.has(FIELD_URL) && !message.get(FIELD_URL).isJsonNull();
 	}
 
 	// ==================== 二进制文件分块 ====================

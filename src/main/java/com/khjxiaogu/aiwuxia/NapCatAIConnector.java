@@ -125,6 +125,7 @@ import com.khjxiaogu.aiwuxia.mcp.SDXLMcp.LoraConfigurations;
 import com.khjxiaogu.aiwuxia.mcp.SeedreamMcp;
 import com.khjxiaogu.aiwuxia.mcp.SvsMcp;
 import com.khjxiaogu.aiwuxia.mcp.QwenLocalModelMcp;
+import com.khjxiaogu.aiwuxia.objectstorage.Base64IdStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.DelegatingStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.LocalStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
@@ -339,14 +340,15 @@ public class NapCatAIConnector implements GroupChatHost {
 			File tosConfigFile = ConfigPaths.objectStorage(dataFolder);
 			if (tosConfigFile.exists()) {
 				JsonObject tosCfg = JsonParser.parseString(FileUtil.readString(tosConfigFile)).getAsJsonObject();
-				tos = new DelegatingStorage(new File(dataFolder, "ircimages"), new TOStorage(tosCfg));
+				tos = Base64IdStorage
+						.wrap(new DelegatingStorage(new File(dataFolder, "ircimages"), new TOStorage(tosCfg)));
 				System.out.println("绘画图片存储: 本地+TOv");
 			} else {
-				tos = new LocalStorage(new File(dataFolder, "ircimages"));
+				tos = Base64IdStorage.wrap(new LocalStorage(new File(dataFolder, "ircimages")));
 				System.out.println("绘画图片存储: 仅本地");
 			}
 		} catch (Exception e) {
-			tos = new LocalStorage(new File(dataFolder, "ircimages"));
+			tos = Base64IdStorage.wrap(new LocalStorage(new File(dataFolder, "ircimages")));
 			System.out.println("绘画图片存储: 仅本地 (TOv初始化失败)");
 		}
 		try {
@@ -1034,10 +1036,26 @@ public class NapCatAIConnector implements GroupChatHost {
 						: textSend(state, "视频发送失败：视频不存在"));
 			}
 		} else if (content instanceof AudioContent) {
-			final String file = ((AudioContent) content).getAudioUrl();
-			sends.add(() -> privateUser != null
-					? adapter.sendPrivateRecord(privateUser, file)
-					: adapter.sendRecord(target, file));
+			try {
+				// 音频 id 换成可直接下载的地址；已有的 http(s)/data URL 原样返回
+				String audioRef = ((AudioContent) content).getAudioUrl();
+				final String file;
+				if (isDirectMediaUrl(audioRef)) {
+					file = audioRef;
+				} else if (audioRef == null || audioRef.isEmpty()) {
+					throw new IOException("音频 id 为空");
+				} else {
+					file = tos.getPreferredUrl(audioRef, null);
+				}
+				sends.add(() -> privateUser != null
+						? adapter.sendPrivateRecord(privateUser, file)
+						: adapter.sendRecord(target, file));
+			} catch (Exception e) {
+				e.printStackTrace();
+				sends.add(privateUser != null
+						? () -> privateTextSend(privateUser, "音频发送失败：音频不存在")
+						: textSend(state, "音频发送失败：音频不存在"));
+			}
 		} else if (content instanceof FileContent) {
 			FileContent fileContent = (FileContent) content;
 			try {
@@ -2116,10 +2134,11 @@ public class NapCatAIConnector implements GroupChatHost {
 						try {
 							CompletableFuture<ModelGenerationResult> dataFuture =VoiceModelHandler.getAudioData("", state.getRoleName(Role.ASSISTANT),"qbot", reply.replaceAll("枫茜", "枫西").replaceAll("茜茜", "西西"),UUID.randomUUID().toString(), state::addUsage);
 							ModelGenerationResult audio=dataFuture.get();
-							if(audio!=null&&audio.bodyData!=null&&audio.bodyData.length>0) {
+							byte[] audioData = audio == null ? null : audio.data();
+							if(audioData!=null&&audioData.length>0) {
 								final String target=chatId(state);
 								final String privateUser=privateUserId(state);
-								final String dataUrl=FileUtil.toDataUrl(audio.bodyData);
+								final String dataUrl=FileUtil.toDataUrl(audioData);
 								voice = privateUser != null
 										? () -> adapter.sendPrivateRecord(privateUser,dataUrl)
 										: () -> adapter.sendRecord(target,dataUrl);

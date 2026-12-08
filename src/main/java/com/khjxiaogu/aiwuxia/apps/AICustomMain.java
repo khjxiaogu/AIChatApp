@@ -27,6 +27,8 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import com.google.gson.JsonObject;
@@ -44,7 +46,6 @@ import com.khjxiaogu.aiwuxia.state.session.AISession;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
 import com.khjxiaogu.aiwuxia.subagent.HistoryCompacter;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
-import com.khjxiaogu.aiwuxia.utils.HistoryCompactor;
 
 public class AICustomMain extends AIApplication {
 	HistoryCompacter compactor;
@@ -120,19 +121,7 @@ public class AICustomMain extends AIApplication {
 		
 		HistoryHolder history = state.getHistory();
 		if (history != null && !history.isEmpty()) {
-
-			int num=60000;
-			try {
-				num=Integer.parseInt(state.getExtra().get("limit"))+10000;
-			}catch(Throwable t) {
-				
-			}
-			HistoryCompactor.compact(history, num, 10000, h->h==Role.USER?"【"+getRoleName(state,h)+"】：":"", s->{
-				compactor.compactHistory(state, state.getHistoryState(), s,state.getExtra().get("charaset"),state::addUsage);
-				String summary=compactor.constructHistory(state.getHistoryState());
-				state.setLastSummary(summary);
-				state.setDialogRows((int) (history.getContextLimit()-5));
-			});
+			// 本轮请求只用“完整历史 + 上一版摘要”构建：压缩改到请求构建完之后触发，不再阻塞本轮
 			String lastSummary=state.getLastSummary();
 			if(lastSummary!=null) {
 				b.addHistoryItem(Role.SYSTEM, lastSummary);
@@ -147,7 +136,18 @@ public class AICustomMain extends AIApplication {
 
 		// b.object().add("role", "assistant").add("content", "你选择：").add("prefix",
 		// true);
-		return b.build();
+		AIRequest request=b.build();
+		// 请求已构建、尚未发出：触发后台历史压缩（与主请求并行），压缩结果下一轮生效
+		int num=60000;
+		try {
+			num=Integer.parseInt(state.getExtra().get("limit"))+10000;
+		}catch(Throwable t) {
+			
+		}
+		Map<String,String> workState=new LinkedHashMap<>(state.getHistoryState());
+		triggerHistoryCompaction(state, history, num, 10000, h->h==Role.USER?"【"+getRoleName(state,h)+"】：":"",
+				compacterSummaryTask(compactor, state, workState, state.getExtra().get("charaset"), history, ""));
+		return request;
 
 	}
 

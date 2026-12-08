@@ -30,7 +30,6 @@ import com.khjxiaogu.aiwuxia.modelproxy.api.AudioParams;
 import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock.ResourcePermit;
-import com.khjxiaogu.aiwuxia.tools.TaskPriority;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
 import com.khjxiaogu.aiwuxia.vision.SvsApi;
@@ -158,6 +157,13 @@ public final class MingSvsTtsHandler {
 			@Override
 			public Response handle(LocalModelCall<?> call, ProgressReporter progress, AttachmentFetcher fetcher) {
 				return handler.handle(call, progress);
+			}
+
+			@Override
+			public long estimateEtaMs(LocalModelCall<?> call) {
+				// 串联链路：ming-TTS 逐句合成 + SVS 变声，预计耗时为两段估计之和
+				return Math.max(0L, Long.getLong("ttsEtaMs", 8000L))
+						+ Math.max(0L, Long.getLong("svsEtaMs", 60000L));
 			}
 		};
 	}
@@ -413,14 +419,15 @@ public final class MingSvsTtsHandler {
 	 * @throws Exception 资源等待被中断、localemp 失败或回调没有音频
 	 */
 	private byte[] convert(String url, String voice, String reqid, ProgressReporter progress) throws Exception {
-		try (ResourcePermit permit = lock.acquire(SVS_RESOURCE_AMOUNT, TaskPriority.NORMAL)) {
+		try (ResourcePermit permit = lock.acquire(SVS_RESOURCE_AMOUNT, ProgressReporter.arrivalTimeOf(progress))) {
 			progress.running("SVS 变声（split=false）", Long.getLong("svsEtaMs", 60000L));
 			ModelGenerationResult result = svs.convert(url, voice, null, config.pitch, config.filterRadius,
 					config.protect, false, reqid);
-			if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+			byte[] data = result == null ? null : result.data();
+			if (data == null || data.length == 0) {
 				throw new IllegalStateException("localemp 没有返回变声音频");
 			}
-			return result.bodyData;
+			return data;
 		}
 	}
 

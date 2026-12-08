@@ -15,8 +15,8 @@ import com.khjxiaogu.aiwuxia.utils.FileUtil;
 /**
  * 本地文件对象存储。
  * <p>
- * 对象键是内容哈希；媒体文件（图片/视频/音频）上传时**不带后缀**，例如 {@code <72位哈希>}
- * 而不是 {@code <72位哈希>.mp4}。后缀只在读取时按文件内容（魔数）推断 MIME，不再参与键。
+ * 对象键是内容哈希；媒体文件（图片/视频/音频）上传时**不带后缀**，例如 {@code <内容哈希>}
+ * 而不是 {@code <内容哈希>.mp4}。后缀只在读取时按文件内容（魔数）推断 MIME，不再参与键。
  * </p>
  * <p>
  * 为避免破坏历史数据，读取/存在性判断同时接受带媒体后缀的旧键：先按无后缀查找，再按原键查找。
@@ -61,6 +61,26 @@ public class LocalStorage implements ObjectStorageProvider {
 			fos.write(data);
 		}
 		return key;
+	}
+
+	/**
+	 * 删除本地对象：同时清理无媒体后缀的新键与可能存在的旧后缀键。
+	 *
+	 * @param fn 对象键
+	 * @return 是否至少删除了一个文件
+	 */
+	@Override
+	public boolean delete(String fn) {
+		boolean deleted = false;
+		File bare = new File(storageDir, stripMediaExtension(fn));
+		if (bare.isFile() && bare.delete()) {
+			deleted = true;
+		}
+		File exact = new File(storageDir, fn);
+		if (!exact.equals(bare) && exact.isFile() && exact.delete()) {
+			deleted = true;
+		}
+		return deleted;
 	}
 
 	/**

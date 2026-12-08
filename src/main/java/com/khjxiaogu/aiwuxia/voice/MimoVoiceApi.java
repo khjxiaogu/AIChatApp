@@ -2,7 +2,10 @@ package com.khjxiaogu.aiwuxia.voice;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
@@ -77,6 +80,35 @@ public class MimoVoiceApi implements VoiceModel {
 	@Override
 	public boolean canProcessVoice(String roleName) {
 		return new File(sampleVoice,roleName+".mp3").exists();
+	}
+	@Override
+	public String getModelId() {
+		return "mimo";
+	}
+	@Override
+	public String getDisplayName() {
+		return "mimo";
+	}
+	/**
+	 * 已配置的音色：{@code save/mimovoice} 下每个 {@code <角色名>.mp3} 样本即一个音色。
+	 *
+	 * @return 音色（角色）名称列表，永不为 null
+	 */
+	@Override
+	public List<String> getVoiceNames() {
+		List<String> names = new ArrayList<>();
+		File[] files = sampleVoice.listFiles();
+		if (files == null) {
+			return names;
+		}
+		for (File file : files) {
+			String name = file.getName();
+			if (file.isFile() && name.toLowerCase().endsWith(".mp3")) {
+				names.add(name.substring(0, name.length() - 4));
+			}
+		}
+		Collections.sort(names);
+		return names;
 	}
 	@Override
 	public boolean isHinted(String modelName) {

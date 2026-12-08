@@ -18,6 +18,7 @@ import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MutableMessageContents;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.vision.QwenImageApi;
 
 /**
@@ -265,7 +266,7 @@ public class QwenImageMcp implements ToolProvider {
 				continue;
 			}
 			String id = tos.uploadIfNotExists(image.data, output == null ? null : output::addUsage);
-			content.append(prefix + "，图片id为：" + id + "。");
+			content.append(prefix + "，图片id为：" + ObjectId.shortId(id) + "。");
 			content.addRaw(new ImageContent(id));
 		}
 		if (content.isEmpty()) {

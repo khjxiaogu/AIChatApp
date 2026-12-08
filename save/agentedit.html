@@ -2,350 +2,181 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>智能体配置管理</title>
+    <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
+    <script src="theme.js"></script>
+    <!-- 主题变量、页头、返回主页、按钮、表单等公共样式 -->
+    <link rel="stylesheet" href="page-common.css">
     <!-- 引入 Vue2 框架 -->
     <script src="vue.js"></script>
     <style>
-        * {
-            box-sizing: border-box;
-        }
-		#app {
-		width:90vw;
-		}
-        body {
-            background: linear-gradient(145deg, #f0f4fc 0%, #e6edf6 100%);
-            font-family: 'Segoe UI', 'Roboto', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-            margin: 0;
-            padding: 32px 20px;
-            min-height: 100vh;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-        }
+        /* 本页专属样式；公共外壳见 page-common.css */
 
-        /* 主卡片容器 */
+        #app,
         .config-container {
             width: 100%;
-            background: rgba(255,255,255,0.96);
-            backdrop-filter: blur(0px);
-            border-radius: 2rem;
-            box-shadow: 0 20px 35px -12px rgba(0, 0, 0, 0.2), 0 1px 2px rgba(0,0,0,0.05);
-            overflow: hidden;
-            transition: all 0.2s;
-        }
-
-        .config-header {
-            background: #1a2c3e;
-            padding: 1.5rem 2rem;
-            color: white;
-        }
-
-        .config-header h1 {
-            margin: 0;
-            font-weight: 600;
-            font-size: 1.8rem;
-            letter-spacing: -0.3px;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .config-header .badge {
-            background: #2c5a7a;
-            padding: 4px 12px;
-            border-radius: 60px;
-            font-size: 0.75rem;
-            font-weight: 400;
-            background: #3a6b8f;
         }
 
         .config-body {
-            padding: 2rem 2rem 2rem 2rem;
+            padding: 6px 26px 26px;
         }
 
-        /* 表单样式 */
-        .field-group {
-            margin-bottom: 2rem;
-            border-bottom: 1px solid #eef2f8;
-            padding-bottom: 1rem;
+        .status-area {
+            min-height: 60px;
         }
 
-        .field-label {
-            display: flex;
-            justify-content: space-between;
-            align-items: baseline;
-            flex-wrap: wrap;
-            margin-bottom: 0.75rem;
-            font-weight: 600;
-            color: #1e2f3f;
-            font-size: 1.1rem;
+        .status-area .ui-msg {
+            margin-bottom: 1.2rem;
         }
 
-        .label-main {
-            display: flex;
-            gap: 12px;
-            align-items: baseline;
-        }
-
-        .limit-hint {
-            font-size: 0.75rem;
-            font-weight: normal;
-            color: #5c6f87;
-            background: #f0f4fa;
-            padding: 2px 8px;
-            border-radius: 20px;
-        }
-
-        .char-counter {
-            font-size: 0.75rem;
-            color: #5f7d9c;
-            background: #f8fafd;
-            padding: 2px 10px;
-            border-radius: 24px;
-        }
-
-        .counter-warning {
-            color: #c94f4f;
-            font-weight: 500;
-        }
-
-        textarea, input[type="number"] {
-            width: 100%;
-            padding: 0.9rem 1.2rem;
-            font-size: 0.95rem;
+        .config-body .ui-textarea,
+        input[type="number"].ui-input {
             font-family: 'SF Mono', 'Fira Code', monospace, system-ui;
-            border: 1.5px solid #dce5ef;
-            border-radius: 1.2rem;
-            background: #ffffff;
-            transition: 0.2s;
-            resize: vertical;
-            outline: none;
-            color: #1a2c3e;
         }
 
-        textarea:focus, input:focus {
-            border-color: #3b82f6;
-            box-shadow: 0 0 0 3px rgba(59,130,246,0.2);
-        }
-
-        input[type="number"] {
-            font-family: monospace;
+        input[type="number"].ui-input {
             font-weight: 500;
         }
 
-        .range-hint {
-            font-size: 0.7rem;
-            color: #4b6b8f;
-            margin-top: 6px;
-            margin-left: 6px;
+        .game-entry {
+            margin: 1rem 0 1.2rem;
         }
 
-        .error-msg {
-            background: #fff0f0;
-            border-left: 5px solid #e5484d;
-            padding: 12px 18px;
-            border-radius: 1rem;
-            margin-bottom: 1.8rem;
-            font-size: 0.85rem;
-            color: #b91c1c;
-            display: flex;
-            align-items: center;
-            gap: 10px;
+        /* 开始游戏：本页专属的绿色主按钮 */
+        .ui-btn--game {
+            width: 100%;
+            border-color: transparent;
+            background: linear-gradient(95deg, #2b5e2f, #1f4a22);
+            color: #fff;
+            box-shadow: 0 6px 14px -6px rgba(31, 74, 34, 0.55);
         }
 
-        .success-msg {
-            background: #e6f7ec;
-            border-left: 5px solid #2e7d32;
-            padding: 12px 18px;
-            border-radius: 1rem;
-            margin-bottom: 1.8rem;
-            color: #1f5a2a;
+        .ui-btn--game:hover {
+            border-color: transparent;
+            background: linear-gradient(95deg, #2f6834, #245227);
         }
 
         .action-buttons {
             display: flex;
             flex-wrap: wrap;
             gap: 1rem;
-            margin-top: 2rem;
+            margin-top: 1.6rem;
             justify-content: space-between;
             align-items: center;
         }
 
-        .btn {
-            border: none;
-            font-weight: 600;
-            padding: 0.85rem 2rem;
-            border-radius: 2rem;
-            font-size: 0.95rem;
-            cursor: pointer;
-            transition: all 0.2s;
-            background: #f1f5f9;
-            color: #1e3a5f;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.05);
-        }
-
-        .btn-primary {
-            background: #1e4a76;
-            color: white;
-            box-shadow: 0 4px 8px rgba(30,74,118,0.2);
-        }
-
-        .btn-primary:hover {
-            background: #0f3b5e;
-            transform: translateY(-1px);
-        }
-
-        .btn-game {
-            background: #2c5f2d;
-            color: white;
-            background: linear-gradient(95deg, #2b5e2f, #1f4a22);
-        }
-
-        .btn-game:hover {
-            background: #1d4a20;
-            transform: scale(0.98);
-        }
-
-        .btn:active {
-            transform: translateY(1px);
-        }
-
-        .btn:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
-            transform: none;
-        }
-
-        .loading-overlay {
-            display: inline-block;
-            width: 20px;
-            height: 20px;
-            border: 2px solid #eef2ff;
-            border-top-color: #1e4a76;
-            border-radius: 50%;
-            animation: spin 0.7s linear infinite;
-            margin-right: 8px;
-            vertical-align: middle;
-        }
-
-        @keyframes spin {
-            to { transform: rotate(360deg); }
-        }
-
-        .status-area {
-            min-height: 70px;
-        }
-
         hr {
-            margin: 1rem 0;
+            margin: 1.2rem 0;
             border: none;
-            border-top: 1px solid #e2edf7;
+            border-top: 1px solid var(--ui-border);
         }
 
-        .footer-note {
-            font-size: 0.7rem;
-            text-align: center;
-            color: #7c8ea0;
-            margin-top: 1.2rem;
-        }
-
-        @media (max-width: 680px) {
+        @media (max-width: 720px) {
             .config-body {
-                padding: 1.5rem;
+                padding: 4px 16px 20px;
             }
+
             .action-buttons {
                 flex-direction: column;
                 align-items: stretch;
             }
-            .btn {
-                text-align: center;
-                justify-content: center;
+
+            .action-buttons .ui-btn {
+                width: 100%;
             }
         }
     </style>
 </head>
-<body>
+<body class="ui-body">
 <div id="app">
-    <div class="config-container">
-        <div class="config-header">
-            <h1>
+    <div class="ui-page ui-page--narrow">
+    <div class="ui-shell config-container">
+        <div class="ui-head config-header">
+            <h1 class="ui-title">
                 智能体配置
-                <span class="badge" v-if="chatid">编辑模式 · ID: {{ chatid }}</span>
-                <span class="badge" v-else>新增模式</span>
+                <span class="ui-badge" v-if="chatid">编辑模式 · ID: {{ chatid }}</span>
+                <span class="ui-badge" v-else>新增模式</span>
             </h1>
+            <div class="ui-head-actions">
+                <a class="ui-back" href="index" title="返回主页">
+                    <span class="ui-back-icon" aria-hidden="true">←</span>返回主页
+                </a>
+                <button class="ui-theme-toggle" type="button" @click="toggleTheme"
+                        :aria-pressed="isDay ? 'true' : 'false'">{{ isDay ? '☀️ 白天' : '🌙 黑夜' }}</button>
+            </div>
         </div>
         <div class="config-body">
             <!-- 全局状态提示区 -->
             <div class="status-area">
-                <div v-if="loadingGlobal" class="error-msg" style="background:#eef2ff;">
-                    <span class="loading-overlay"></span> 正在同步云端配置...
+                <div v-if="loadingGlobal" class="ui-msg ui-msg--info">
+                    <span class="ui-spinner"></span> 正在同步云端配置...
                 </div>
-                <div v-if="errorMsg" class="error-msg">
+                <div v-if="errorMsg" class="ui-msg ui-msg--error">
                     {{ errorMsg }}
                 </div>
-                <div v-if="successMsg" class="success-msg">
+                <div v-if="successMsg" class="ui-msg ui-msg--success">
                     {{ successMsg }}
                 </div>
             </div>
-   			<div class="field-group">
-                <div class="field-label">
-                    <div class="label-main">
+   			<div class="ui-field">
+                <div class="ui-field-head">
+                    <div class="ui-field-label">
                         智能体名称
-                        <span class="limit-hint">上限 20 字</span>
+                        <span class="ui-hint">上限 20 字</span>
                     </div>
-                    <div class="char-counter" :class="{'counter-warning': briefLen > 20}">
+                    <span class="ui-counter" :class="{'is-warning': briefLen > 20}">
                         {{ briefLen }} / 20
-                    </div>
+                    </span>
                 </div>
-                <textarea rows="1" v-model="form.brief" placeholder="智能体对话名称" maxlength="20"></textarea>
+                <textarea class="ui-textarea" rows="1" v-model="form.brief" placeholder="智能体对话名称" maxlength="20"></textarea>
             </div>
             <!-- 核心规则 -->
-            <div class="field-group">
-                <div class="field-label">
-                    <div class="label-main">
+            <div class="ui-field">
+                <div class="ui-field-head">
+                    <div class="ui-field-label">
                         核心规则
-                        <span class="limit-hint">上限 5000 字</span>
+                        <span class="ui-hint">上限 5000 字</span>
                     </div>
-                    <div class="char-counter" :class="{'counter-warning': coreRuleLength > 5000}">
+                    <span class="ui-counter" :class="{'is-warning': coreRuleLength > 5000}">
                         {{ coreRuleLength }} / 5000
-                    </div>
+                    </span>
                 </div>
-                <textarea rows="30" v-model="form.coreRule" placeholder="定义智能体的核心行为准则、世界观铁律..." maxlength="5000"></textarea>
+                <textarea class="ui-textarea" rows="30" v-model="form.coreRule" placeholder="定义智能体的核心行为准则、世界观铁律..." maxlength="5000"></textarea>
             </div>
 
             <!-- 游戏设定 -->
-            <div class="field-group">
-                <div class="field-label">
-                    <div class="label-main">
+            <div class="ui-field">
+                <div class="ui-field-head">
+                    <div class="ui-field-label">
                         游戏设定
-                        <span class="limit-hint">上限 8000 字</span>
+                        <span class="ui-hint">上限 8000 字</span>
                     </div>
-                    <div class="char-counter" :class="{'counter-warning': gameSettingLength > 8000}">
+                    <span class="ui-counter" :class="{'is-warning': gameSettingLength > 8000}">
                         {{ gameSettingLength }} / 8000
-                    </div>
+                    </span>
                 </div>
-                <textarea rows="30" v-model="form.gameSetting" placeholder="背景故事、阵营设定、角色设定、特殊机制、叙事氛围..." maxlength="8000"></textarea>
+                <textarea class="ui-textarea" rows="30" v-model="form.gameSetting" placeholder="背景故事、阵营设定、角色设定、特殊机制、叙事氛围..." maxlength="8000"></textarea>
             </div>
 
             <!-- 上下文字数极限 -->
-            <div class="field-group">
-                <div class="field-label">
-                    <div class="label-main">
+            <div class="ui-field">
+                <div class="ui-field-head">
+                    <div class="ui-field-label">
                         上下文极限
-                        <span class="limit-hint">范围 30,000 ~ 100,000</span>
+                        <span class="ui-hint">范围 30,000 ~ 100,000</span>
                     </div>
-                    <div class="char-counter">
+                    <span class="ui-counter">
                         建议值 50,000
-                    </div>
+                    </span>
                 </div>
-                <input type="number" v-model.number="form.contextLimit" min="30000" max="100000" step="1000">
-                <div class="range-hint">上下文窗口越大，记忆细节越丰富，但会极大提升配额消耗。推荐范围 50000 左右。</div>
+                <input class="ui-input" type="number" v-model.number="form.contextLimit" min="30000" max="100000" step="1000">
+                <div class="ui-field-note">上下文窗口越大，记忆细节越丰富，但会极大提升配额消耗。推荐范围 50000 左右。</div>
             </div>
 
             <!-- 开始游戏按钮 (仅当url存在时显示) -->
-            <div v-if="form.url && form.url.trim() !== ''" style="margin: 1rem 0 1.2rem 0;">
-                <button class="btn btn-game" @click="openGame" style="width:100%;">
+            <div v-if="form.url && form.url.trim() !== ''" class="game-entry">
+                <button class="ui-btn ui-btn--game" @click="openGame">
                     开始游戏 &nbsp;→
                 </button>
             </div>
@@ -354,16 +185,17 @@
 
             <!-- 操作按钮组 -->
             <div class="action-buttons">
-                <button class="btn" @click="resetToLocalDefault" :disabled="saving">重置表单</button>
-                <button class="btn btn-primary" @click="saveConfig" :disabled="saving || loadingGlobal">
-                    <span v-if="saving" class="loading-overlay" style="border-top-color:white;"></span>
+                <button class="ui-btn ui-btn--ghost" @click="resetToLocalDefault" :disabled="saving">重置表单</button>
+                <button class="ui-btn ui-btn--primary" @click="saveConfig" :disabled="saving || loadingGlobal">
+                    <span v-if="saving" class="ui-spinner"></span>
                     {{ saving ? '保存中...' : '💾 保存设置' }}
                 </button>
             </div>
-            <div class="footer-note">
+            <div class="ui-note">
                 * 保存后配置将同步至云端，并自动刷新游戏入口状态
             </div>
         </div>
+    </div>
     </div>
 </div>
 
@@ -399,6 +231,8 @@
     new Vue({
         el: '#app',
         data: {
+            // 白天/黑夜：与其它页面共用 aiwuxia_theme 偏好
+            isDay: window.AIWuxiaTheme ? AIWuxiaTheme.isDay() : true,
             form: {
                 coreRule: '',
                 gameSetting: '',
@@ -442,6 +276,10 @@
             this.initializePage();
         },
         methods: {
+            // 白天/黑夜切换：写入与主页/用量页共用的 aiwuxia_theme
+            toggleTheme() {
+                if (window.AIWuxiaTheme) this.isDay = AIWuxiaTheme.toggle();
+            },
             // 初始化: 解析chatid，调用对应接口
             async initializePage() {
                 this.loadingGlobal = true;

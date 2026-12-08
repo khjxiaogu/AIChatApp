@@ -29,3 +29,5 @@
 
 # 本地模型部署侧磁盘缓存（内容寻址，运行期生成）
 /save/localmodel_cache/
+/aiwx_lib/
+/AIWuxia-0.0.1-SNAPSHOT.jar

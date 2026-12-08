@@ -27,9 +27,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -41,9 +44,11 @@ import com.khjxiaogu.aiwuxia.state.GsonHelper;
 import com.khjxiaogu.aiwuxia.state.ISaveData;
 import com.khjxiaogu.aiwuxia.state.Role;
 import com.khjxiaogu.aiwuxia.state.SavedData;
+import com.khjxiaogu.aiwuxia.state.history.HistoryHolder;
 import com.khjxiaogu.aiwuxia.state.history.HistoryItem;
 import com.khjxiaogu.aiwuxia.state.history.HistoryWriteContext;
 import com.khjxiaogu.aiwuxia.state.history.MemoryHistory;
+import com.khjxiaogu.aiwuxia.state.history.message.CompactContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContents;
 import com.khjxiaogu.aiwuxia.state.history.message.PlainText;
@@ -51,7 +56,10 @@ import com.khjxiaogu.aiwuxia.state.history.message.ToolCallContent;
 import com.khjxiaogu.aiwuxia.state.session.AISession;
 import com.khjxiaogu.aiwuxia.state.session.AISession.ExtraData;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
+import com.khjxiaogu.aiwuxia.subagent.HistoryCompacter;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
+import com.khjxiaogu.aiwuxia.utils.HistoryCompaction;
+import com.khjxiaogu.aiwuxia.utils.HistoryCompactor;
 import com.khjxiaogu.aiwuxia.utils.MessageReader;
 import com.khjxiaogu.webserver.loging.SimpleLogger;
 
@@ -280,17 +288,113 @@ public abstract class AIApplication {
 				}
 			}
 		} finally {
+			// 本轮收尾：先把本轮触发的后台历史压缩事务一次性提交（摘要成功才移出旧条目 + 写新摘要，
+			// 失败则零改动）。提交必须在配额结算与落盘之前，压缩用量才会计入本轮，新摘要才会随本轮持久化。
+			try {
+				state.commitCompactions();
+			} catch (Throwable t) {
+				t.printStackTrace();
+			}
 			// 本轮的可写入上下文由应用自己用 try-with-resources 结束（写过任何内容就提交进历史，
 			// 完全空白的记录才撤回），这里只负责收尾生成状态
 			logger.info("message handled "+sid);
 			state.onGenComplete();
 		}
 	}
+	/**
+	 * 请求已构建、尚未发出时触发一次后台历史压缩。
+	 * <p>
+	 * 压缩的“选块”在这里同步完成，摘要模型在后台线程与主请求并行；真正的“移出旧条目 + 写入新摘要”
+	 * 由会话在本轮收尾处统一提交（见 {@link AISession#commitCompactions()}），因此压缩结果从下一轮
+	 * 请求开始生效，本轮请求携带的是完整历史 + 上一版摘要。
+	 * </p>
+	 * <p>
+	 * 未达到阈值、历史为空或无法启动后台任务时什么都不做，静默返回。
+	 * </p>
+	 *
+	 * @param state       会话
+	 * @param history     历史容器
+	 * @param limit       触发压缩的 token 阈值
+	 * @param min         压缩后保留到 min 以下的 token 数
+	 * @param roleNameTag 摘要里的角色名标签
+	 * @param summaryTask 后台摘要任务
+	 */
+	protected void triggerHistoryCompaction(AISession state, HistoryHolder history, int limit, int min,
+			Function<Role, String> roleNameTag, HistoryCompaction.SummaryTask summaryTask) {
+		if (state == null || history == null || history.isEmpty()) {
+			return;
+		}
+		// 同一上下文上一份压缩事务先提交掉：本次选块才基于提交后的历史，不会重复摘要同一段对话
+		state.commitCompaction(history);
+		HistoryCompaction transaction = HistoryCompactor.prepare(getName(), history, limit, min, roleNameTag,
+				summaryTask);
+		if (transaction == null) {
+			// 没有达到阈值，本轮不压缩，也就不需要任何标记
+			return;
+		}
+		state.registerCompaction(transaction);
+		// 压缩已触发：在本轮回复的显示内容开头放一个标记，只给前端看、不进入模型上下文
+		markHistoryCompacted(state);
+	}
+
+	/**
+	 * 在本轮回复的显示内容开头插入「已压缩历史记录」标记。
+	 * <p>
+	 * 标记只写显示内容（{@code addToContext} 为 {@code false}），不进入模型上下文；它使用独立的内容类型
+	 * {@code compact}，纯文本前端拿到的文本为空，因此是否展示完全由前端决定（目前只有绘画页与自定义页渲染）。
+	 * 调用时机是请求已构建、正文尚未开始写入，所以标记天然落在显示内容的最前面。
+	 * </p>
+	 * <p>
+	 * 当前写入的不是助手回复（例如发给别的角色的记录）时不加；标记写入失败也只是少一个提示，
+	 * 不能影响本轮生成。
+	 * </p>
+	 *
+	 * @param state 会话
+	 */
+	private void markHistoryCompacted(AISession state) {
+		HistoryWriteContext write = state.getCurrentWrite();
+		if (write == null || write.getRole() != Role.ASSISTANT) {
+			return;
+		}
+		try {
+			write.append(new CompactContent(), false);
+		} catch (Throwable t) {
+			logger.warning("写入历史压缩标记失败：" + t);
+		}
+	}
+
+	/**
+	 * 构造「用 {@link HistoryCompacter} 生成六段摘要」的后台压缩任务。
+	 * <p>
+	 * 后台线程只在 {@code workState}（触发时拍下的会话状态工作副本）上生成摘要，绝不直接改会话；
+	 * 返回的提交动作才把摘要字段合并回会话状态，并重算上一版摘要与历史分页轮次。
+	 * </p>
+	 *
+	 * @param compacter 摘要生成器
+	 * @param state     会话
+	 * @param workState 会话历史状态的工作副本（触发时拍下的快照）
+	 * @param charaset  角色设定，用于摘要提示词
+	 * @param history   历史容器（提交时用于重算分页轮次）
+	 * @param modelHint 摘要请求使用的模型，空串表示会话默认
+	 * @return 后台压缩任务
+	 */
+	protected HistoryCompaction.SummaryTask compacterSummaryTask(HistoryCompacter compacter, AISession state,
+			Map<String, String> workState, String charaset, HistoryHolder history, String modelHint) {
+		return dialog -> {
+			compacter.compactHistory(state, workState, dialog, charaset, state::addUsage, modelHint);
+			return () -> {
+				compacter.applySummaryState(state.getHistoryState(), workState);
+				state.setLastSummary(compacter.constructHistory(state.getHistoryState()));
+				state.setDialogRows((int) (history.getContextLimit() - 5));
+			};
+		};
+	}
+
     /**
      * 提供初始提示或启动信息给会话。
      * 这是一个抽象方法，由子类实现具体的初始逻辑（例如发送欢迎消息、初始化场景等）。
      *
-     * @param state AI会话状态
+     * @param state 会话状态
      */
 	public abstract void provideInitial(AISession state);
     /**
@@ -463,6 +567,16 @@ public abstract class AIApplication {
 	public void onload(AISession state) {
 		this.provideInitial(state);
 	}
+
+	/**
+	 * 处理应用自定义的上行帧。
+	 * <p>公共协议不认识的帧会转到这里；默认忽略，子类可按需处理。</p>
+	 *
+	 * @param state 当前会话
+	 * @param frame 已解析的上行帧（一定带 type）
+	 */
+	public void onAppFrame(AISession state, JsonObject frame) {
+	}
 	/**
 	 * 本应用是否包含朗读（语音合成）服务。
 	 * <p>
@@ -475,6 +589,33 @@ public abstract class AIApplication {
 	 */
 	public boolean supportsVoice() {
 		return false;
+	}
+	/**
+	 * 是否按说话人分别配置音色（例如世界演出：每个角色一份音色，旁白没有音色）。
+	 * <p>为 {@code true} 时，前端朗读入口不再要求助手角色本身配置音色。</p>
+	 *
+	 * @return 按说话人分音色时返回 true
+	 */
+	public boolean usesPerSpeakerVoice() {
+		return false;
+	}
+
+	/**
+	 * 按说话人分音色的应用提供的“可切换语音模型的人名”列表。
+	 * <p>
+	 * 世界演出等应用的角色随世界/存档变化，而语音后端配置（{@code local-voice.json}、
+	 * {@code save/mimovoice/}、{@code volcano-voice.json}）里可能有其它世界或其它存档的角色；
+	 * 覆写本方法按当前会话返回真实存在的角色名，前端就只展示这些人的模型选择。
+	 * </p>
+	 * <p>
+	 * 默认返回 {@code null}，表示不做限定，沿用语音后端已配置的全部人名。
+	 * </p>
+	 *
+	 * @param state 当前会话
+	 * @return 人名列表；{@code null} 表示不限定
+	 */
+	public List<String> listVoiceSpeakers(AISession state) {
+		return null;
 	}
 	public CompletableFuture<Boolean> generateVoice(AISession state,String orgText,String audioId){
 		return CompletableFuture.completedFuture(false);

@@ -19,7 +19,6 @@ import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCodec;
 import com.khjxiaogu.aiwuxia.modelproxy.cache.LocalModelFileCache;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock.ResourcePermit;
-import com.khjxiaogu.aiwuxia.tools.TaskPriority;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
 
 /**
@@ -45,6 +44,22 @@ public final class H3LocalModelHandler {
 	private static final int HEALTH_TIMEOUT_MS = 10_000;
 	/** 视频生成 ETA 的安全系数：理论计算时间 × 1.15。 */
 	private static final double VIDEO_ETA_SAFETY_FACTOR = 1.15d;
+	/** 视频生成 ETA 默认额外增加的余量：30 秒（只影响预计时间，不影响计费）。 */
+	private static final long DEFAULT_VIDEO_ETA_EXTRA_MS = 30_000L;
+
+	/** 读取视频生成 ETA 的额外余量，可用 {@code -Dh3EtaExtraMs} 调整，0 表示不加。 */
+	private static long videoEtaExtraMs() {
+		String raw = System.getProperty("h3EtaExtraMs", "").trim();
+		if (raw.isEmpty()) {
+			return DEFAULT_VIDEO_ETA_EXTRA_MS;
+		}
+		try {
+			long value = Long.parseLong(raw);
+			return value >= 0L ? value : DEFAULT_VIDEO_ETA_EXTRA_MS;
+		} catch (NumberFormatException ex) {
+			return DEFAULT_VIDEO_ETA_EXTRA_MS;
+		}
+	}
 
 	private H3LocalModelHandler() {
 	}
@@ -90,7 +105,47 @@ public final class H3LocalModelHandler {
 			public Response handle(LocalModelCall<?> call, ProgressReporter progress, AttachmentFetcher fetcher) {
 				return H3LocalModelHandler.handleTyped(call, effectiveLock, resolvedBaseUrl, progress, fetcher);
 			}
+
+			@Override
+			public long estimateEtaMs(LocalModelCall<?> call) {
+				// 按动作估算：截帧/读时长 15s、配音 5min、视频生成按理论计算时间动态算出
+				try {
+					return requestEtaMs(LocalModelCodec.encodeLegacyJson(call));
+				} catch (RuntimeException ex) {
+					return 0L;
+				}
+			}
 		};
+	}
+
+	/**
+	 * 本次 H3 请求的预计总耗时（毫秒）。
+	 * <p>
+	 * 截帧、读时长、配音按动作取各自的配置；视频生成按
+	 * {@link H3VideoUsage#estimateSeconds} 的理论计算时间 × 1.15 动态算出。
+	 * </p>
+	 */
+	private static long requestEtaMs(JsonObject request) {
+		String action = JsonConfig.getTrimmed(request, "action");
+		if ("extract_frame".equals(action)) {
+			return LocalModelEta.resolve(15_000L, LocalModelEta.propertyName("h3", "extract_frame"),
+					"h3FrameEtaMs");
+		}
+		if ("video_duration".equals(action)) {
+			return LocalModelEta.resolve(15_000L, LocalModelEta.propertyName("h3", "video_duration"),
+					"h3FrameEtaMs");
+		}
+		if ("foley".equals(action) || "foley_segment".equals(action)) {
+			return LocalModelEta.resolve(300_000L, LocalModelEta.propertyName("h3", action), "h3FoleyEtaMs");
+		}
+		H3VideoApi.ModelTier tier = H3VideoApi.ModelTier.fromString(JsonConfig.getTrimmed(request, "model"));
+		int steps = JsonConfig.getInt(request, "steps", tier.defaultSteps());
+		boolean sparse = JsonConfig.getBool(request, "sparse", true);
+		int width = JsonConfig.getInt(request, "width", 864);
+		int height = JsonConfig.getInt(request, "height", 480);
+		double seconds = JsonConfig.getDouble(request, "seconds", 5d);
+		String prompt = JsonConfig.getTrimmed(request, "prompt");
+		return videoEtaMs(width, height, seconds, steps, sparse, tier, prompt);
 	}
 
 	/** 旧报文的媒体解析器：直接读 JSON 里的 Base64。 */
@@ -155,11 +210,12 @@ public final class H3LocalModelHandler {
 			// Foley 配音固定占 10 份；int8 / NVFP4 两个档位都固定占 14 份
 			// （默认锁容量也是 14，因此 H3 任务期间独占全部资源）；
 			// resourceAmount 为 0 的档位（保留给将来）退回“至少 8 份后占满剩余”的旧规则
+			long arrival = ProgressReporter.arrivalTimeOf(progress);
 			permit = ("foley".equals(action) || "foley_segment".equals(action))
-					? lock.acquire(FOLEY_RESOURCE_AMOUNT, TaskPriority.LOW)
+					? lock.acquire(FOLEY_RESOURCE_AMOUNT, arrival)
 					: tier.resourceAmount() > 0
-							? lock.acquire(tier.resourceAmount(), TaskPriority.LOW)
-							: lock.acquireAtLeast(MIN_RESOURCE_AMOUNT, TaskPriority.LOW);
+							? lock.acquire(tier.resourceAmount(), arrival)
+							: lock.acquireAtLeast(MIN_RESOURCE_AMOUNT, arrival);
 			if (request.has("reqid")) {
 				System.out.println("[H3-LocalModel] 已获取资源锁（排队 "
 						+ (System.currentTimeMillis() - queuedAt) + "ms，占用 " + permit.amount() + " 份）reqid="
@@ -179,8 +235,7 @@ public final class H3LocalModelHandler {
 				H3VideoApi.InputImage video = media.read("video", "frame.mp4");
 				int frame = JsonConfig.getInt(request, "frame", 0);
 				// 截帧与视频生成是不同 API，可分别配置预计耗时
-				progress.running("已下发 ComfyUI", LocalModelEta.resolve(15_000L,
-						LocalModelEta.propertyName("h3", "extract_frame"), "h3FrameEtaMs"));
+				progress.running("已下发 ComfyUI", requestEtaMs(request));
 				H3VideoApi.ImageResult image = api.extractFrameUnlocked(video, frame);
 				return new Response(image.data, "png");
 			}
@@ -188,8 +243,7 @@ public final class H3LocalModelHandler {
 				// 只读视频时长，供视频配音计费；返回 JSON 文本
 				H3VideoApi.InputImage video = media.read("video", "video.mp4");
 				// 只读时长，通常比生成快得多；单独给 video_duration 留覆盖项
-				progress.running("已下发 ComfyUI", LocalModelEta.resolve(15_000L,
-						LocalModelEta.propertyName("h3", "video_duration"), "h3FrameEtaMs"));
+				progress.running("已下发 ComfyUI", requestEtaMs(request));
 				double duration = api.probeVideoDuration(video);
 				JsonObject result = new JsonObject();
 				result.addProperty("duration", duration);
@@ -204,8 +258,7 @@ public final class H3LocalModelHandler {
 				H3VideoApi.InputImage video = media.read("video", "video.mp4");
 				String negative = JsonConfig.getTrimmed(request, "negative");
 				// foley / foley_segment 是不同 API：段式配音可能比整段快，可分别配置
-				progress.running("已下发 ComfyUI", LocalModelEta.resolve(300_000L,
-						LocalModelEta.propertyName("h3", action), "h3FoleyEtaMs"));
+				progress.running("已下发 ComfyUI", requestEtaMs(request));
 				H3VideoApi.FoleyResult result;
 				if ("foley_segment".equals(action)) {
 					double start = JsonConfig.getDouble(request, "start", 0d);
@@ -255,7 +308,7 @@ public final class H3LocalModelHandler {
 				throw new IllegalArgumentException("提供尾帧时必须同时提供首帧");
 			}
 			// 视频生成的预计总耗时按理论计算时间 × 1.15 动态算出，两个分支共用
-			long etaMs = videoEtaMs(width, height, seconds, steps, sparse, tier, prompt);
+			long etaMs = requestEtaMs(request);
 			if (firstVideo != null || lastVideo != null) {
 				// 视频生视频：首/尾可分别是图片或视频，由 h3-clips 工作流在 ComfyUI 内取帧/拼接
 				progress.running("已下发 ComfyUI", etaMs);
@@ -287,12 +340,17 @@ public final class H3LocalModelHandler {
 	}
 
 	/**
-	 * 视频生成的预计总耗时（毫秒）：理论计算时间 × {@value #VIDEO_ETA_SAFETY_FACTOR}。
+	 * 视频生成的预计总耗时（毫秒）：理论计算时间 × {@value #VIDEO_ETA_SAFETY_FACTOR} + 额外余量。
 	 * <p>
 	 * 理论计算时间与计费口径一致，取自 {@link H3VideoUsage#estimateSeconds}：按档位系数、
 	 * 分辨率、时长、采样步数与文本 token 推算“权重加载 + 文本编码 + 采样 + VAE 解码”的总和。
-	 * 再乘 1.15 的安全系数，覆盖排队抖动、冷缓存与显存回收后的重新加载等偏差；显式配置仍然优先
-	 * （{@code -Dh3VideoEtaMs} → {@code -Dh3EtaMs}），便于按机器实测校准。
+	 * 再乘 1.15 的安全系数，并额外加 {@value #DEFAULT_VIDEO_ETA_EXTRA_MS} 毫秒（默认 30 秒，
+	 * {@code -Dh3EtaExtraMs} 可调），覆盖排队抖动、冷缓存与显存回收后的重新加载等偏差。
+	 * 额外余量只影响预计时间，不参与计费（计费仍用 {@link H3VideoUsage}）。
+	 * 显式配置仍然优先（{@code -Dh3VideoEtaMs} → {@code -Dh3EtaMs}），便于按机器实测校准。
+	 * </p>
+	 * <p>
+	 * 只用于视频生成（int8 / NVFP4 两个档位都走这里）；Foley 配音、截帧、读时长不走本方法。
 	 * </p>
 	 *
 	 * @param width   画面宽（32 的倍数）
@@ -308,7 +366,7 @@ public final class H3LocalModelHandler {
 			H3VideoApi.ModelTier tier, String prompt) {
 		double theoreticalSeconds = H3VideoUsage.estimateSeconds(width, height, seconds, steps, sparse, tier,
 				H3VideoUsage.textTokens(prompt), H3VideoUsage.diskMbps());
-		long etaMs = (long) Math.ceil(theoreticalSeconds * VIDEO_ETA_SAFETY_FACTOR * 1000d);
+		long etaMs = (long) Math.ceil(theoreticalSeconds * VIDEO_ETA_SAFETY_FACTOR * 1000d) + videoEtaExtraMs();
 		return LocalModelEta.resolve(etaMs, LocalModelEta.propertyName("h3", "video"), "h3EtaMs");
 	}
 

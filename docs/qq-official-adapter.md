@@ -242,8 +242,8 @@ adapter.recallPrivateMessage(userId, messageId);
   | `group_id` | 可选，省略时用当前群 |
 
   工具下载后写入对象存储（`save/ircimages`，配置了 `save/config/object-storage.json` 时
-  本地+远端组合），返回 72 位内容哈希 id，例如
-  `群文件已保存，文件id：<72位id>（大小：... 字节）`，后续识别/转存/发送等工具可以直接用。
+  本地+远端组合），返回对象存储 id，例如
+  `群文件已保存，文件id：<id>（大小：... 字节）`，后续识别/转存/发送等工具可以直接用。
 - 默认下载上限 100MB，可用 `-Dqqbot_group_file_max_bytes=字节数` 调整；超过上限会直接返回失败，
   避免把大文件读进内存。
 
@@ -257,7 +257,7 @@ adapter.recallPrivateMessage(userId, messageId);
 
 | 参数 | 说明 |
 | --- | --- |
-| `file_id` | 对象存储里的 72 位文件 id（可带扩展名） |
+| `file_id` | 对象存储里的文件 id |
 | `name` | 发送时的文件名，含扩展名，例如 `报告.pdf`；只写文件名，不能带路径 |
 
 QQ 官方协议按 `file_type=4` 上传：

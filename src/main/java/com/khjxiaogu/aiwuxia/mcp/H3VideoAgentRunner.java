@@ -10,6 +10,7 @@ import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelGateway;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
+import com.khjxiaogu.aiwuxia.objectstorage.Base64IdStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.DelegatingStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.LocalStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
@@ -184,13 +185,15 @@ public final class H3VideoAgentRunner {
 			try {
 				com.google.gson.JsonObject cfg = com.google.gson.JsonParser
 						.parseString(FileUtil.readString(config)).getAsJsonObject();
-				ObjectStorageProvider storage = new DelegatingStorage(LOCAL_STORAGE, new TOStorage(cfg));
+				// 与生产一致：存储层 id 用完整 Base64，磁盘/TOS 键仍是内容哈希
+				ObjectStorageProvider storage = Base64IdStorage
+						.wrap(new DelegatingStorage(LOCAL_STORAGE, new TOStorage(cfg)));
 				return new StorageSetup(storage, true);
 			} catch (Exception ex) {
 				System.err.println("TOS 初始化失败，退回仅本地：" + ex.getMessage());
 			}
 		}
-		return new StorageSetup(new LocalStorage(LOCAL_STORAGE), false);
+		return new StorageSetup(Base64IdStorage.wrap(new LocalStorage(LOCAL_STORAGE)), false);
 	}
 
 	/** 对象存储选择结果。 */

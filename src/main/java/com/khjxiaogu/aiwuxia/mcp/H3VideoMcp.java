@@ -1,10 +1,12 @@
 package com.khjxiaogu.aiwuxia.mcp;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -15,17 +17,22 @@ import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
+import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelReferences;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
+import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.modelproxy.api.AttachmentRef;
 import com.khjxiaogu.aiwuxia.modelproxy.api.H3Params;
 import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectRedirects;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
 import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 import com.khjxiaogu.aiwuxia.vision.FoleyVideoUsage;
@@ -214,6 +221,11 @@ public class H3VideoMcp implements ToolProvider {
 						"视频时长（秒），" + durationHint + "；代码会向上吸附到 H3 的 17k+5 帧格。", "时长（秒）")
 				.presenter(ToolCallPresenter.ofArgument(effectiveMode.displayName(), "prompt"))
 				.tool((data, output, manager) -> {
+					// 先确认 H3 模型有可用节点：不在线时直接失败，不创建任务、不进入后台队列
+					if (!LocalModel.hasOnlineService(ModelType.H3)) {
+						return CompletableFuture.completedFuture(
+								ToolResult.failure(LocalModelServiceMessages.H3_UNAVAILABLE));
+					}
 					ToolJob.Body work = job -> {
 						try {
 							JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
@@ -365,6 +377,14 @@ public class H3VideoMcp implements ToolProvider {
 		} catch (IOException ex) {
 			System.err.println("[H3] 读取对象类型失败，改用链接/扩展名判断：" + objectId + " 错误=" + ex.getMessage());
 		}
+		if (!mime.startsWith("image/") && !mime.startsWith("video/") && objectId != null) {
+			// 本地模型上传到对象存储、按 url/id 返回的文件没有本地副本，链接里也可能不带扩展名：
+			// 用登记重定向时 HEAD 到的内容类型判断图片/视频，避免“链接不带扩展名就判成参数错误”
+			ObjectRedirects.Redirect redirect = ObjectRedirects.get().redirectOf(objectId);
+			if (redirect != null) {
+				mime = redirect.contentType;
+			}
+		}
 		if (!mime.startsWith("image/") && !mime.startsWith("video/") && RemoteUrl.isHttp(text)) {
 			mime = RemoteUrl.probeContentType(text);
 		}
@@ -458,6 +478,11 @@ public class H3VideoMcp implements ToolProvider {
 						"长度（秒）")
 				.presenter(ToolCallPresenter.ofArgument("视频配音", "prompt"))
 				.tool((data, output, manager) -> {
+					// 先确认 H3 模型有可用节点：不在线时直接失败，不创建任务、不进入后台队列
+					if (!LocalModel.hasOnlineService(ModelType.H3)) {
+						return CompletableFuture.completedFuture(
+								ToolResult.failure(LocalModelServiceMessages.H3_UNAVAILABLE));
+					}
 					ToolJob.Body work = job -> {
 						try {
 							JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
@@ -509,7 +534,7 @@ public class H3VideoMcp implements ToolProvider {
 							if (output != null) {
 								output.addUsage(new FoleyVideoUsage(duration));
 							}
-							return ToolResult.of("视频配音完成，视频id为：" + id + "。",
+							return ToolResult.of("视频配音完成，视频id为：" + ObjectId.shortId(id) + "。",
 									new VideoContent(id, "视频配音"));
 						} catch (IllegalArgumentException ex) {
 							return ToolResult.text("参数错误：" + ex.getMessage());
@@ -530,8 +555,16 @@ public class H3VideoMcp implements ToolProvider {
 			throws Exception {
 		long timeoutMillis = TimeUnit.MINUTES.toMillis(60);
 		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink).get(61, TimeUnit.MINUTES);
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
-			throw new IllegalStateException("本地模型没有返回配音视频");
+		String reason = modelErrorReason(result);
+		if (reason != null) {
+			throw new IllegalStateException(reason.isEmpty() ? "本地视频服务没有返回配音视频，请稍后重试。" : reason);
+		}
+		if (result == null || !result.hasData()) {
+			throw new IllegalStateException("本地视频服务没有返回配音视频，请稍后重试。");
+		}
+		byte[] data = result.data();
+		if (data == null || data.length == 0) {
+			throw new IllegalStateException("本地视频服务没有返回配音视频，请稍后重试。");
 		}
 		String rawFormat = result.format == null ? "" : result.format.trim();
 		String format = rawFormat.toLowerCase();
@@ -546,7 +579,7 @@ public class H3VideoMcp implements ToolProvider {
 				duration = 0d;
 			}
 		}
-		return new FoleyGeneration(result.bodyData, duration);
+		return new FoleyGeneration(data, duration);
 	}
 
 	/** Foley 结果：视频字节 + 部署端从 PreviewAny(10) 读出的时长。 */
@@ -575,6 +608,11 @@ public class H3VideoMcp implements ToolProvider {
 				.putOptionalParam("frame", "帧号，默认 0（首帧）；-1 末帧，-2 倒数第二帧", "帧号")
 				.presenter(ToolCallPresenter.ofArgument("视频截帧", "video"))
 				.tool((data, output, manager) -> {
+					// 先确认 H3 模型有可用节点：不在线时直接失败，不创建任务、不进入后台队列
+					if (!LocalModel.hasOnlineService(ModelType.H3)) {
+						return CompletableFuture.completedFuture(
+								ToolResult.failure(LocalModelServiceMessages.H3_UNAVAILABLE));
+					}
 					ToolJob.Body work = job -> {
 						try {
 							JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
@@ -598,7 +636,7 @@ public class H3VideoMcp implements ToolProvider {
 							byte[] imageBytes = extractFrame(LocalModelCall.h3(reqid, params, attachments), job);
 							String imageId = tos.uploadIfNotExists(imageBytes, ".png",
 									output == null ? null : output::addUsage);
-							return ToolResult.of("视频帧已截取，图片id为：" + imageId + "。",
+							return ToolResult.of("视频帧已截取，图片id为：" + ObjectId.shortId(imageId) + "。",
 									new ImageContent(imageId, "视频截帧"));
 						} catch (IllegalArgumentException ex) {
 							return ToolResult.text("参数错误：" + ex.getMessage());
@@ -623,11 +661,22 @@ public class H3VideoMcp implements ToolProvider {
 	 */
 	static byte[] extractFrame(LocalModelCall<H3Params> call, Consumer<ToolProgress> sink) throws Exception {
 		long timeoutMillis = TimeUnit.MINUTES.toMillis(30);
-		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink).get(31, TimeUnit.MINUTES);
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
-			throw new IllegalStateException("本地 H3 模型没有返回视频帧");
+		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink).get(61, TimeUnit.MINUTES);
+		String reason = modelErrorReason(result);
+		if (reason != null) {
+			throw new IllegalStateException(reason.isEmpty() ? "本地视频服务没有返回视频帧，请稍后重试。" : reason);
 		}
-		return result.bodyData;
+		if (result == null || !result.hasData()) {
+			throw new IllegalStateException("本地视频服务没有返回视频帧，请稍后重试。");
+		}
+		if ("json".equalsIgnoreCase(result.format == null ? "" : result.format.trim())) {
+			throw new IllegalStateException("本地视频服务没有返回视频帧，请稍后重试。");
+		}
+		byte[] data = result.data();
+		if (data == null || data.length == 0) {
+			throw new IllegalStateException("本地视频服务没有返回视频帧，请稍后重试。");
+		}
+		return data;
 	}
 
 	/**
@@ -743,14 +792,22 @@ public class H3VideoMcp implements ToolProvider {
 		// 本地模型通道内部按 timeoutMillis 等待，这里多留一分钟给回传与解码
 		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink)
 				.get(GENERATE_TIMEOUT_MINUTES + 1, TimeUnit.MINUTES);
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
-			throw new IllegalStateException("本地 H3 模型没有返回视频");
+		String reason = modelErrorReason(result);
+		if (reason != null) {
+			throw new IllegalStateException(reason.isEmpty() ? "本地视频服务没有返回视频，请稍后重试。" : reason);
+		}
+		if (result == null || !result.hasData()) {
+			throw new IllegalStateException("本地视频服务没有返回视频，请稍后重试。");
 		}
 		String format = result.format == null ? "" : result.format.trim().toLowerCase();
 		if (!isVideoFormat(format)) {
-			throw new IllegalStateException("本地 H3 模型返回了非视频结果：" + format);
+			throw new IllegalStateException("本地视频服务没有返回视频，请稍后重试。");
 		}
-		return List.of(new H3VideoApi.VideoResult("h3.mp4", "video", "output", result.bodyData));
+		byte[] data = result.data();
+		if (data == null || data.length == 0) {
+			throw new IllegalStateException("本地视频服务没有返回视频，请稍后重试。");
+		}
+		return List.of(new H3VideoApi.VideoResult("h3.mp4", "video", "output", data));
 	}
 
 	/** 是否是视频格式名（mp4/webm/... 或 video/*）。 */
@@ -790,16 +847,87 @@ public class H3VideoMcp implements ToolProvider {
 			return ToolResult.failure("视频生成失败：没有可保存的视频数据。");
 		}
 		String name = mode == null ? "H3 生成视频" : mode.displayName();
-		return ToolResult.of("视频生成成功，视频id为：" + firstId + "。", new VideoContent(firstId, name));
+		return ToolResult.of("视频生成成功，视频id为：" + ObjectId.shortId(firstId) + "。", new VideoContent(firstId, name));
+	}
+
+	/**
+	 * 从本地模型返回的 JSON 错误里提取可读原因。
+	 *
+	 * @param result 本地模型结果
+	 * @return null 表示不是 JSON 错误；空串表示是错误但没有可用原因
+	 */
+	private static String modelErrorReason(ModelGenerationResult result) {
+		if (result != null && result.isUrlBacked()) {
+			// 对象存储重定向结果不是错误
+			return null;
+		}
+		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+			return null;
+		}
+		String format = result.format == null ? "" : result.format.trim();
+		String text = new String(result.bodyData, StandardCharsets.UTF_8).trim();
+		if (!"json".equalsIgnoreCase(format) && !text.startsWith("{")) {
+			return null;
+		}
+		try {
+			JsonObject json = JsonParser.parseString(text).getAsJsonObject();
+			if (json.has("error") && !json.get("error").isJsonNull()) {
+				return sanitizeReason(json.get("error").getAsString());
+			}
+		} catch (RuntimeException ignored) {
+			// 不是合法 JSON：按无可用原因处理
+		}
+		return "";
+	}
+
+	/**
+	 * 把底层错误整理成用户能看懂的原因：保留业务原因，去掉堆栈、异常类名和内部实现细节。
+	 *
+	 * @param raw 原始错误文本
+	 * @return 可展示原因；无法展示时返回空串
+	 */
+	private static String sanitizeReason(String raw) {
+		if (raw == null) {
+			return "";
+		}
+		String text = raw.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').trim();
+		if (text.contains("Exception") || text.contains("at java.") || text.contains("java.")
+				|| text.contains("com.") || text.contains(".java:") || text.contains("NullPointer")
+				|| text.contains("Stack") || text.contains("handler returned null")) {
+			return "";
+		}
+		text = text.replace("ComfyUI", "本地视频服务")
+				.replace("prompt_id", "任务 id")
+				.replace("handler error", "")
+				.replace("unknown h3 error", "")
+				.trim();
+		if ("missing h3 prompt".equals(text)) {
+			return "缺少视频提示词。";
+		}
+		if ("missing foley prompt".equals(text)) {
+			return "缺少音效提示词。";
+		}
+		if (text.startsWith("unknown h3 action")) {
+			return "不支持的视频操作。";
+		}
+		if ("Connection timeout".equalsIgnoreCase(text)) {
+			return "本地视频服务连接超时，请稍后重试。";
+		}
+		if (text.length() > 200) {
+			text = text.substring(0, 200) + "…";
+		}
+		return text;
 	}
 
 	/** 把底层异常转成便于模型理解的提示。 */
 	private static String failureMessage(Throwable ex) {
 		String message = QwenImageMcp.rootMessage(ex);
-		if (message != null && message.contains("no local model found")) {
-			return "本地模型服务未连接（H3 通道），请先启动 LocalModelConnectionService。";
+		if (message != null
+				&& (message.contains("no local model found") || message.contains("service disabled"))) {
+			return LocalModelServiceMessages.H3_UNAVAILABLE;
 		}
-		return message;
+		String reason = sanitizeReason(message);
+		return reason.isEmpty() ? "本地视频服务暂时不可用，请稍后重试。" : reason;
 	}
 
 	/**

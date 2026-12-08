@@ -25,7 +25,10 @@ package com.khjxiaogu.aiwuxia.voice;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
@@ -50,7 +53,9 @@ public class VolcanoVoiceApi implements VoiceModel {
 	@SuppressWarnings("unchecked")
 	public VolcanoVoiceApi(File file) throws JsonSyntaxException, IOException {
 		super();
-		this.botids=gs.fromJson(FileUtil.readString(ConfigPaths.volcanoVoice(file)), Map.class);
+		Map<String, String> loaded = gs.fromJson(FileUtil.readString(ConfigPaths.volcanoVoice(file)), Map.class);
+		// 配置文件为空或只有空白时 fromJson 返回 null：按“没有音色”处理，避免后续 NPE
+		this.botids = loaded == null ? new HashMap<>() : loaded;
 	}
 	@Override
 	public CompletableFuture<ModelGenerationResult> getAudioData(String roleName, String uid, String text, String rid,
@@ -83,6 +88,23 @@ public class VolcanoVoiceApi implements VoiceModel {
 	@Override
 	public boolean canProcessVoice(String roleName) {
 		return botids.containsKey(roleName);
+	}
+	@Override
+	public String getModelId() {
+		return "volcano";
+	}
+	@Override
+	public String getDisplayName() {
+		return "豆包";
+	}
+	/**
+	 * 已配置的音色：{@code save/config/volcano-voice.json} 里的角色名。
+	 *
+	 * @return 音色（角色）名称列表，永不为 null
+	 */
+	@Override
+	public List<String> getVoiceNames() {
+		return new ArrayList<>(botids.keySet());
 	}
 	@Override
 	public boolean isHinted(String modelName) {

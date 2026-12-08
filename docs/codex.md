@@ -203,7 +203,7 @@ Codex 产出的图片有三类来源，都会被识别：
 | 工具 | 方向 | 参数 | 说明 |
 |---|---|---|---|
 | `codex_pull_file` | 对象存储 → 项目固定目录 | `file_id`、`name`（`thread_id`、`overwrite` 可选） | 写到 `<cwd>/ai_files/<name>`；`name` 只能是纯文件名（可带扩展名，如 `icon.png`）；同名已存在时默认拒绝，`overwrite=true` 才覆盖 |
-| `codex_push_file` | 项目固定目录 → 对象存储 | `name`（`thread_id` 可选） | 读取 `<cwd>/ai_files/<name>`，按内容寻址上传（不带扩展名，72 位 id） |
+| `codex_push_file` | 项目固定目录 → 对象存储 | `name`（`thread_id` 可选） | 读取 `<cwd>/ai_files/<name>`，按内容寻址上传（不带扩展名；对外返回服务端 id） |
 
 约束与行为：
 

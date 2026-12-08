@@ -8,6 +8,7 @@ import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.state.history.message.FileContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
@@ -31,9 +32,6 @@ public final class MediaOutputMcp {
 
 	/** 媒体描述的最大长度：描述会进入网页 alt/下载文件名与模型上下文。 */
 	private static final int MAX_DESCRIPTION_LENGTH = 120;
-
-	/** 媒体 id 的标准长度（16 进制内容哈希）。 */
-	private static final int MEDIA_ID_LENGTH = 72;
 
 	private MediaOutputMcp() {
 	}
@@ -77,7 +75,7 @@ public final class MediaOutputMcp {
 	 */
 	public static ToolData createSendVideo(ObjectStorageProvider tos) {
 		return new ToolData.Builder("send_video",
-				"把已生成/上传的视频发送到当前对话：video_id 传 72 位视频 id。"
+				"把已生成/上传的视频发送到当前对话：video_id 传对象存储视频 id。"
 						+ "只有需要让用户直接看到视频时才调用；如果只是告知视频 id，不必调用本工具。")
 				.sessionOnly()
 				.orderSensitive()
@@ -151,7 +149,8 @@ public final class MediaOutputMcp {
 	 */
 	public static ToolData createSendFileForChat(ObjectStorageProvider tos) {
 		return new ToolData.Builder("send_file",
-				"把对象存储里的文件以指定文件名发送到当前聊天。file_id 传 72 位文件 id，"
+				"把对象存储里的文件以指定文件名发送到当前聊天。file_id 传对象存储文件 id"
+						+ "，"
 						+ "name 传接收者看到的文件名（含扩展名，例如 报告.pdf，不能带路径）。"
 						+ "只有需要把文件直接发给用户时才调用；仅告知文件 id 时不必调用本工具。")
 				.sessionOnly()
@@ -182,22 +181,22 @@ public final class MediaOutputMcp {
 				}).build();
 	}
 
-	/** 图片 id 不存在时的统一提示（顺带提示长度错误这一常见原因）。 */
+	/** 图片 id 不存在时的统一提示（顺带提示格式错误这一常见原因）。 */
 	private static ToolResult missingImage(String fn) {
 		return ToolResult.text("图片id不存在"
-				+ (fn.length() == MEDIA_ID_LENGTH ? "" : "，该错误是因为图片ID长度不是72导致，请检查输入") + "。");
+				+ (ObjectId.isId(fn) ? "" : "，请确认传入的是对象存储id") + "。");
 	}
 
-	/** 视频 id 不存在时的统一提示（顺带提示长度错误这一常见原因）。 */
+	/** 视频 id 不存在时的统一提示（顺带提示格式错误这一常见原因）。 */
 	private static ToolResult missingVideo(String fn) {
 		return ToolResult.text("视频id不存在"
-				+ (fn.length() == MEDIA_ID_LENGTH ? "" : "，该错误是因为视频ID长度不是72导致，请检查输入") + "。");
+				+ (ObjectId.isId(fn) ? "" : "，请确认传入的是对象存储id") + "。");
 	}
 
-	/** 文件 id 不存在时的统一提示（顺带提示长度错误这一常见原因）。 */
+	/** 文件 id 不存在时的统一提示（顺带提示格式错误这一常见原因）。 */
 	private static ToolResult missingFile(String fn) {
 		return ToolResult.text("文件id不存在"
-				+ (fn.length() == MEDIA_ID_LENGTH ? "" : "，该错误是因为文件ID长度不是72导致，请检查输入") + "。");
+				+ (ObjectId.isId(fn) ? "" : "，请确认传入的是对象存储id") + "。");
 	}
 
 	/**

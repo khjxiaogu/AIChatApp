@@ -33,6 +33,7 @@ import com.khjxiaogu.aiwuxia.state.Role;
 import com.khjxiaogu.aiwuxia.state.history.HistoryItem;
 import com.khjxiaogu.aiwuxia.state.history.HistoryWriteContext;
 import com.khjxiaogu.aiwuxia.state.history.MutableHistoryItem;
+import com.khjxiaogu.aiwuxia.state.history.message.CompactContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContents;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
@@ -280,12 +281,13 @@ class SessionWriteContext implements HistoryWriteContext {
 			return;
 		if (pending) {
 			// 新记录按内容结算：写过任何内容（正文、上下文内容、思维链/工具调用）就提交进历史，
-			// 只有完全空白的记录才撤回
+			// 只有完全空白的记录才撤回。只有一条历史压缩标记也算空白：模型调用失败时不能留下空回复。
 			synchronized (writeLock) {
 				MessageContents display = item.getDisplayContent();
 				MessageContents context = item.getContextContent();
 				MessageContents reasoning = item.getReasoningContent();
-				boolean written = (display != null && !display.isEmpty()) || (context != null && !context.isEmpty())
+				boolean written = (display != null && !display.isEmpty() && !CompactContent.isOnlyMarkers(display))
+						|| (context != null && !context.isEmpty())
 						|| (reasoning != null && !reasoning.isEmpty());
 				if (written) {
 					if (!published) {

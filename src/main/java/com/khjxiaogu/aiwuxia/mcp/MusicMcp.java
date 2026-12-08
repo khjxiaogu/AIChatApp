@@ -27,6 +27,7 @@ import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallManager;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.modelproxy.api.SvsOptions;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
@@ -329,7 +330,7 @@ public class MusicMcp implements ToolProvider {
 		}
 		if (!LocalModel.hasOnlineService(ModelType.SVS)) {
 			return CompletableFuture.completedFuture(ToolResult.text(
-					"信息：本地歌声合成服务未连接（SVS 通道），请先启动 LocalModelConnectionService。"));
+					"信息：" + LocalModelServiceMessages.SVS_UNAVAILABLE));
 		}
 		SvsOptions options;
 		try {
@@ -345,7 +346,15 @@ public class MusicMcp implements ToolProvider {
 		String reqid = UUID.randomUUID().toString();
 		return LocalModel.requireSvs(reqid, url, null, options).thenApply(vg -> {
 			try {
-				FileUtil.transfer(vg.bodyData, fileout);
+				// 对象存储费：只有客户端自行上传对象存储、按 url/id 返回的音频才带这笔费用
+				if (vg != null) {
+					vg.addStorageFee(output == null ? null : output::addUsage);
+				}
+				byte[] audio = vg == null ? null : vg.data();
+				if (audio == null || audio.length == 0) {
+					return ToolResult.failure("信息：歌声合成失败，本地模型没有返回音频数据。");
+				}
+				FileUtil.transfer(audio, fileout);
 				return ToolResult.text("文件名：" + fileout.getName() + "\n信息：角色歌声已生成并放入合成目录。");
 			} catch (IOException e) {
 				e.printStackTrace();

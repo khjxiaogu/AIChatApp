@@ -50,7 +50,9 @@ import com.google.gson.JsonParser;
  * {
  *   "host": "example.com",
  *   "ws_host": "ws.example.com",
- *   "reader_host": "www.example.com"
+ *   "reader_host": "www.example.com",
+ *   "secure": true,
+ *   "ws_secure": true
  * }
  * </pre>
  * <p>
@@ -59,10 +61,17 @@ import com.google.gson.JsonParser;
  * 写成 {@code http://} 会得到 ws/http 地址）。{@code reader_host} 可选，缺省时与 {@code host} 相同。
  * </p>
  * <p>
+ * {@code secure} / {@code ws_secure} 可选，分别是网页/HTTP 与 WebSocket 的<b>加密开关</b>。
+ * 不写时按 {@code host} / {@code ws_host} 自带的协议推断，裸域名默认加密（{@code https}/{@code wss}）。
+ * 域名本身带协议时以协议为准，这两个布尔字段只在域名没写协议时覆盖默认值，
+ * 因此本地或内网可以用裸域名 + {@code "secure": false} 走明文 {@code http}/{@code ws}。
+ * </p>
+ * <p>
  * {@code ws_host} 可选，<b>专门决定 WebSocket 的 host</b>，与网页/HTTP 使用的 {@code host} 分开：
  * 例如网页走 {@code example.com}，而 WebSocket 走 {@code ws.example.com} 或另一个端口。
  * 缺省（空值）时 WebSocket 与 {@code host} 相同；显式写 {@code ws://...} / {@code http://...}
- * 会得到非加密的 {@code ws://} 地址，写裸域名时沿用 {@code host} 的加密设置。
+ * 会得到非加密的 {@code ws://} 地址，写裸域名时沿用 {@code ws_secure}（未配置时即 {@code secure}）。
+ * 这里另外支持驼峰别名 {@code wsSecure} / {@code readerHost}。
  * </p>
  */
 public final class SiteConfig {
@@ -133,8 +142,27 @@ public final class SiteConfig {
 	 * @return 站点配置
 	 */
 	public static SiteConfig of(String raw, String wsRaw) {
-		Parsed site = parse(raw, true);
-		Parsed ws = parse(wsRaw, site.secure);
+		return of(raw, wsRaw, null, null);
+	}
+
+	/**
+	 * 解析站点域名、WebSocket 域名，并允许显式指定加密开关。
+	 * <p>
+	 * {@code secure} / {@code wsSecure} 为 {@code null} 时沿用原有规则：域名自带
+	 * {@code http://} / {@code https://} 等协议时以协议为准，没写协议时默认加密。
+	 * 传入非空布尔值后，只有域名没写协议时才会用它覆盖默认值，用于“裸域名 + 明文
+	 * ws/http”的本地或内网部署。
+	 * </p>
+	 *
+	 * @param raw      站点域名（裸域名、host:port 或完整 URL）；null/空白表示未配置
+	 * @param wsRaw    WebSocket 域名；null/空白表示与 {@code raw} 相同
+	 * @param secure   网页 / HTTP 是否加密；null 表示按域名协议、缺省加密
+	 * @param wsSecure WebSocket 是否加密；null 表示按 {@code wsRaw} 的协议，缺省与站点一致
+	 * @return 站点配置
+	 */
+	public static SiteConfig of(String raw, String wsRaw, Boolean secure, Boolean wsSecure) {
+		Parsed site = parse(raw, secure != null ? secure.booleanValue() : true);
+		Parsed ws = parse(wsRaw, wsSecure != null ? wsSecure.booleanValue() : site.secure);
 		return new SiteConfig(site.host, site.secure, "", ws.host, ws.secure);
 	}
 
@@ -199,6 +227,11 @@ public final class SiteConfig {
 	 * 文件不存在时返回未配置状态；内容不合法时提示一次并回退到未配置状态，
 	 * 避免一个写坏的配置把整个站点（尤其是前端页面）卡死。
 	 * </p>
+	 * <p>
+	 * 除 {@code host} / {@code ws_host} / {@code reader_host} 外，还支持可选的
+	 * {@code secure} / {@code ws_secure} 加密开关；键名同时接受驼峰写法
+	 * （{@code wsHost}、{@code wsSecure}、{@code readerHost}）。
+	 * </p>
 	 *
 	 * @param file 配置文件，可为 null
 	 * @return 站点配置
@@ -211,8 +244,13 @@ public final class SiteConfig {
 			String ws = JsonConfig.getNonBlankString(cfg, "ws_host");
 			if (ws == null || ws.isEmpty())
 				ws = JsonConfig.getNonBlankString(cfg, "wsHost");
-			SiteConfig site = of(JsonConfig.getNonBlankString(cfg, "host"), ws);
+			SiteConfig site = of(
+				JsonConfig.getNonBlankString(cfg, "host"), ws,
+				optionalBool(cfg, "secure"),
+				optionalBool(cfg, "ws_secure", "wsSecure"));
 			String reader = JsonConfig.getNonBlankString(cfg, "reader_host");
+			if (reader == null || reader.isEmpty())
+				reader = JsonConfig.getNonBlankString(cfg, "readerHost");
 			if (reader != null && !reader.isEmpty())
 				return new SiteConfig(site.host, site.secure, of(reader).host, site.wsHost, site.wsSecure);
 			return site;
@@ -224,6 +262,22 @@ public final class SiteConfig {
 			}
 			return of(null);
 		}
+	}
+
+	/**
+	 * 读取可空布尔字段：缺键或 JSON null 时返回 {@code null}，
+	 * 便于区分“未配置”与显式 {@code false}。
+	 *
+	 * @param json 配置对象
+	 * @param keys 候选键名，按顺序取第一个存在的
+	 * @return 布尔值；未配置时返回 {@code null}
+	 */
+	private static Boolean optionalBool(JsonObject json, String... keys) {
+		if (keys != null)
+			for (String key : keys)
+				if (JsonConfig.has(json, key))
+					return Boolean.valueOf(JsonConfig.getBool(json, key, false));
+		return null;
 	}
 
 	/**

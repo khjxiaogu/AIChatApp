@@ -12,6 +12,7 @@ import com.khjxiaogu.aiwuxia.llm.AttachmentResolver;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.state.history.message.AudioContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
@@ -23,9 +24,14 @@ import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
  */
 public final class MultimediaSupport {
 
-	/** 文本中的图片 ID：兼容“图片id为：xxx”“图片id：xxx”“image id: xxx”等写法。 */
-	private static final Pattern IMAGE_ID = Pattern.compile(
-			"(?i)(?:图片|图像|image)\\s*id\\s*(?:为|是)?\\s*[:：]?\\s*([0-9a-f]{72}(?:\\.[0-9a-z]{1,16})?)");
+	/**
+	 * 文本中的图片 ID：兼容“图片id为：xxx”“图片id：xxx”“image id: xxx”等写法。
+	 * <p>
+	 * id 接受对象存储 id（短 id 或完整 id），可带扩展名。
+	 * </p>
+	 */
+	private static final Pattern IMAGE_ID = Pattern.compile("(?i)(?:图片|图像|image)\\s*id\\s*(?:为|是)?\\s*[:：]?\\s*"
+			+ "([0-9a-fA-F]{72}|[A-Za-z0-9_-]{16}(?:[A-Za-z0-9_-]{4}){0,8})(?:\\.([0-9a-z]{1,16}))?");
 
 	private MultimediaSupport() {
 	}
@@ -98,7 +104,11 @@ public final class MultimediaSupport {
 		if (extractImageIds && !containsImage(attachments)) {
 			Matcher matcher = IMAGE_ID.matcher(text);
 			while (matcher.find()) {
-				String id = matcher.group(1);
+				String suffix = matcher.group(2) == null ? "" : matcher.group(2);
+				String id = ObjectId.toHexResolved(matcher.group(1) + suffix);
+				if (id == null) {
+					continue;
+				}
 				addMedia(attachments, seen, new ImageContent(id));
 			}
 		}

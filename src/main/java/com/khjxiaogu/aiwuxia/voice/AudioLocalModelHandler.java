@@ -6,6 +6,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
 import com.google.gson.JsonElement;
@@ -18,10 +19,11 @@ import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.RequestHandler;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelClient.Response;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
+import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock.ResourcePermit;
-import com.khjxiaogu.aiwuxia.tools.TaskPriority;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
+import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
 
 /**
  * 本地语音合成（TTS）的请求处理器。
@@ -100,6 +102,12 @@ public final class AudioLocalModelHandler {
 			@Override
 			public Response handle(JsonObject request, ProgressReporter progress) {
 				return AudioLocalModelHandler.handle(request, effectiveLock, base, path, fallbackFormat, progress);
+			}
+
+			@Override
+			public long estimateEtaMs(LocalModelCall<?> call) {
+				// 本机 TTS 的预计耗时（-DttsEtaMs 可调）
+				return Long.getLong("ttsEtaMs", 8000L);
 			}
 		};
 	}
@@ -209,7 +217,7 @@ public final class AudioLocalModelHandler {
 		}
 		// 语音合成与其它本地模型共享资源锁（占 1 份）：等待期间上报排队，拿到锁后再下发
 		progress.queued("等待本地语音资源");
-		try (ResourcePermit permit = lock.acquire(TTS_RESOURCE_AMOUNT, TaskPriority.NORMAL)) {
+		try (ResourcePermit permit = lock.acquire(TTS_RESOURCE_AMOUNT, ProgressReporter.arrivalTimeOf(progress))) {
 			if (hasLocalClient()) {
 				// 本机 TTS 客户端主动接入了部署通道：请求转给它，音频由它回调完成
 				return relay(request, progress);
@@ -220,6 +228,17 @@ public final class AudioLocalModelHandler {
 
 	/**
 	 * 把朗读请求转发给主动接入本进程的 TTS 客户端，并等待它的 HTTP 回调。
+	 * <p>
+	 * 转发走 {@link LocalModel#forward(ModelType, String, JsonObject)} 而不是普通请求：主动接入的
+	 * TTS 客户端（例如 GPT-SoVITS 的 {@code localemp.py}）不会上报心跳和排队报文，所以不能套用
+	 * 普通请求的 5 分钟超时与排队核对，否则合成稍慢就会被判失败。这里只把请求送出去并等回调，
+	 * 任务存活由本连接器每 20 秒发往服务器的心跳负责续期。
+	 * <p>
+	 * 两种结束方式：合成结束后客户端回传音频；合成失败时它回传统一错误包（{@code type=json}，
+	 * {@code {"type":"error","error":{"code":...,"message":...}}}），由服务端解析成任务失败。
+	 * 另外连接一旦断开，等待中的任务也会立即判失败，不会无限期挂着。
+	 * </p>
+	 * </p>
 	 * <p>
 	 * 回调地址由客户端自己拼（{@code /aichat/kh$localModelDeployData?reqid=...&type=mp3}），本方法只
 	 * 注册同一个 {@code reqid} 的本地任务后阻塞等待。请求里强制 {@code stream=false}：分段回调会
@@ -241,28 +260,48 @@ public final class AudioLocalModelHandler {
 		forwarded.addProperty("type", ModelType.AUDIO.toString());
 		forwarded.addProperty("reqid", reqid);
 		forceWholeAudio(forwarded);
+		// 转发是串行的：还在等上一个任务结束时先报“排队中”，让服务器看到任务活着
+		progress.queued("等待本机 TTS 客户端空闲");
+		// 接管语义：外部合成服务不回心跳/排队，因此这里无限期等待回调，不设超时、不做检测
+		CompletableFuture<ModelGenerationResult> pending = LocalModel.forward(ModelType.AUDIO, reqid, forwarded);
 		progress.running("已下发本机 TTS 客户端", Long.getLong("ttsEtaMs", 8000L));
-		System.out.println("[TTS-LocalModel] 转发朗读请求到本机 TTS 客户端：reqid=" + reqid);
+		System.out.println("[TTS-LocalModel] 转发朗读请求到本机 TTS 客户端（接管任务，心跳由本连接器发送）：reqid=" + reqid);
 		ModelGenerationResult result;
 		try {
-			result = LocalModel.require(ModelType.AUDIO, reqid, forwarded).get();
+			result = pending.get();
 		} catch (InterruptedException ex) {
+			// 任务被取消：放弃等待并清理本进程里的转发登记，避免留下无人认领的任务
+			pending.cancel(true);
 			Thread.currentThread().interrupt();
 			throw new IllegalStateException("等待本机 TTS 客户端被中断", ex);
 		} catch (ExecutionException ex) {
+			// 只保留最内层的原因文本：合成服务的错误包（code/message）、连接中断等都在这层，
+			// 上层（LocalModelClient）回传服务器时同样取最内层，避免拼接出重复前缀
 			Throwable cause = ex.getCause() == null ? ex : ex.getCause();
 			String message = cause.getMessage();
-			throw new IllegalStateException("本机 TTS 客户端合成失败："
-					+ (message == null || message.trim().isEmpty() ? cause.getClass().getSimpleName() : message),
-					cause);
+			if (message == null || message.trim().isEmpty()) {
+				message = "本机 TTS 客户端合成失败（" + cause.getClass().getSimpleName() + "）";
+			}
+			throw new IllegalStateException(message, cause);
 		}
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+		if (result == null) {
 			throw new IllegalStateException("本机 TTS 客户端没有返回音频");
 		}
 		String format = result.format == null || result.format.trim().isEmpty() ? "mp3" : result.format.trim();
+		if (result.isUrlBacked()) {
+			// 合成服务把音频放进了对象存储：只把 url + 48 位 id 转回服务器，音频本身不过 WebSocket
+			System.out.println("[TTS-LocalModel] 本机 TTS 客户端返回对象存储结果：reqid=" + reqid + " id="
+					+ result.fileId + " 大小=" + result.size + "B 格式=" + format + " url="
+					+ RemoteUrl.shortUrl(result.url));
+			return Response.urlBacked(result.fileId, result.url, format, result.contentType, result.size);
+		}
+		byte[] data = result.data();
+		if (data == null || data.length == 0) {
+			throw new IllegalStateException("本机 TTS 客户端没有返回音频");
+		}
 		System.out.println("[TTS-LocalModel] 本机 TTS 客户端返回音频：reqid=" + reqid + " 大小="
-				+ result.bodyData.length + "B 格式=" + format);
-		return new Response(result.bodyData, format);
+				+ data.length + "B 格式=" + format);
+		return new Response(data, format);
 	}
 
 	/** 强制整段合成：新协议写在 {@code params.stream}，旧协议写在顶层。 */

@@ -28,7 +28,9 @@ import java.io.Reader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
@@ -104,7 +106,8 @@ public interface AIOutput {
      * </p>
      * <p>
      * 工具处理侧的作用与提供者无关：不再发起新的模型请求；顺序执行的工具不再启动后面的调用
-     * （未执行的统一回写“用户已停止生成。”），已经开始的工具等它跑完并保留结果。
+     * （未执行的统一回写“用户已停止生成。”）；已经开始的工具会通过中断回调尽量取消
+     * （工具返回的本地模型任务会下发取消请求），无法取消的仍等它跑完并保留结果。
      * </p>
      */
     public void interrupt();
@@ -208,6 +211,10 @@ public interface AIOutput {
 		private final List<UsageIntf<?>> usages = new ArrayList<>();
 		private final List<Consumer<UsageIntf<?>>> usageListener = new ArrayList<>();
 		private volatile boolean interrupted;
+		/** 中断回调：模型请求被取消时执行一次（用于取消正在执行的工具/本地模型任务）。 */
+		private final List<Runnable> interruptListeners = new CopyOnWriteArrayList<>();
+		/** 保证中断回调只执行一次。 */
+		private final AtomicBoolean interruptNotified = new AtomicBoolean();
 		public StreamedAIOutput() {
 			reasoner=new MessageReader();
 			content=new MessageReader();
@@ -335,9 +342,45 @@ public interface AIOutput {
 			// 只标记中断，不在这里截断正文流：是否提前结束这一轮由提供者按计费方式决定
 			// （随分块返回用量的可以提前停读；只在完成时返回用量的必须等整轮跑完）。
 			// 中断标记本身还会让工具处理不再发起新的轮次、不再启动未开始的工具。
-			interrupted=true;
+			interrupted = true;
+			// 工具侧注册的中断回调：立即尝试取消正在执行的工具/本地模型任务（只执行一次）
+			if (!interruptNotified.compareAndSet(false, true)) {
+				return;
+			}
+			for (Runnable listener : interruptListeners) {
+				try {
+					listener.run();
+				} catch (Throwable t) {
+					t.printStackTrace();
+				}
+			}
 		}
-		
+
+		/**
+		 * 注册中断回调：{@link #interrupt()} 被调用时执行一次。
+		 * <p>
+		 * 工具调用管理器用它尝试取消正在执行的工具与本地模型请求；重复注册同一个回调没有意义。
+		 * </p>
+		 *
+		 * @param listener 回调，null 忽略
+		 */
+		public void addInterruptListener(Runnable listener) {
+			if (listener != null) {
+				interruptListeners.add(listener);
+			}
+		}
+
+		/**
+		 * 移除已注册的中断回调。
+		 *
+		 * @param listener 回调，null 忽略
+		 */
+		public void removeInterruptListener(Runnable listener) {
+			if (listener != null) {
+				interruptListeners.remove(listener);
+			}
+		}
+	
 	}
 	public static class FilledAIOutput implements AIOutput{
 		public final MessageReader reasoner;

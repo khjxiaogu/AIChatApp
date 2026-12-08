@@ -938,8 +938,96 @@ public class McpAccessTokenStore {
         }
     }
 
-    // ==================== 消费记录查询 ====================
+    /**
+     * 任务被取消时按比例退回预扣费用，并结算已经产生的内部用量。
+     * <p>
+     * 本地模型执行方确认取消后会给一个“未消费部分”的返还比例（排队中固定为 1）：这里按比例
+     * 退回 {@link #charge} 预扣的固定调用费与令牌额度，剩余部分视为已经消费、不再退还；
+     * 工具在取消前已经写入的内部用量（{@code usageCost}）照常扣除。消费记录标记为失败，
+     * {@code call_cost} 记实际扣下的预扣费用、{@code usage_cost} 记内部用量。
+     * </p>
+     *
+     * @param charge      预扣结果
+     * @param refundRatio 未消费部分的返还比例（0~1），NaN 按 0 处理
+     * @param usageCost   取消前已经产生的内部用量费用（小于 0 按 0 处理）
+     * @param error       取消原因（写入消费记录）
+     */
+    public synchronized void refundPartial(Charge charge, double refundRatio, int usageCost, String error) {
+        if (charge == null) {
+            return;
+        }
+        double ratio = Double.isNaN(refundRatio) ? 0d : Math.max(0d, Math.min(1d, refundRatio));
+        long durationMs = Math.max(0L, System.currentTimeMillis() - charge.getStartTime());
+        if (!billingEnabled) {
+            // 免费模式：没有预扣费用可退，只把调用明细标记为失败
+            try (PreparedStatement ps = database.prepareStatement(
+                    "UPDATE mcp_tool_call_log SET ok = 0, cost = 0, call_cost = 0, usage_cost = 0,"
+                            + " error = ?, duration_ms = ? WHERE id = ?")) {
+                ps.setString(1, error == null ? "任务已取消" : error);
+                ps.setLong(2, durationMs);
+                ps.setLong(3, charge.getLogId());
+                ps.executeUpdate();
+            } catch (SQLException ex) {
+                ex.printStackTrace();
+            }
+            return;
+        }
+        int cost = Math.max(0, charge.getCost());
+        // 按比例退还预扣费用：四舍五入，且不会退超过预扣总额
+        int refund = (int) Math.min(cost, Math.round(cost * ratio));
+        int kept = Math.max(0, cost - refund);
+        int extra = Math.max(0, usageCost);
+        if (refund > 0) {
+            refundBalance(charge.getUid(), refund);
+            try (PreparedStatement ps = database.prepareStatement(
+                    "UPDATE mcp_access_token SET quota_used = MAX(0, quota_used - ?) WHERE id = ?")) {
+                ps.setInt(1, refund);
+                ps.setLong(2, charge.getTokenId());
+                ps.executeUpdate();
+            } catch (SQLException ex) {
+                ex.printStackTrace();
+            }
+        }
+        if (extra > 0) {
+            // 取消前已经真实发生的内部用量照常补扣（余额不足时可能为负，与 commit 一致）
+            try (PreparedStatement ps = database.prepareStatement(
+                    "UPDATE user_paid_balance SET balance = balance - ? WHERE user_id = ?")) {
+                ps.setInt(1, extra);
+                ps.setString(2, charge.getUid());
+                ps.executeUpdate();
+            } catch (SQLException ex) {
+                ex.printStackTrace();
+            }
+            try (PreparedStatement ps = database.prepareStatement(
+                    "UPDATE mcp_access_token SET quota_used = quota_used + ? WHERE id = ?")) {
+                ps.setInt(1, extra);
+                ps.setLong(2, charge.getTokenId());
+                ps.executeUpdate();
+            } catch (SQLException ex) {
+                ex.printStackTrace();
+            }
+        }
+        long totalLong = (long) kept + extra;
+        int total = totalLong > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) totalLong;
+        if (total > 0) {
+            recordUserConsumption(charge.getUid(), total);
+        }
+        try (PreparedStatement ps = database.prepareStatement(
+                "UPDATE mcp_tool_call_log SET ok = 0, cost = ?, call_cost = ?, usage_cost = ?, error = ?,"
+                        + " duration_ms = ?, result_chars = 0 WHERE id = ?")) {
+            ps.setInt(1, total);
+            ps.setInt(2, kept);
+            ps.setInt(3, extra);
+            ps.setString(4, error == null ? "任务已取消" : error);
+            ps.setLong(5, durationMs);
+            ps.setLong(6, charge.getLogId());
+            ps.executeUpdate();
+        } catch (SQLException ex) {
+            ex.printStackTrace();
+        }
+    }
 
+    // ==================== 消费记录查询 ====================
     /**
      * 查询消费记录。
      *

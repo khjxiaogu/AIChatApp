@@ -276,7 +276,7 @@ save/config/
 
 | 来源 | `video_url` | 播放方式 |
 |---|---|---|
-| 本地 H3 | 对象存储 id（72 位哈希） | `GET /aichat/painter/video?video_id=<id>`，支持 Range 拖动 |
+| 本地 H3 | 对象存储 id | `GET /aichat/painter/video?video_id=<id>`，支持 Range 拖动 |
 | 即梦（云端） | 远端 `https://...mp4` | 浏览器直接播放 |
 
 绘画页还支持上传视频作为用户消息内容：
@@ -358,13 +358,16 @@ POST /aichat/painter/uploadVideo      multipart/form-data
 **站点域名**单独放在 `save/site.json`：
 
 ```json
-{ "host": "example.com", "ws_host": "ws.example.com", "reader_host": "www.example.com" }
+{ "host": "example.com", "ws_host": "ws.example.com", "reader_host": "www.example.com", "secure": true, "ws_secure": true }
 ```
 
 - `host` 留空或文件不存在 → 网页自动跟随当前访问的域名（自建部署最省事）；
 - `ws_host` 可选，**WebSocket 专用域名**，与网页的 `host` 分开（例如网页 `example.com`、WebSocket `ws.example.com`）；
   留空时与 `host` 相同；
 - `reader_host` 可选，用于图片查看页；
+- `secure` / `ws_secure` 可选，分别是网页 / WebSocket 的加密开关；不写时按域名协议推断，裸域名默认加密，
+  本地或内网用裸域名走明文时写 `false`（域名自带 `http://` / `https://` 时以协议为准）；
+- 键名也接受驼峰写法 `wsHost` / `wsSecure` / `readerHost`；
 - 详见根 [README.md](../../README.md)。
 
 ---

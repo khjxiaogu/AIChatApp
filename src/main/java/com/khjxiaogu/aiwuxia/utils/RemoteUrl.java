@@ -18,20 +18,19 @@ import java.util.regex.Pattern;
  * 本地模型链路需要区分“裸对象 id”“项目自己的媒体链接”“外部 http(s) 链接”：
  * </p>
  * <ul>
- *   <li>裸 id：72 位内容哈希，可带媒体扩展名；</li>
+ *   <li>裸 id：对象存储 id（见 {@link ObjectId}），可带媒体扩展名；</li>
  *   <li>项目链接：{@code /painter/image?image_id=...}、{@code /aichat/mcp/media?file_id=...}
  *       这类参数里带对象 id 的链接；</li>
  *   <li>外部链接：其它 http(s) URL，只能由本地模型部署侧下载。</li>
  * </ul>
  * <p>
  * 这些判断在服务端（决定是否把 URL 交给部署侧）和部署侧（决定缓存键、跳过下载）都要用，
- * 因此统一放在这里，避免两处规则不一致。
+ * 因此统一放在这里，避免两处规则不一致。本类返回的对象 id 一律是十六进制存储键，
+ * 缓存与存储都只认这种写法。
  * </p>
  */
 public final class RemoteUrl {
 
-	/** 裸对象 id：72 位十六进制，可带扩展名。 */
-	private static final Pattern OBJECT_ID = Pattern.compile("[0-9a-fA-F]{72}(?:\\.[0-9A-Za-z]{1,16})?");
 	/** 媒体链接里携带对象 id 的查询参数名。 */
 	private static final String[] ID_PARAMS = { "file_id=", "image_id=", "video_id=", "audio_id=",
 			"picture_id=" };
@@ -74,13 +73,13 @@ public final class RemoteUrl {
 	/**
 	 * 从引用里取出对象 id。
 	 * <p>
-	 * 接受裸 id（72 位十六进制，可带扩展名）以及参数里带 id 的项目媒体链接
+	 * 接受裸 id（可带扩展名）以及参数里带 id 的项目媒体链接
 	 * （{@code file_id}/{@code image_id}/{@code video_id}/{@code audio_id}/{@code picture_id}），
-	 * 最后再试 URL 路径末尾的 72 位字符串。
+	 * 最后再试 URL 路径末尾的 id。
 	 * </p>
 	 *
 	 * @param reference 引用，可为 null
-	 * @return 对象 id（保留扩展名）；无法识别时返回 null
+	 * @return 对象 id 的十六进制存储键（保留扩展名）；无法识别时返回 null
 	 */
 	public static String objectIdOf(String reference) {
 		if (reference == null) {
@@ -90,13 +89,13 @@ public final class RemoteUrl {
 		if (value.isEmpty()) {
 			return null;
 		}
-		if (OBJECT_ID.matcher(value).matches()) {
-			return value;
+		if (ObjectId.isId(value)) {
+			return ObjectId.toHexResolved(value);
 		}
 		for (String param : ID_PARAMS) {
 			String id = queryParam(value, param);
-			if (id != null && OBJECT_ID.matcher(id).matches()) {
-				return id;
+			if (id != null && ObjectId.isId(id)) {
+				return ObjectId.toHexResolved(id);
 			}
 		}
 		String path = value;
@@ -111,8 +110,8 @@ public final class RemoteUrl {
 		int slash = path.lastIndexOf('/');
 		if (slash >= 0 && slash < path.length() - 1) {
 			String last = decode(path.substring(slash + 1));
-			if (OBJECT_ID.matcher(last).matches()) {
-				return last;
+			if (ObjectId.isId(last)) {
+				return ObjectId.toHexResolved(last);
 			}
 		}
 		return null;
@@ -253,6 +252,83 @@ public final class RemoteUrl {
 			return normalizeMime(type);
 		} catch (Exception ex) {
 			return "";
+		} finally {
+			if (connection != null) {
+				connection.disconnect();
+			}
+		}
+	}
+
+	/** HEAD 探测结果：最终地址、内容类型与内容长度。 */
+	public static final class HeadInfo {
+		/** 跟随重定向后的最终地址。 */
+		public final String url;
+		/** 小写 MIME（不含参数）；未知时为空串。 */
+		public final String contentType;
+		/** 内容长度（字节）；未知时为 -1。 */
+		public final long size;
+
+		private HeadInfo(String url, String contentType, long size) {
+			this.url = url;
+			this.contentType = contentType;
+			this.size = size;
+		}
+
+		@Override
+		public String toString() {
+			return "HeadInfo[url=" + shortUrl(url) + ", type=" + contentType + ", size=" + size + "]";
+		}
+	}
+
+	/**
+	 * 对 http(s) 链接做“形式校验”：只发 HEAD，不下载内容。
+	 * <p>
+	 * 校验项：必须是 http(s)、HEAD 返回 2xx、Content-Type 已知且不是 HTML（避免把错误页当文件）、
+	 * Content-Length 为正且不超过上限。全部通过才返回探测结果，否则返回 {@code null}。
+	 * </p>
+	 *
+	 * @param url      目标地址
+	 * @param maxBytes 允许的最大字节数；非正数表示不限制
+	 * @return 探测结果；校验不通过时返回 null
+	 */
+	public static HeadInfo head(String url, long maxBytes) {
+		if (!isHttp(url)) {
+			return null;
+		}
+		HttpURLConnection connection = null;
+		try {
+			URL target = new URL(url.trim());
+			String host = target.getHost();
+			if (host == null || host.isEmpty()) {
+				return null;
+			}
+			connection = (HttpURLConnection) target.openConnection();
+			connection.setRequestMethod("HEAD");
+			connection.setConnectTimeout(DEFAULT_CONNECT_TIMEOUT_MS);
+			connection.setReadTimeout(DEFAULT_CONNECT_TIMEOUT_MS);
+			connection.setInstanceFollowRedirects(true);
+			connection.setUseCaches(false);
+			connection.setRequestProperty("User-Agent", USER_AGENT);
+			int code = connection.getResponseCode();
+			if (code < 200 || code >= 300) {
+				return null;
+			}
+			String mime = normalizeMime(connection.getContentType());
+			// 错误页/重定向落地页通常是 HTML，不能当成文件
+			if (mime.isEmpty() || "text/html".equals(mime)) {
+				return null;
+			}
+			long size = connection.getContentLengthLong();
+			if (size <= 0L) {
+				return null;
+			}
+			if (maxBytes > 0L && size > maxBytes) {
+				return null;
+			}
+			URL finalUrl = connection.getURL() == null ? target : connection.getURL();
+			return new HeadInfo(finalUrl.toString(), mime, size);
+		} catch (Exception ex) {
+			return null;
 		} finally {
 			if (connection != null) {
 				connection.disconnect();

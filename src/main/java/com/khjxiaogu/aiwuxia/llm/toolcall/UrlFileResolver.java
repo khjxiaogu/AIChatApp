@@ -4,7 +4,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -12,16 +14,23 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 
 /**
  * URL 到对象存储 ID 的默认解析器。
  * <p>
  * 支持 {@code http://}、{@code https://} 与 Base64 的 {@code data:} URL；下载后按
  * Content-Type / URL 后缀补扩展名，写入构造时传入的对象存储。非 URL 值原样返回，
- * 因此已经使用 72 位对象存储 ID 的调用不受影响。
+ * 因此已经使用对象存储 ID 的调用不受影响；工具参数里的 id 两种写法都接受
+ * （短 id 与完整 id 都接受，见 {@link com.khjxiaogu.aiwuxia.utils.ObjectId}）。
  * </p>
  * <p>
- * 参数值是逗号分隔的引用列表时，只切分“逗号后是 URL 或 72 位 ID”的位置，
+ * 如果 URL 本身就是 MCP 媒体链接（路径以 {@code /media} 或 {@code /file} 结尾且带
+ * {@code file_id}/{@code id} 参数），且对象就在本存储里，则直接提取 {@code file_id} 换成真实对象 id，
+ * 不再走一次 HTTP 下载与重新入库。
+ * </p>
+ * <p>
+ * 参数值是逗号分隔的引用列表时，只切分“逗号后是 URL 或对象 ID”的位置，
  * 不会把 URL 查询串里的普通逗号误当成分隔符。
  * </p>
  * <p>
@@ -33,7 +42,7 @@ public final class UrlFileResolver implements ToolFileResolver {
 
 	/** 逗号分隔的引用列表切分规则。 */
 	private static final Pattern MULTI_VALUE = Pattern.compile(
-			"\\s*,\\s*(?=(?:https?://|data:|[0-9a-fA-F]{72}(?:\\.[0-9A-Za-z]{1,16})?\\s*(?:,|$)))");
+			"\\s*,\\s*(?=(?:https?://|data:|" + ObjectId.FULL_ID_REGEX + "\\s*(?:,|$)))");
 	/** 默认下载上限：128 MiB。 */
 	private static final int DEFAULT_MAX_MB = 128;
 	/** 连接超时。 */
@@ -111,7 +120,88 @@ public final class UrlFileResolver implements ToolFileResolver {
 		if (!isHttpUrl(ref)) {
 			return original;
 		}
+		// MCP 媒体链接：不再下载/转存，直接提取 file_id 换成真实对象 id 下发
+		String resolvedMedia = resolveMcpMediaUrl(ref);
+		if (resolvedMedia != null) {
+			return resolvedMedia;
+		}
 		return store(fetchHttp(ref), ref);
+	}
+
+	/**
+	 * 尝试把 MCP 媒体链接直接解析成对象存储 id。
+	 * <p>
+	 * 只匹配路径以 {@code /media} 或 {@code /file} 结尾、且带 {@code file_id}/{@code id} 查询参数的
+	 * URL，并确认对象确实存在于本存储：命中后返回完整 id，避免为了拿到本机已有的文件再走一次
+	 * HTTP 下载与重新入库；不命中（外部同名路径、已过期/不存在）时返回 null，由调用方继续按普通 URL 处理。
+	 * </p>
+	 *
+	 * @param url 原始 URL
+	 * @return 真实对象 id；不适用时返回 null
+	 */
+	private String resolveMcpMediaUrl(String url) {
+		String fileId = extractMediaFileId(url);
+		if (fileId == null || fileId.isEmpty()) {
+			return null;
+		}
+		String hexKey = ObjectId.toHexResolved(fileId);
+		if (hexKey == null) {
+			return null;
+		}
+		try {
+			if (!storage.exists(hexKey, null)) {
+				return null;
+			}
+		} catch (Throwable ex) {
+			return null;
+		}
+		String resolved = ObjectId.toBase64(hexKey);
+		System.out.println("[ToolFile] MCP 媒体链接直接复用：" + shorten(url) + " -> " + resolved);
+		return resolved;
+	}
+
+	/** 从 MCP 媒体链接里提取 {@code file_id} / {@code id}；不是媒体链接时返回 null。 */
+	private static String extractMediaFileId(String url) {
+		try {
+			URI uri = URI.create(url);
+			String path = uri.getPath();
+			if (path == null) {
+				return null;
+			}
+			String lower = path.toLowerCase(Locale.ROOT);
+			while (lower.length() > 1 && lower.endsWith("/")) {
+				lower = lower.substring(0, lower.length() - 1);
+			}
+			if (!lower.endsWith("/media") && !lower.endsWith("/file")) {
+				return null;
+			}
+			String query = uri.getRawQuery();
+			if (query == null || query.isEmpty()) {
+				return null;
+			}
+			for (String part : query.split("&")) {
+				int equals = part.indexOf('=');
+				if (equals <= 0) {
+					continue;
+				}
+				String name = part.substring(0, equals);
+				if (!"file_id".equals(name) && !"id".equals(name)) {
+					continue;
+				}
+				String value = part.substring(equals + 1);
+				if (value.isEmpty()) {
+					return null;
+				}
+				try {
+					return URLDecoder.decode(value, "UTF-8");
+				} catch (java.io.UnsupportedEncodingException ex) {
+					return value;
+				}
+			}
+			return null;
+		} catch (RuntimeException ex) {
+			return null;
+		}
 	}
 
 	/** 写入对象存储并返回内容 ID。 */

@@ -11,11 +11,11 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
-import java.util.regex.Pattern;
 
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 
 /**
  * 模型调用层的附件解析器。
@@ -35,9 +35,6 @@ import com.khjxiaogu.aiwuxia.utils.FileUtil;
  * </p>
  */
 public final class AttachmentResolver {
-
-	/** 对象存储 ID：内容哈希（72 位十六进制），可带扩展名。 */
-	private static final Pattern STORAGE_ID = Pattern.compile("[0-9a-fA-F]{72}(?:\\.[0-9A-Za-z]{1,16})?");
 
 	/** 单次上传的附件大小上限，避免误把巨大文件整个读进内存。 */
 	private static final int MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
@@ -67,10 +64,10 @@ public final class AttachmentResolver {
 	}
 
 	/**
-	 * 把附件引用规范化为对象存储 ID。
+	 * 把附件引用规范化为对象存储 ID（十六进制存储键）。
 	 * <p>
-	 * 已经是 ID 的直接返回；data URL、http(s) 链接与本地文件会读取字节并上传，
-	 * 返回内容寻址的 ID。未配置存储或解析失败时返回原值。
+	 * 已经是 ID 的直接规范化返回；data URL、http(s) 链接与
+	 * 本地文件会读取字节并上传，返回内容寻址的 ID。未配置存储或解析失败时返回原值。
 	 * </p>
 	 *
 	 * @param reference 附件引用，可为 null
@@ -80,8 +77,9 @@ public final class AttachmentResolver {
 		if (reference == null || reference.isEmpty() || storage == null) {
 			return reference;
 		}
-		if (isStorageId(reference)) {
-			return reference;
+		String storageId = ObjectId.toHexResolved(reference);
+		if (storageId != null) {
+			return storageId;
 		}
 		String cached = resolved.get(reference);
 		if (cached != null) {
@@ -158,9 +156,9 @@ public final class AttachmentResolver {
 		}
 	}
 
-	/** 判断一个引用是否已经是对象存储 ID。 */
+	/** 判断一个引用是否已经是对象存储 ID（两种写法都算）。 */
 	public static boolean isStorageId(String value) {
-		return value != null && STORAGE_ID.matcher(value).matches();
+		return ObjectId.isId(value);
 	}
 
 	/** 读取附件原始字节：data URL、http(s) 链接或本地文件。 */

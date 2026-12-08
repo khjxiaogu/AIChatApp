@@ -206,7 +206,10 @@ public final class LocalModelGateway implements AutoCloseable {
 		@HttpMethod("POST")
 		public ResultDTO data(@Query("reqid") String reqid, @Query("type") String type,
 				@GetBy(DataIn.class) byte[] data) {
-			LocalModel.lhs.onMessage(reqid, data, type);
+			if (!LocalModel.lhs.onMessage(reqid, data, type)) {
+				// 任务已失败/已完成时仍回 200：客户端重试也不会改写已结束的任务
+				System.out.println("[LocalModel] 收到回调但没有等待中的任务：reqid=" + reqid + " type=" + type);
+			}
 			return new ResultDTO(200);
 		}
 

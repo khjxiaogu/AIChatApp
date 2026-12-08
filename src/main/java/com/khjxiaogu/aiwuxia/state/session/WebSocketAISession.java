@@ -30,16 +30,18 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -76,6 +78,7 @@ import com.khjxiaogu.aiwuxia.tools.NameTranslator;
 import com.khjxiaogu.aiwuxia.utils.JsonBuilder;
 import com.khjxiaogu.aiwuxia.utils.JsonBuilder.JsonArrayBuilder;
 import com.khjxiaogu.aiwuxia.utils.JsonBuilder.JsonObjectBuilder;
+import com.khjxiaogu.aiwuxia.voice.VoiceModel;
 import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
 import com.khjxiaogu.webserver.web.lowlayer.WebsocketEvents;
 
@@ -114,6 +117,31 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		return thread;
 	});
 
+	/**
+	 * 正文增量发送后的冷却时间（毫秒）。
+	 * <p>
+	 * 一次 {@code content} 帧发出后，这段时间内新到达的增量不再逐帧下发，而是积攒到冷却结束
+	 * 再合并成一帧发出，避免逐 token 刷帧把前端渲染和网络顶满。
+	 * </p>
+	 */
+	private static final long CONTENT_COOLDOWN_MS = 100L;
+
+	/**
+	 * 安静一段时间后第一次发送正文前的积攒时间（毫秒）。
+	 * <p>
+	 * 只等到 50ms 就把这批增量发出去，避免“只推了一个字、然后长时间不动”的观感；
+	 * 与 {@link #CONTENT_COOLDOWN_MS} 配合形成“首次 50ms、之后每 100ms 一批”的节奏。
+	 * </p>
+	 */
+	private static final long CONTENT_FIRST_FLUSH_MS = 50L;
+
+	/** 正文增量合并定时器：所有会话共用一条守护线程。 */
+	private static final ScheduledExecutorService CONTENT_FLUSH_TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
+		Thread thread = new Thread(r, "ws-content-flush");
+		thread.setDaemon(true);
+		return thread;
+	});
+
 	ChannelGroup conn=new DefaultChannelGroup(new UnorderedThreadPoolEventExecutor(3));
 	protected final AIChatService parent;
 	private final String chatId;
@@ -121,9 +149,37 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	boolean isLocalAudioEnabled=false;
 
 	AtomicBoolean lock=new AtomicBoolean();
+	/**
+	 * 是否已有排队等待执行的初始化提示请求。
+	 * <p>
+	 * 初始化提示排在会话命令队列上，前面的整轮生成/工具循环/语音合成可能要跑几分钟；
+	 * 期间前端可能反复重连（心跳超时后自动重连），每次连接都会请求一次初始化。
+	 * 用一个标志把同时到达的请求合并成一次执行：初始化帧是向整个连接组广播的，
+	 * 后连接的标签页同样能收到，重复执行只会重复改写历史。
+	 * </p>
+	 */
+	private final AtomicBoolean initialHintPending=new AtomicBoolean();
+	/** 是否已有排队等待执行的场景刷新请求（合并规则同 {@link #initialHintPending}）。 */
+	private final AtomicBoolean sceneRefreshPending=new AtomicBoolean();
 	ApplicationAttributes attributes;
 	/** 当前会话的状态快照重发任务；没有活动的工具/任务时为 null。 */
 	private ScheduledFuture<?> toolStatusTicker;
+	/**
+	 * 在途的朗读合成任务数。
+	 * <p>
+	 * 本地 TTS 合成可能持续几十秒到几分钟。合成期间会话不能释放：完成时还要写回 audioId 并落盘，
+	 * 而且期间刷新/断线重连会复用同一个会话对象，{@code audio} 帧才能补发到新连接。
+	 * 计数归零且没有连接时，由 {@link #tryReleaseIfIdle()} 补一次释放，避免会话常驻。
+	 * </p>
+	 */
+	private final AtomicInteger voiceTasks=new AtomicInteger();
+	/**
+	 * 保护 {@link #released} 与连接注册：延迟卸载判定与 {@link #onOpen} 增加连接必须互斥，
+	 * 否则会出现「刚判定没有引用 → 新连接建立 → 会话已被关闭」的竞态。
+	 */
+	private final Object releaseLock=new Object();
+	/** 是否已经被 {@link #claimRelease()} 认领卸载；标记后不再接受新连接。 */
+	private boolean released;
 
 	/**
 	 * 已接受、尚未被回滚的用户消息 id（有界 LRU）。
@@ -156,6 +212,21 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	private String pendingRefillFrame;
 	private long pendingRefillExpireAt;
 	private int pendingRefillRemaining;
+
+	/**
+	 * 下行写出锁。
+	 * <p>
+	 * 正文增量会被短暂积攒后由定时任务合并写出；所有下行帧都在这把锁内写出，
+	 * 保证积攒的 {@code content} 帧一定排在它之后产生的 {@code done}/{@code status} 等帧之前。
+	 * </p>
+	 */
+	private final Object frameWriteLock = new Object();
+	/** 尚未发出的正文增量：按消息 id 合并，并保留各 id 首次出现的顺序。 */
+	private final Map<Integer,StringBuilder> pendingContent = new LinkedHashMap<>();
+	/** 已排定的正文增量合并任务；同一时刻只有一个。 */
+	private ScheduledFuture<?> contentFlushTask;
+	/** 上一次真正写出正文增量的时间；0 表示还没有发过。 */
+	private long lastContentFlushAt;
 
 	/**
 	 * 一次用户发送的上下文：消息标识、发起连接、客户端请求标识。
@@ -194,18 +265,47 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	}
 
 
+	/**
+	 * 连接建立（含断开重连、多标签页）后的开场下发。
+	 * <p>
+	 * 本方法由 Netty 的 I/O 线程（EventLoop）调用：这里的代码必须快速返回，
+	 * 只能做内存操作与异步写出，<b>不允许</b> {@code get()}/{@code join()} 等待业务任务。
+	 * 原因是会话命令队列是串行的，队首可能正跑着整轮生成、工具循环或语音合成，
+	 * 在这里等待会把整条 I/O 线程挂住——该线程负责的所有连接都无法读写、
+	 * 心跳也回不出 pong；前端判定连接失效后立即重连，每次重连又会挂住一条新的 I/O 线程，
+	 * 最终耗尽 worker 组，表现为服务器无法连接。
+	 * </p>
+	 * <p>
+	 * 因此初始化提示与场景刷新都改为提交到会话命令队列（见 {@link #prepareInitialHint()}
+	 * 与 {@link #requestSceneRefresh()}），其余开场帧立即下发，重连后界面不会空等。
+	 * </p>
+	 */
 	@Override
 	public void onOpen(Channel conn, FullHttpRequest handshake) {
-		
-		this.conn.add(conn);
+		synchronized(releaseLock) {
+			if(released) {
+				// 会话已经被延迟卸载认领，不能再接受新连接：关闭它，让前端重连到一个新建的会话
+				parent.getLogger().warning("AI " + chatId + " 已卸载，拒绝迟到的连接");
+				conn.close();
+				return;
+			}
+			this.conn.add(conn);
+		}
+		// 引用增加（重连）：清空待卸载计时器
+		parent.cancelRelease(chatId);
+		// 只提交、不等待：队列可能被本轮生成占着，等它结束会把 I/O 线程一起拖住
 		prepareInitialHint();
-		if(shouldSendBacklog()) {
+		// 初始化提示改为异步后，这里读到的是会话落盘的阶段；只要历史里已有内容就一定要下发，
+		// 避免存档里阶段尚未落成（例如初始化写完历史但还没落盘阶段）时把历史吞掉
+		if(shouldSendBacklog()||!getHistory().isEmpty()) {
 			requireMoreMessages();
 		}
 		// 生成中的思维链只存在于会话内存缓冲区，不随历史下发，连接（重连）时需要单独补发
 		sendGeneratingReasoning();
 		
-		getAiapp().prepareScene(this);
+		// prepareScene 会读取并改写应用状态（场景/立绘/选项），必须与会话命令任务串行执行；
+		// 原来靠上面那次 get() 排空队列才天然串行，去掉等待后要显式排进队列
+		requestSceneRefresh();
 		// 朗读入口的展示只看应用本身是否包含朗读服务、配置里是否有该音色，不受语音服务在线状态影响；
 		// isVoiceUsable 仍表示"现在能否真正合成"，供需要区分在线状态的逻辑使用。
 		boolean voiceSupported=isVoiceSupported();
@@ -219,9 +319,13 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 				.add("isVoiceEnabled",super.getExtraData().isAudioSession)
 				.add("isVoiceSupported",voiceSupported)
 				.add("isVoiceUsable",hasAudioService)
+				.add("voiceModel",getVoiceModelHint(null))
 				.add("models", buildModelList())
 				.add("modelTree", buildModelTree())
 				.add("model", getModelHint()).end();
+		// 语音模型列表：普通应用按助手角色解析，世界演出（按说话人分音色）列出全部已配置音色
+		openingStatus.add("voiceModels", buildVoiceModelList(voiceRoleName()));
+		openingStatus.add("voiceSpeakers", buildVoiceSpeakerList());
 		openingStatus.add("toolCalls", buildToolCallSnapshot());
 		appendStatusExtras(openingStatus);
 		conn.writeAndFlush(new TextWebSocketFrame(openingStatus.toString()));
@@ -269,7 +373,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	 */
 	protected boolean isVoiceSupported() {
 		return getAiapp().supportsVoice()
-				&&VoiceModelHandler.hasConfiguredAudio(getRoleName(Role.ASSISTANT));
+				&&(getAiapp().usesPerSpeakerVoice()
+						||VoiceModelHandler.hasConfiguredAudio(getRoleName(Role.ASSISTANT)));
 	}
 
 	/**
@@ -280,6 +385,149 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	protected boolean isVoiceUsable() {
 		return isVoiceSupported()
 				&&VoiceModelHandler.hasSupportedAudio(getRoleName(Role.ASSISTANT));
+	}
+
+	/**
+	 * 构造“语音模型”相关的公共帧字段。
+	 * <p>
+	 * 普通对话应用返回一个全局可选的模型列表；世界演出（{@link AIApplication#usesPerSpeakerVoice()}）
+	 * 另外返回 {@code voiceSpeakers}，每项是该人名的模型列表与当前选择，供前端逐行切换。
+	 * 这些字段同时出现在打开会话的 {@code status} 帧与切换模型后的 {@code voice} 帧里。
+	 * </p>
+	 *
+	 * @param frame 目标帧；为 null 时不做任何事
+	 */
+	protected void appendVoiceModelFields(JsonObject frame) {
+		if (frame == null) {
+			return;
+		}
+		frame.addProperty("voiceModel", getVoiceModelHint(null));
+		frame.add("voiceModels", buildVoiceModelList(voiceRoleName()));
+		frame.add("voiceSpeakers", buildVoiceSpeakerList());
+	}
+
+	/**
+	 * 解析“按人名查模型”时使用的人名。
+	 * <p>
+	 * 普通应用用助手角色名；按说话人分音色的应用返回 null，表示“任意已配置音色的后端”都可以用。
+	 * </p>
+	 *
+	 * @return 助手角色名，或 null
+	 */
+	protected String voiceRoleName() {
+		return getAiapp().usesPerSpeakerVoice() ? null : getRoleName(Role.ASSISTANT);
+	}
+
+	/**
+	 * 构造某个（或全部）说话人支持的语音模型列表。
+	 *
+	 * @param roleName 说话人名称，null 表示按说话人分音色
+	 * @return JSON 数组，每项 {@code {id,name,configured,available,default}}
+	 */
+	protected JsonArray buildVoiceModelList(String roleName) {
+		JsonArray array = new JsonArray();
+		for (VoiceModelHandler.ModelInfo info : VoiceModelHandler.listModels(roleName)) {
+			array.add(info.toJson());
+		}
+		return array;
+	}
+
+	/**
+	 * 构造世界演出等按说话人分音色的应用的“人名 → 语音模型”列表。
+	 *
+	 * @return JSON 数组，每项 {@code {name,model,models[]}}；非分音色应用返回空数组
+	 */
+	protected JsonArray buildVoiceSpeakerList() {
+		JsonArray speakers = new JsonArray();
+		if (!getAiapp().usesPerSpeakerVoice()) {
+			return speakers;
+		}
+		// 优先使用应用按当前会话给出的真实人名（世界演出只列当前世界角色）；
+		// 应用没有提供时（null）才沿用语音后端配置里的全部人名。
+		List<String> names = getAiapp().listVoiceSpeakers(this);
+		if (names == null) {
+			names = VoiceModelHandler.listSpeakers();
+		}
+		Set<String> seen = new LinkedHashSet<>();
+		for (String rawName : names) {
+			String name = rawName == null ? "" : rawName.trim();
+			if (name.isEmpty() || !seen.add(name)) {
+				continue;
+			}
+			JsonArray models = buildVoiceModelList(name);
+			// 该角色在所有语音后端都没有音色：没有可选项，不展示空下拉
+			if (models.size() == 0) {
+				continue;
+			}
+			JsonObject item = new JsonObject();
+			item.addProperty("name", name);
+			// 只回发该人单独的选择（空串=自动沿用默认模型），避免把回退结果当成显式选择
+			item.addProperty("model", getSpeakerVoiceModelHint(name));
+			item.add("models", models);
+			speakers.add(item);
+		}
+		return speakers;
+	}
+
+	/**
+	 * 把当前语音模型状态（默认模型 + 可选列表 + 分说话人选择）回发前端。
+	 */
+	protected void sendVoiceState() {
+		JsonObject frame = new JsonObject();
+		frame.addProperty("type", "voice");
+		frame.addProperty("isVoiceEnabled", getExtraData().isAudioSession);
+		appendVoiceModelFields(frame);
+		sendFrame(frame.toString());
+	}
+
+	/**
+	 * 切换语音模型（上行帧 {@code setVoiceModel{voiceModel,speaker?}} 的落地方法）。
+	 * <p>
+	 * {@code speaker} 为空时设置会话默认模型；否则只作用于该说话人（世界演出按人切换）。
+	 * 空模型标识表示“自动”。未知模型、或模型不支持该音色时不生效，回发当前状态并提示原因。
+	 * </p>
+	 *
+	 * @param speaker 说话人（角色）名称，可为 null
+	 * @param model   模型标识，null/空表示自动
+	 */
+	public void setVoiceModel(String speaker, String model) {
+		final String role = speaker == null || speaker.trim().isEmpty() ? null : speaker.trim();
+		final String requested = model == null ? "" : model.trim();
+		// 按人切换时，该人名必须是当前会话真实存在的角色（世界演出会把其它世界的名字过滤掉）
+		if (role != null) {
+			List<String> speakers = getAiapp().listVoiceSpeakers(this);
+			if (speakers != null && !speakers.contains(role)) {
+				sendNotice("当前世界没有这个角色：" + role);
+				sendVoiceState();
+				return;
+			}
+		}
+		if (!requested.isEmpty()) {
+			VoiceModel candidate = VoiceModelHandler.findModel(requested);
+			if (candidate == null) {
+				sendNotice("未知的语音模型：" + requested);
+				sendVoiceState();
+				return;
+			}
+			String lookup = role == null ? voiceRoleName() : role;
+			boolean supported = false;
+			for (VoiceModelHandler.ModelInfo info : VoiceModelHandler.listModels(lookup)) {
+				if (info.id.equalsIgnoreCase(requested)) {
+					supported = true;
+					break;
+				}
+			}
+			if (!supported) {
+				sendNotice("模型「" + candidate.getDisplayName() + "」不支持该音色"
+						+ (role == null ? "" : "：" + role));
+				sendVoiceState();
+				return;
+			}
+		}
+		// 与语音开关一致：先落状态并回发，再保存，保证前端立即看到最终选择
+		setVoiceModelHint(role, requested);
+		sendVoiceState();
+		flush();
 	}
 
 	/**
@@ -400,14 +648,66 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	}
 	
 	/**
-	 * 等待初始化提示完成，子类可重写以改变等待方式（例如不阻塞连接建立）。
+	 * 请求执行初始化提示，<b>不等待</b>其完成。
+	 * <p>
+	 * 本方法由连接建立回调（Netty I/O 线程）调用。初始化提示要排在会话命令队列上，
+	 * 而队列是串行的：队首可能是整轮生成、工具循环或语音合成（最长可达数十分钟）。
+	 * 早期实现用 {@code provideInitialHint().get()} 在这里同步等待，会把整条 I/O 线程挂起，
+	 * 线程转储中大量 {@code nioEventLoopGroup-*} 卡在 {@code FutureTask.get()} 即由此产生；
+	 * I/O 线程挂住后该线程上的所有连接都收不到数据（包括心跳 pong），前端超时重连又挂住新的
+	 * I/O 线程，很快耗尽 worker 组，服务器就完全无法连接了。
+	 * </p>
+	 * <p>
+	 * 现在只提交任务：初始化帧由会话向整个连接组广播，等待期间新连上的标签页同样能收到；
+	 * 同时只保留一个待执行请求，重连风暴不会把同一个初始化反复排进队列。
+	 * </p>
 	 */
 	protected void prepareInitialHint() {
+		if(!initialHintPending.compareAndSet(false, true))
+			return;
 		try {
-			provideInitialHint().get();
-		} catch (InterruptedException | ExecutionException e) {
-			// TODO Auto-generated catch block
-			e.printStackTrace();
+			getCommandExec().submit(()->{
+				initialHintPending.set(false);
+				try {
+					// 已经处在会话命令任务上，与 AISession#provideInitialHint 的提交内容等价，
+					// 这里多一层捕获：初始化失败只记录，不能让排队中的后续任务一起失败
+					getAiapp().provideInitial(this);
+				} catch (Throwable t) {
+					parent.getLogger().printStackTrace(t);
+				}
+			});
+		} catch (Throwable t) {
+			// 会话已释放（命令队列拒绝提交）：记录后放弃，不能让连接建立流程抛异常
+			initialHintPending.set(false);
+			parent.getLogger().printStackTrace(t);
+		}
+	}
+
+	/**
+	 * 请求刷新场景展示，<b>不等待</b>其完成。
+	 * <p>
+	 * {@code prepareScene} 会读取并改写应用状态（场景/立绘/选项），必须与会话命令任务串行执行：
+	 * 连接建立时队列里可能还排着 {@code onload} 与初始化提示，直接在 I/O 线程上调用会与它们
+	 * 并发修改同一份状态。同一会话同时只保留一个待执行请求。
+	 * </p>
+	 */
+	protected void requestSceneRefresh() {
+		if(!sceneRefreshPending.compareAndSet(false, true))
+			return;
+		try {
+			getCommandExec().submit(()->{
+				try {
+					getAiapp().prepareScene(this);
+				} catch (Throwable t) {
+					parent.getLogger().printStackTrace(t);
+				} finally {
+					sceneRefreshPending.set(false);
+				}
+			});
+		} catch (Throwable t) {
+			// 会话已释放：记录后放弃
+			sceneRefreshPending.set(false);
+			parent.getLogger().printStackTrace(t);
 		}
 	}
 	
@@ -547,6 +847,13 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 			state.sendFrame(JsonBuilder.object().add("type", "voice").add("isVoiceEnabled",state.getExtraData().isAudioSession).end().toString());
 			state.flush();
 		});
+		frameHandlers.put("setVoiceModel", (jo,state)->{
+			// 上行帧：setVoiceModel{voiceModel,speaker?}
+			//   voiceModel 模型标识（"mimo" / "volcano" / "gptsovits"，空串表示自动）
+			//   speaker    说话人（人名）；省略表示设置会话默认模型，世界演出按人切换时必填
+			state.setVoiceModel(JsonConfig.getNonBlankString(jo, "speaker"),
+					JsonConfig.getNonBlankString(jo, "voiceModel"));
+		});
 		frameHandlers.put("revert", (jo,state)->state.requestRevert(JsonConfig.getNonBlankString(jo,"requestId")));
 		frameHandlers.put("regen", (jo,state)->state.requestRegen(JsonConfig.getNonBlankString(jo,"requestId")));
 		frameHandlers.put("stop", (jo,state)->{
@@ -588,25 +895,12 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 			state.setModel(jo.has("model")&&!jo.get("model").isJsonNull()?jo.get("model").getAsString():"");
 		});
 		frameHandlers.put("genVoice", (jo,state)->{
-			state.getCommandExec().submit(()->{
-				HistoryItem last=state.getLast();
-				// 撤回会软删除条目，全部撤回后这里可能取不到最后一条
-				if(last!=null&&last.getRole()==Role.ASSISTANT) {
-					if(last.getAudioId()==null) {
-						String audioId=UUID.randomUUID().toString();
-						CompletableFuture<Boolean> cf=state.getAiapp().generateVoice(state, last.getDisplayContent().toString(), audioId);
-						try {
-							if(cf.get()) {
-								state.setAudioId(last,audioId);
-								state.postAudioComplete(last.getIdentifier(),audioId);
-								state.flush();
-							}
-						} catch (InterruptedException | ExecutionException e) {
-							e.printStackTrace();
-						}
-					}
-				}
-			});
+			// 上行帧：genVoice{id?,regenerate?}
+			//   id        目标历史条目标识符；省略或 <=0 表示最新一条（兼容旧前端）
+			//   regenerate 该条已有音频时是否重新合成
+			final int messageId=JsonConfig.getInt(jo, "id", -1);
+			final boolean regenerate=JsonConfig.getBool(jo, "regenerate", false);
+			state.getCommandExec().submit(()->state.requestVoice(messageId, regenerate));
 		});
 	}
 	/**
@@ -753,6 +1047,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 			BiConsumer<JsonObject, WebSocketAISession> handler=frameHandlers.get(frameType);
 			if(handler!=null)
 				handler.accept(jo, this);
+			else if(getAiapp()!=null)
+				getAiapp().onAppFrame(this, jo);
 		}finally {
 			frameChannel.remove();
 		}
@@ -980,6 +1276,14 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		cancelToolApprovals();
 		// 会话释放后不再需要定时刷新工具/任务状态
 		stopToolStatusTicker();
+		// 取消未触发的正文合并任务：它持有本会话引用，释放后不应再开跑；积攒的增量先尽量发出
+		synchronized (frameWriteLock) {
+			if (contentFlushTask != null) {
+				contentFlushTask.cancel(false);
+				contentFlushTask = null;
+			}
+			writePendingContentLocked();
+		}
 		super.close();
 	}
 
@@ -993,22 +1297,36 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 
 	@Override
 	public void delMessage(int num) {
+		// 该消息即将被移除，积攒的增量不再下发，避免前端收到后又删掉
+		discardPendingContent(num);
 		sendFrame(JsonBuilder.object().add("type", "remove").add("id", num).end().toString());
 	}
 
+	/**
+	 * 追加正文增量。
+	 * <p>
+	 * 不逐 token 直接下发，而是先积攒：安静一段时间后的第一批攒 {@link #CONTENT_FIRST_FLUSH_MS}，
+	 * 之后每次发完进入 {@link #CONTENT_COOLDOWN_MS} 冷却，冷却期间到达的增量合并成一批发出。
+	 * 前端协议不变（仍是增量 {@code content} 帧），只是帧更少、每帧内容更多。
+	 * </p>
+	 */
 	@Override
 	public void appendMessage(int id, String message) {
 		super.appendMessage(id, message);
-		sendFrame(JsonBuilder.object()
-				.add("type", "content")
-				.add("id", id)
-				.add("content", contentsToJson(new MutableMessageContents(message)))
-				.end().toString());
+		if (message == null || message.isEmpty()) {
+			return;
+		}
+		synchronized (frameWriteLock) {
+			pendingContent.computeIfAbsent(id, key -> new StringBuilder()).append(message);
+			scheduleContentFlushLocked();
+		}
 	}
 
 	@Override
 	public void postMessage(int id, Role role, MessageContents message) {
 		super.postMessage(id, role, message);
+		// 整条消息替换了该 id 的内容，之前积攒的增量已经包含在其中，直接丢弃
+		discardPendingContent(id);
 		sendFrame(JsonBuilder.object()
 				.add("type", "message")
 				.add("id", id)
@@ -1018,8 +1336,102 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 				.add("content", contentsToJson(message))
 				.end().toString());
 	}
+
+	/**
+	 * 写出一个下行帧。
+	 * <p>
+	 * 写出前先把积攒的正文增量冲出，保证 {@code content} 帧不会被插到后续的
+	 * {@code done}/{@code status}/{@code remove} 等帧之后。
+	 * </p>
+	 *
+	 * @param content 已序列化的帧文本
+	 */
 	public void sendFrame(String content) {
-		conn.writeAndFlush(new TextWebSocketFrame(content));
+		synchronized (frameWriteLock) {
+			writePendingContentLocked();
+			conn.writeAndFlush(new TextWebSocketFrame(content));
+		}
+	}
+
+	// ── 正文增量合并 ──────────────────────────────────────
+
+	/**
+	 * 排定一次正文增量合并（调用方必须持有 {@link #frameWriteLock}）。
+	 * <p>
+	 * 已有未执行的任务时不重复排定：新到达的增量会并入同一批，在已定的时间点一起发出。
+	 * </p>
+	 */
+	private void scheduleContentFlushLocked() {
+		if (contentFlushTask != null && !contentFlushTask.isDone() && !contentFlushTask.isCancelled()) {
+			return;
+		}
+		long now = System.currentTimeMillis();
+		long delay = CONTENT_FIRST_FLUSH_MS;
+		if (lastContentFlushAt > 0 && now - lastContentFlushAt < CONTENT_COOLDOWN_MS) {
+			// 还在上次发送后的冷却期：等冷却结束再发，把这期间积攒的增量并成一批
+			delay = CONTENT_COOLDOWN_MS - (now - lastContentFlushAt);
+		}
+		if (delay < 1L) {
+			delay = 1L;
+		}
+		contentFlushTask = CONTENT_FLUSH_TIMER.schedule(this::flushPendingContent, delay, TimeUnit.MILLISECONDS);
+	}
+
+	/** 定时任务触发的正文增量写出。 */
+	private void flushPendingContent() {
+		synchronized (frameWriteLock) {
+			contentFlushTask = null;
+			writePendingContentLocked();
+		}
+	}
+
+	/**
+	 * 把积攒的正文增量按消息 id 各写成一帧（调用方必须持有 {@link #frameWriteLock}）。
+	 * <p>
+	 * 写出前先取消已排定的合并任务：这批内容已经出来了，之后到达的增量要按新的发送时间
+	 * 重新计算冷却，不能沿用旧任务的触发时刻，否则连续帧的间隔会短于冷却时间。
+	 * </p>
+	 */
+	private void writePendingContentLocked() {
+		if (contentFlushTask != null) {
+			contentFlushTask.cancel(false);
+			contentFlushTask = null;
+		}
+		if (pendingContent.isEmpty()) {
+			return;
+		}
+		lastContentFlushAt = System.currentTimeMillis();
+		// 先复制并清空再写出：写出过程中即使有重入（例如连接关闭回调）也不会重复下发同一批内容
+		Map<Integer,String> batch = new LinkedHashMap<>();
+		for (Map.Entry<Integer,StringBuilder> entry : pendingContent.entrySet()) {
+			StringBuilder buffer = entry.getValue();
+			if (buffer.length() > 0) {
+				batch.put(entry.getKey(), buffer.toString());
+			}
+		}
+		pendingContent.clear();
+		for (Map.Entry<Integer,String> entry : batch.entrySet()) {
+			conn.writeAndFlush(new TextWebSocketFrame(JsonBuilder.object()
+					.add("type", "content")
+					.add("id", entry.getKey().intValue())
+					.add("content", contentsToJson(new MutableMessageContents(entry.getValue())))
+					.end().toString()));
+		}
+	}
+
+	/**
+	 * 丢弃指定消息积攒的正文增量（该消息已被删除或整条替换）。
+	 *
+	 * @param id 消息标识符
+	 */
+	private void discardPendingContent(int id) {
+		synchronized (frameWriteLock) {
+			pendingContent.remove(id);
+			if (pendingContent.isEmpty() && contentFlushTask != null) {
+				contentFlushTask.cancel(false);
+				contentFlushTask = null;
+			}
+		}
 	}
 
 	/**
@@ -1084,6 +1496,10 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		}
 		if (event.getMessage() != null && !event.getMessage().isEmpty()) {
 			target.addProperty("message", event.getMessage());
+		}
+		// 排队序号：只给当前任务排第几，不下发队列长度
+		if (event.getQueuePosition() != null) {
+			target.addProperty("queue", event.getQueuePosition());
 		}
 	}
 
@@ -1154,6 +1570,161 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		super.postAudioComplete(id, audioId);
 		sendFrame(JsonBuilder.object().add("type", "audio").add("id", id).add("audioId", audioId).end().toString());
 	}
+
+	/**
+	 * 为指定历史条目生成朗读音频（上行帧 {@code genVoice{id?,regenerate?}} 的落地方法）。
+	 * <p>
+	 * 与只能朗读最新一条回复的旧实现相比，本方法可以按标识符定位历史记录里的任意一条助手消息，
+	 * 从而为历史记录重新生成音频：
+	 * </p>
+	 * <ul>
+	 *   <li>{@code id} 缺失或小于等于 0：朗读最新一条助手回复（与旧前端行为一致）；</li>
+	 *   <li>{@code id} 为历史条目标识符：朗读该条消息，历史记录里的旧消息同样适用；</li>
+	 *   <li>{@code regenerate} 为 {@code true}：该条已经有音频时也重新合成并覆盖；
+	 *       为 {@code false}（默认）时直接回发已有音频的 {@code audio} 帧，不重复合成、不重复计费。</li>
+	 * </ul>
+	 * <p>
+	 * 合成期间先下发 {@code voicePending{id,pending:true}}，结束时（无论成败）下发
+	 * {@code voicePending{id,pending:false}}；成功时再按自动朗读相同的 {@code audio{id,audioId}}
+	 * 帧回发，前端据此更新播放按钮，失败只回发 {@code notice}。
+	 * </p>
+	 * <p>
+	 * 本地 TTS 合成可能较慢，因此与其它会话命令一样提交到命令线程串行执行，避免与生成并发写历史。
+	 * 合成期间会话不会被释放（见 {@link #canReleaseWhenIdle()}）：期间刷新/断线重连会复用同一个
+	 * 会话对象，合成完成后 {@code audio} 帧直接推到新连接，播放按钮随后端历史一起恢复。
+	 * </p>
+	 *
+	 * @param messageId  历史条目标识符；小于等于 0 表示最新一条
+	 * @param regenerate 是否在已有音频时重新合成
+	 */
+	public void requestVoice(int messageId, boolean regenerate) {
+		// 在途计数必须在合成前加、finally 减：合成期间刷新页面不能释放会话，否则结果无处回发
+		beginVoiceTask();
+		try {
+			doRequestVoice(messageId, regenerate);
+		} finally {
+			endVoiceTask();
+		}
+	}
+
+	@Override
+	public void beginVoiceTask() {
+		voiceTasks.incrementAndGet();
+	}
+
+	@Override
+	public void endVoiceTask() {
+		voiceTasks.decrementAndGet();
+		// 合成期间可能已经断线、被 canReleaseWhenIdle 拦下释放：任务结束且仍无连接时补一次释放
+		tryReleaseIfIdle();
+	}
+
+	/**
+	 * 朗读请求的实际逻辑，由 {@link #requestVoice(int, boolean)} 负责在途计数后调用。
+	 *
+	 * @param messageId  历史条目标识符；小于等于 0 表示最新一条
+	 * @param regenerate 是否在已有音频时重新合成
+	 */
+	private void doRequestVoice(int messageId, boolean regenerate) {
+		// 撤回会软删除条目，全部撤回后这里可能取不到目标
+		HistoryItem target=messageId>0?getHistory().getById(messageId):getLast();
+		if(target==null||target.isDeleted()) {
+			failVoice(messageId, "这条消息已经不存在，请刷新后再试");
+			return;
+		}
+		if(target.getRole()!=Role.ASSISTANT) {
+			failVoice(target.getIdentifier(), "只能朗读助手回复");
+			return;
+		}
+		final int id=target.getIdentifier();
+		String existing=target.getAudioId();
+		if(existing!=null&&!regenerate) {
+			// 已有音频：直接回发同一帧，前端按播放处理，避免重复合成与重复计费
+			sendVoicePending(id, false);
+			postAudioComplete(id, existing);
+			return;
+		}
+		if(!getAiapp().supportsVoice()) {
+			failVoice(id, "当前应用不支持朗读");
+			return;
+		}
+		MessageContents display=target.getDisplayContent();
+		String text=display==null?"":display.toString().trim();
+		if(text.isEmpty()) {
+			failVoice(id, "这条消息没有可以朗读的内容");
+			return;
+		}
+		String audioId=UUID.randomUUID().toString();
+		sendVoicePending(id, true);
+		try {
+			CompletableFuture<Boolean> cf=getAiapp().generateVoice(this, text, audioId);
+			if(cf!=null&&Boolean.TRUE.equals(cf.get())) {
+				setAudioId(target, audioId);
+				setUpdated();
+				// 先落盘再通知：音频 id 必须写进会话存档，刷新/重启/会话释放后才能恢复播放按钮
+				flush();
+				postAudioComplete(id, audioId);
+			} else {
+				sendNotice("语音生成失败，请稍后重试");
+			}
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			sendNotice("语音生成被中断");
+		} catch (Exception ex) {
+			parent.getLogger().printStackTrace(ex);
+			sendNotice("语音生成失败：" + ex.getMessage());
+		} finally {
+			sendVoicePending(id, false);
+		}
+	}
+
+	/**
+	 * 朗读请求在真正合成前就被拒绝：下发提示，并把前端本地置位的“生成中”状态收回
+	 * （{@link #requestVoice(int, boolean)} 提前返回的分支不会走到 finally）。
+	 *
+	 * @param id  目标条目标识符；不大于 0 表示无法定位（前端没有置位，无需下发状态帧）
+	 * @param msg 提示文案
+	 */
+	private void failVoice(int id, String msg) {
+		if(id>0)
+			sendVoicePending(id, false);
+		sendNotice(msg);
+	}
+
+	/**
+	 * 下发某条消息的朗读合成状态，前端据此在对应消息上显示/收起“朗读生成中”。
+	 *
+	 * @param id      历史条目标识符
+	 * @param pending 是否正在合成
+	 */
+	protected void sendVoicePending(int id, boolean pending) {
+		sendFrame(JsonBuilder.object().add("type", "voicePending").add("id", id).add("pending", pending)
+				.end().toString());
+	}
+
+	/**
+	 * 是否有在途的朗读合成任务。
+	 *
+	 * @return 合成中返回 true
+	 */
+	public boolean hasVoiceTask() {
+		return voiceTasks.get()>0;
+	}
+
+	/**
+	 * 没有连接且没有在途任务时释放会话。
+	 * <p>
+	 * 断开瞬间的释放会被 {@link #canReleaseWhenIdle()} 拦住，朗读任务结束时调用本方法补一次，
+	 * 避免会话常驻内存。
+	 * </p>
+	 */
+	protected void tryReleaseIfIdle() {
+		// 生成过程中即使语音计数归零也不能释放：本轮还要继续写历史、回发帧
+		if(conn.isEmpty()&&!isGenerating()&&canReleaseWhenIdle()) {
+			parent.markRelease(this);
+		}
+	}
+
 	@Override
 	public void postMessages(List<HistoryItem> items) {
 		postMessages(items, false, false);
@@ -1297,20 +1868,30 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 
 		sendFrame(JsonBuilder.object().add("type", "scene").add("scene", type).add("scene_data", value).end().toString());
 	}
+
+	@Override
+	public void sendWorldOptions(List<String> options, boolean enabled) {
+		JsonArray array = new JsonArray();
+		if (options != null) {
+			for (String option : options) {
+				if (option != null && !option.trim().isEmpty()) {
+					array.add(option.trim());
+				}
+			}
+		}
+		sendFrame(JsonBuilder.object().add("type", "worldOptions").add("enabled", enabled)
+				.add("options", array).end().toString());
+	}
 	@Override
 	public void onGenComplete() {
-		
-		
-		parent.updateBrief(chatId, getAiapp().getBrief(this));
 		String price=getPrice();
-		
-		parent.setPrice(chatId, price);
+		persistChatMeta(price);
 		super.onGenComplete();
 		// tokens 为本轮新增的配额用量（累计 getEquivantTokens 的增加值），只有数值、不带明细
-		conn.writeAndFlush(new TextWebSocketFrame(JsonBuilder.object()
+		sendFrame(JsonBuilder.object()
 				.add("type", "done")
 				.add("price",price)
-				.add("tokens",getLastTurnTokens()).end().toString()));
+				.add("tokens",getLastTurnTokens()).end().toString());
 		// 无连接时释放会话；还有后台任务（视频生成）时需要等它完成再释放，
 		// 否则会话关闭会取消任务，用户刷新回来就看不到结果
 		if(this.conn.isEmpty()&&canReleaseWhenIdle()) {
@@ -1319,20 +1900,74 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	}
 
 	/**
+	 * 生成结束时把摘要与费用回写到聊天存档（{@code chats} 表）。
+	 * <p>
+	 * 世界专用会话（{@link WorldSession}，由 {@code /worldsocket} 建立）没有聊天记录，
+	 * 覆写本方法为空，避免写聊天库。
+	 * </p>
+	 *
+	 * @param price 本轮费用
+	 */
+	protected void persistChatMeta(String price) {
+		parent.updateBrief(chatId, getAiapp().getBrief(this));
+		parent.setPrice(chatId, price);
+	}
+
+	/**
 	 * 无连接且本轮结束时是否可以释放会话。
 	 * <p>
 	 * 默认可以；有后台异步任务（例如绘画页的视频生成）的会话应返回 {@code false}，
 	 * 由任务完成后自行调用 {@link AIChatService#markRelease(ChatIdentity)}。
+	 * 朗读合成也算后台任务：合成结束后还要把 audioId 写回历史并落盘，期间刷新/断线重连也要
+	 * 复用同一个会话对象，才能把 {@code audio} 帧补发给新连接；合成结束且仍无连接时由
+	 * {@link #tryReleaseIfIdle()} 补一次释放。
 	 * </p>
 	 *
-	 * @return 是否可以释放
+	 * @return 没有在途任务时返回 true
 	 */
 	protected boolean canReleaseWhenIdle() {
-		return true;
+		return !hasVoiceTask();
+	}
+
+	/**
+	 * 是否还有活跃引用：连接、正在生成、后台任务都算引用。
+	 * <p>延迟卸载期间引用恢复（例如重连）时，计时器会被取消；本方法用于计时到点后的复核。</p>
+	 */
+	@Override
+	public boolean hasActiveReferences() {
+		return !conn.isEmpty() || isGenerating() || !canReleaseWhenIdle();
+	}
+
+	/**
+	 * 认领卸载：仍然没有引用且之前没有被认领时返回 true。
+	 * <p>与 {@link #onOpen} 增加连接共用同一把锁，避免「判定空闲」和「新连接」互相插队。</p>
+	 */
+	@Override
+	public boolean claimRelease() {
+		synchronized(releaseLock) {
+			if(released)
+				return false;
+			if(!conn.isEmpty() || isGenerating() || !canReleaseWhenIdle())
+				return false;
+			released=true;
+			return true;
+		}
 	}
 	@Override
 	public String getChatId() {
 		return chatId;
+	}
+
+	/**
+	 * 主动关闭本会话的全部 WebSocket 连接。
+	 * <p>
+	 * 用于会话被强制结束的场景（例如世界存档被删除）：{@link AIChatService#markRelease(ChatIdentity)}
+	 * 只在没有连接时卸载，而强制卸载时连接还在，不关掉它们客户端会一直连着一个已关闭的会话。
+	 * 客户端会因此触发重连，按新的会话状态重新开始。
+	 * </p>
+	 */
+	public void closeConnections() {
+		conn.close();
 	}
 	@Override
 	public void addUsage(UsageIntf<?> usage) {

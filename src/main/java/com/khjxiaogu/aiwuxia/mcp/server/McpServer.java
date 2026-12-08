@@ -6,7 +6,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -15,6 +14,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,6 +40,9 @@ import com.khjxiaogu.aiwuxia.llm.toolcall.ToolFileResolver;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpException;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpJson;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpProtocol;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelCancelledException;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelHandshaker;
 import com.khjxiaogu.aiwuxia.state.history.message.AudioContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
@@ -47,6 +50,7 @@ import com.khjxiaogu.aiwuxia.state.history.message.MessageContents;
 import com.khjxiaogu.aiwuxia.state.history.message.MutableMessageContents;
 import com.khjxiaogu.aiwuxia.state.history.message.PlainText;
 import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 
 /**
@@ -64,10 +68,14 @@ import com.khjxiaogu.aiwuxia.utils.ToolProgress;
  *       （{@link McpAccessTokenStore#commit}），失败则退回固定调用费并以 {@code isError} 结果回传。</li>
  *   <li>工具明确标记为简单失败（{@link ToolResult#isSuccess()} 为 false，例如网络不可达、服务不存在）时，
  *       只免除固定调用费，工具内部已经产生的用量照常结算。</li>
- *   <li>声明为异步（{@code ToolData.async}）的工具不等待完成，立即返回 {@code task_id}；
- *       客户端用内置的 {@value #TASK_RESULT_TOOL} 工具轮询结果。</li>
+ *   <li>声明为异步（{@code ToolData.async}）的工具不等待完成，立即返回任务 id 作为
+ *       {@code task_id}；该 id 只对提交任务的用户生效、与任务本身无关，客户端用内置的
+ *       {@value #TASK_RESULT_TOOL} 工具轮询结果。</li>
+ *   <li>需要中止时用内置的 {@value #TASK_CANCEL_TOOL}：本地模型执行方按任务实际实现决定能否取消
+ *       并回报未消费部分的返还比例；取消成功按该比例退还预扣的固定调用费，已消费部分仍然扣除，
+ *       排队阶段取消固定全额返还。</li>
  *   <li>声明为同步的工具也会在后台线程执行，但最多等待 {@link #SYNC_WAIT_MS}（20 秒）；
- *       到时仍未完成就立即转为异步任务、返回 {@code task_id}，任务在后台继续执行，
+ *       到时仍未完成就立即转为异步任务、返回任务 id，任务在后台继续执行，
  *       计费同样在任务真正完成时结算。</li>
  * </ol>
  * <p>
@@ -90,8 +98,25 @@ public class McpServer {
     public static final int CALL_COST = 100;
     /** 通用异步任务查询工具名。 */
     public static final String TASK_RESULT_TOOL = "mcp_task_result";
+    /**
+     * 异步任务取消工具名。
+     * <p>
+     * 只对仍在执行、且能定位到本地模型请求的异步任务有效：取消是否成功由本地模型连接器按任务
+     * 实际实现决定。取消成功后按连接器返回的返还比例退还本次调用预扣的固定调用费，已经消费的
+     * 部分仍然扣除；排队阶段取消固定全额返还。
+     * </p>
+     */
+    public static final String TASK_CANCEL_TOOL = "mcp_task_cancel";
     /** 当前配额查询工具名。 */
     public static final String QUOTA_TOOL = "mcp_quota";
+    /** 用户名下文件列表工具名。 */
+    public static final String FILES_TOOL = "mcp_files";
+    /** 临时上传令牌签发工具名。 */
+    public static final String UPLOAD_TOKEN_TOOL = "mcp_upload_token";
+    /** 默认的 MCP 工具名前缀。 */
+    public static final String DEFAULT_TOOL_PREFIX = "k_mm_";
+    /** 工具名前缀系统属性（未在 mcp.json 配置时使用）。 */
+    public static final String TOOL_PREFIX_PROPERTY = "mcpToolPrefix";
     /**
      * 已完成的异步任务在内存中的保留时间：30 分钟。
      * <p>
@@ -114,11 +139,24 @@ public class McpServer {
      * 同步工具在 HTTP 请求内最多等待的时间：20 秒。
      * <p>
      * 任何工具（不区分是否声明为异步）只要从本次 {@code tools/call} 开始算已经超过该时间
-     * 仍未完成，就立即转为异步任务并返回 {@code task_id}，由 {@value #TASK_RESULT_TOOL} 查询结果，
+     * 仍未完成，就立即转为异步任务并返回任务 id，由 {@value #TASK_RESULT_TOOL} 查询结果，
      * 避免把调用方连接卡住（网络、本地模型、数据库都可能长时间不返回）。
      * </p>
      */
     private static final long SYNC_WAIT_MS = 20_000L;
+
+    /** 任务 id 长度：4 位。 */
+    private static final int TASK_CODE_LENGTH = 4;
+    /** 任务 id 字符集：base62（0-9、A-Z、a-z）。 */
+    private static final String TASK_CODE_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    /**
+     * 生成任务 id 时的随机重试次数。
+     * <p>
+     * id 空间为 {@code 62^4 ≈ 1.5 × 10^7}，正常情况下第一次就能拿到空位；这里只用随机数，
+     * 与任务本身没有任何关联。重试耗尽后改为从随机起点顺序扫描，保证一定能登记成功。
+     * </p>
+     */
+    private static final int TASK_CODE_RANDOM_ATTEMPTS = 64;
 
     /**
      * 同步工具的执行线程池。
@@ -153,6 +191,24 @@ public class McpServer {
         String resolve(String id, Consumer<UsageIntf<?>> addUsage);
     }
 
+    /**
+     * 工具产出文件的登记回调。
+     * <p>
+     * MCP 工具返回的图片/音频/视频等会经本回调登记到文件登记表（归属当前令牌用户），
+     * 供 {@value #FILES_TOOL} 列出并按保留期清理；为 null 时不登记。
+     * </p>
+     */
+    @FunctionalInterface
+    public interface FileRegistrar {
+        /**
+         * 登记一个工具产出的媒体文件。
+         *
+         * @param uid     归属用户（令牌用户），可为 null（不登记）
+         * @param mediaId 媒体 id（任意写法，由实现归一化）
+         */
+        void register(String uid, String mediaId);
+    }
+
     /** 工具注册表。 */
     private final McpToolRegistry registry;
     /** 令牌与计费存储。 */
@@ -165,7 +221,17 @@ public class McpServer {
     private final MediaUrlResolver mediaUrlResolver;
     /** 工具入参文件引用解析器（URL → 对象存储 ID），可为 null。 */
     private final ToolFileResolver fileResolver;
-    /** task_id → 异步工具任务。 */
+    /** 文件登记表，可为 null（不启用文件列表）。 */
+    private final McpFileRegistry fileRegistry;
+    /** 工具产出文件登记回调，可为 null。 */
+    private final FileRegistrar fileRegistrar;
+    /** 临时上传令牌表，可为 null（不签发上传令牌）。 */
+    private final McpUploadTokenStore uploadTokens;
+    /** MCP 服务对外的真实基址（不含末尾斜杠）；未配置时为空串。 */
+    private final String baseUrl;
+    /** 发送给客户端的工具名前缀；空串表示不加前缀。 */
+    private final String toolPrefix;
+    /** 任务 id → 异步工具任务；键为「令牌用户 | 任务 id」，同名 id 在不同用户之间互不影响。 */
     private final Map<String, AsyncTask> asyncTasks = new ConcurrentHashMap<>();
 
     /** 外部直调轮次的空闲提交时间：20 秒内没有任何交互就结束本轮（提交并按正常结束处理）。 */
@@ -215,15 +281,89 @@ public class McpServer {
      */
     public McpServer(McpToolRegistry registry, McpAccessTokenStore store, String serverName, String serverVersion,
             MediaUrlResolver mediaUrlResolver, ToolFileResolver fileResolver) {
+        this(registry, store, serverName, serverVersion, mediaUrlResolver, fileResolver, null, null);
+    }
+
+    /**
+     * 创建协议实现，并指定文件登记表与产出文件登记回调。
+     *
+     * @param registry        工具注册表
+     * @param store           令牌与计费存储
+     * @param serverName      服务名称，null 时使用 {@code MCP}
+     * @param serverVersion   服务版本，null 时使用 {@code 0.0.1}
+     * @param mediaUrlResolver 多媒体 id → 链接解析器，可为 null
+     * @param fileResolver    工具入参 URL → 对象存储 ID 的解析器，可为 null
+     * @param fileRegistry    文件登记表，可为 null（不注册 {@value #FILES_TOOL}）
+     * @param fileRegistrar   工具产出文件登记回调，可为 null
+     */
+    public McpServer(McpToolRegistry registry, McpAccessTokenStore store, String serverName, String serverVersion,
+            MediaUrlResolver mediaUrlResolver, ToolFileResolver fileResolver, McpFileRegistry fileRegistry,
+            FileRegistrar fileRegistrar) {
+        this(registry, store, serverName, serverVersion, mediaUrlResolver, fileResolver, fileRegistry, fileRegistrar,
+                null, null);
+    }
+
+    /**
+     * 创建协议实现，并指定文件登记表、产出登记回调、临时上传令牌表与服务基址。
+     *
+     * @param registry        工具注册表
+     * @param store           令牌与计费存储
+     * @param serverName      服务名称，null 时使用 {@code MCP}
+     * @param serverVersion   服务版本，null 时使用 {@code 0.0.1}
+     * @param mediaUrlResolver 多媒体 id → 链接解析器，可为 null
+     * @param fileResolver    工具入参 URL → 对象存储 ID 的解析器，可为 null
+     * @param fileRegistry    文件登记表，可为 null（不注册 {@value #FILES_TOOL}）
+     * @param fileRegistrar   工具产出文件登记回调，可为 null
+     * @param uploadTokens    临时上传令牌表，可为 null（不注册 {@value #UPLOAD_TOKEN_TOOL}）
+     * @param baseUrl         MCP 服务对外的真实基址（例如 {@code http://host:8999/aichat/mcp}），可为 null
+     */
+    public McpServer(McpToolRegistry registry, McpAccessTokenStore store, String serverName, String serverVersion,
+            MediaUrlResolver mediaUrlResolver, ToolFileResolver fileResolver, McpFileRegistry fileRegistry,
+            FileRegistrar fileRegistrar, McpUploadTokenStore uploadTokens, String baseUrl) {
+        this(registry, store, serverName, serverVersion, mediaUrlResolver, fileResolver, fileRegistry, fileRegistrar,
+                uploadTokens, baseUrl, null);
+    }
+
+    /**
+     * 创建协议实现。
+     *
+     * @param registry        工具注册表
+     * @param store           令牌与计费存储
+     * @param serverName      服务名称，null 时使用 {@code MCP}
+     * @param serverVersion   服务版本，null 时使用 {@code 0.0.1}
+     * @param mediaUrlResolver 多媒体 id → 链接解析器，可为 null
+     * @param fileResolver    工具入参 URL → 对象存储 ID 的解析器，可为 null
+     * @param fileRegistry    文件登记表，可为 null（不注册 {@value #FILES_TOOL}）
+     * @param fileRegistrar   工具产出文件登记回调，可为 null
+     * @param uploadTokens    临时上传令牌表，可为 null（不注册 {@value #UPLOAD_TOKEN_TOOL}）
+     * @param baseUrl         MCP 服务对外的真实基址（例如 {@code http://host:8999/aichat/mcp}），可为 null
+     * @param toolPrefix      工具名前缀；null 时取系统属性 {@value #TOOL_PREFIX_PROPERTY}，再缺省为
+     *                        {@value #DEFAULT_TOOL_PREFIX}；空串表示不加前缀
+     */
+    public McpServer(McpToolRegistry registry, McpAccessTokenStore store, String serverName, String serverVersion,
+            MediaUrlResolver mediaUrlResolver, ToolFileResolver fileResolver, McpFileRegistry fileRegistry,
+            FileRegistrar fileRegistrar, McpUploadTokenStore uploadTokens, String baseUrl, String toolPrefix) {
         this.registry = registry == null ? new McpToolRegistry() : registry;
         this.store = store;
         this.serverName = serverName == null ? "MCP" : serverName;
         this.serverVersion = serverVersion == null ? "0.0.1" : serverVersion;
         this.mediaUrlResolver = mediaUrlResolver;
         this.fileResolver = fileResolver;
-        // 通用异步任务查询工具：所有 tool.async == true 的 MCP 工具都会返回 task_id
+        this.fileRegistry = fileRegistry;
+        this.fileRegistrar = fileRegistrar;
+        this.uploadTokens = uploadTokens;
+        this.baseUrl = normalizeBaseUrl(baseUrl);
+        this.toolPrefix = resolveToolPrefix(toolPrefix);
+        // 通用异步任务查询工具：所有 tool.async == true 的 MCP 工具都会返回任务 id
         this.registry.register(createTaskResultTool());
+        this.registry.register(createTaskCancelTool());
         this.registry.register(createQuotaTool());
+        if (fileRegistry != null) {
+            this.registry.register(createFilesTool());
+        }
+        if (uploadTokens != null) {
+            this.registry.register(createUploadTokenTool());
+        }
         // 外部直调没有对话轮次：按 (令牌用户, session) 归组，空闲超时后统一提交
         this.roundSweeper = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "mcp-round-sweeper");
@@ -357,15 +497,36 @@ public class McpServer {
         this(registry, store, serverName, serverVersion);
     }
 
-    /** 通用异步任务查询工具：传入任意异步工具返回的 task_id。 */
+    /** 通用异步任务查询工具：传入异步工具返回的任务 id。 */
     private ToolData createTaskResultTool() {
         return new ToolData.Builder(TASK_RESULT_TOOL,
-                "查询异步 MCP 工具的任务结果。传入 task_id；任务未完成时只返回状态、进度和预计剩余时间。"
+                "查询异步 MCP 工具的任务结果。传入 task_id（异步工具返回的任务 ID，"
+                        + "只对提交任务的用户有效）；任务未完成时只返回状态：排队中会显示排队预计"
+                        + "（还要多久开始）与任务预计完成；执行中会显示进度与任务预计完成。"
                         + "传 immediate=true 不等待任务完成，直接返回当前状态。")
-                .putParam("task_id", "异步工具返回的 task_id。", "任务 ID")
+                .putParam("task_id", "异步工具返回的任务 ID。", "任务 ID")
                 .putOptionalParam("immediate", "是否立即返回。true 表示不等待任务完成，直接返回当前状态；默认 false，会短暂等待任务完成。",
                         "立即返回")
-                .tool((data, output, manager) -> CompletableFuture.completedFuture(queryTask(data, output)))
+                .tool((data, output, manager) -> CompletableFuture.completedFuture(queryTask(data, null)))
+                .build();
+    }
+
+    /**
+     * 通用异步任务取消工具。
+     * <p>
+     * 取消是“请求中止”：本地模型连接器按任务的实际实现决定能否取消，排队阶段固定可以取消且
+     * 全额返还。取消成功后按连接器返回的返还比例退还本次调用预扣的配额，已经消费的部分仍然
+     * 扣除；取消失败时任务继续执行，可以继续用 {@value #TASK_RESULT_TOOL} 查询结果。
+     * </p>
+     */
+    private ToolData createTaskCancelTool() {
+        return new ToolData.Builder(TASK_CANCEL_TOOL,
+                "取消一个仍在执行的异步 MCP 任务。传入 task_id（异步工具返回的任务 ID，只对提交任务的用户有效）。"
+                        + "是否取消成功由任务执行方（本地模型客户端）"
+                        + "按任务实际实现决定；取消成功后按执行方返回的返还比例退还本次调用预扣的配额"
+                        + "（已消费部分仍扣除，排队阶段取消固定全额返还），失败时任务继续执行。")
+                .putParam("task_id", "异步工具返回的任务 ID。", "任务 ID")
+                .tool((data, output, manager) -> CompletableFuture.completedFuture(cancelTask(data, null)))
                 .build();
     }
 
@@ -391,15 +552,127 @@ public class McpServer {
     }
 
     /**
-     * 查询异步任务。
+     * 用户名下文件列表工具。
      * <p>
-     * 任务未完成时只返回简短的状态、进度和预计剩余时间；任何一项没有上报就不显示对应文本。
-     * 预计剩余时间按 {@code 理论剩余 × 0.9} 输出，不做基于时间或进度的额外估算；
-     * 剩余不足 1 秒（包括已执行时间达到或超过上报的预计总耗时）时不显示“0秒”，
-     * 改为“即将完成”的提示文本。
+     * 只列出仍在保留期内的文件（上传 + 工具生成产出）；结果里只给 {@code file_id} 与
+     * {@code url_template} 拼接规则，不预先拼出完整链接。工具描述同时说明上传方法，
+     * 让模型知道“文件 id 可以像 URL 一样直接作为工具参数”。
      * </p>
      */
-    private ToolResult queryTask(String data, AIOutput output) {
+    private ToolData createFilesTool() {
+        return new ToolData.Builder(FILES_TOOL,
+                "查看当前用户名下仍保留的文件（含上传与生成产出）。"
+                        + "上传：先调用 " + exposedName(UPLOAD_TOKEN_TOOL) + "，再 POST " + uploadUrl() + "；"
+                        + "下载：GET " + mediaUrlTemplate() + "；file_id 可直接作为工具参数。")
+                .putOptionalParam("limit", "最多返回多少个文件，默认 50，最大 200。", "数量")
+                .tool((data, output, manager) -> CompletableFuture.completedFuture(ToolResult.text("")))
+                .build();
+    }
+
+    /** 临时上传令牌签发工具。 */
+    private ToolData createUploadTokenTool() {
+        return new ToolData.Builder(UPLOAD_TOKEN_TOOL,
+                "获取用于上传文件的临时令牌。上传：POST " + uploadUrl() + "（Authorization: Bearer <令牌>）。")
+                .tool((data, output, manager) -> CompletableFuture.completedFuture(ToolResult.text("")))
+                .build();
+    }
+
+    /**
+     * 为当前用户签发临时上传令牌。
+     *
+     * @param token 当前访问令牌
+     * @return 工具结果（JSON 文本，含 token、expires_at、upload_url）
+     */
+    private ToolResult issueUploadToken(McpAccessTokenStore.Token token) {
+        if (uploadTokens == null) {
+            return ToolResult.failure("临时上传令牌未启用。");
+        }
+        if (token == null) {
+            return ToolResult.failure("需要访问令牌才能签发上传令牌。");
+        }
+        McpUploadTokenStore.Issued issued = uploadTokens.issue(token);
+        JsonObject result = new JsonObject();
+        result.addProperty("token", issued.token);
+        result.addProperty("expires_at", issued.expiresAt);
+        result.addProperty("upload_url", uploadUrl());
+        return ToolResult.text(result.toString());
+    }
+
+    /**
+     * 生成当前用户的文件列表结果。
+     *
+     * @param data  工具参数 JSON（可选 {@code limit}）
+     * @param token 已认证令牌
+     * @return 工具结果（JSON 文本）
+     */
+    private ToolResult listFiles(String data, McpAccessTokenStore.Token token) {
+        if (fileRegistry == null) {
+            return ToolResult.failure("文件列表未启用。");
+        }
+        if (token == null) {
+            return ToolResult.failure("需要访问令牌才能查看用户名下的文件。");
+        }
+        int limit = McpFileRegistry.DEFAULT_LIST_LIMIT;
+        if (data != null && !data.trim().isEmpty()) {
+            try {
+                JsonObject json = JsonParser.parseString(data).getAsJsonObject();
+                JsonElement value = json.get("limit");
+                if (value != null && !value.isJsonNull()) {
+                    limit = value.getAsInt();
+                }
+            } catch (RuntimeException ex) {
+                // limit 非法时使用默认值
+                limit = McpFileRegistry.DEFAULT_LIST_LIMIT;
+            }
+        }
+        long now = System.currentTimeMillis();
+        List<McpFileRegistry.Entry> files = fileRegistry.list(token.getUid(), limit, now);
+        JsonObject result = new JsonObject();
+        JsonArray array = new JsonArray();
+        for (McpFileRegistry.Entry entry : files) {
+            JsonObject item = new JsonObject();
+            item.addProperty("file_id", entry.fileId);
+            item.addProperty("short_id", ObjectId.shortId(entry.fileId));
+            item.addProperty("source", entry.source);
+            if (entry.size > 0) {
+                item.addProperty("size", entry.size);
+            }
+            if (!entry.contentType.isEmpty()) {
+                item.addProperty("content_type", entry.contentType);
+            }
+            if (!entry.filename.isEmpty()) {
+                item.addProperty("filename", entry.filename);
+            }
+            item.addProperty("created_at", entry.createdAt);
+            item.addProperty("expires_at", entry.expiresAt);
+            array.add(item);
+        }
+        result.add("files", array);
+        result.addProperty("count", files.size());
+        result.addProperty("retention_ms", fileRegistry.getRetentionMs());
+        result.addProperty("url_template", mediaUrlTemplate());
+        return ToolResult.text(result.toString());
+    }
+
+    /**
+     * 查询异步任务。
+     * <p>
+     * 任务未完成时只返回简短的状态与两个预计时间：排队中显示“排队预计”（队列里前面任务的预计耗时
+     * 累计）和“任务预计完成”（排队预计 + 本任务预计耗时）；执行中显示进度与“任务预计完成”。
+     * 任何一项没有上报就不显示对应文本；预计完成时间按 {@code 理论剩余 × 0.9} 输出，不做基于时间
+     * 或进度的额外估算；剩余不足 1 秒（包括已执行时间达到或超过上报的预计总耗时）时不显示“0秒”，
+     * 改为“即将完成”的提示文本。
+     * </p>
+     * <p>
+     * 任务只按当前令牌用户的任务 id 查找：id 仅在该用户内生成、在该用户内唯一，
+     * 因此拿不到其他用户的任务。
+     * </p>
+     *
+     * @param data  工具参数 JSON（{@code task_id} 为任务 id）
+     * @param token 已认证令牌，可为 null（匿名任务共用一个 id 空间）
+     * @return 工具结果
+     */
+    private ToolResult queryTask(String data, McpAccessTokenStore.Token token) {
         cleanupAsyncTasks();
         String taskId;
         boolean immediate = false;
@@ -418,6 +691,9 @@ public class McpServer {
         if (taskId.isEmpty()) {
             return ToolResult.text("参数错误：缺少 task_id。");
         }
+        if (!isTaskCode(taskId)) {
+            return ToolResult.text("参数错误：task_id 必须是异步工具返回的任务 ID。");
+        }
         try {
             JsonElement immediateValue = json.get("immediate");
             if (immediateValue != null && !immediateValue.isJsonNull()) {
@@ -426,7 +702,7 @@ public class McpServer {
         } catch (RuntimeException ignored) {
             // immediate 非法时按默认值 false 处理
         }
-        AsyncTask task = asyncTasks.get(taskId);
+        AsyncTask task = asyncTasks.get(taskKey(ownerUid(token), taskId));
         if (task == null) {
             return ToolResult.failure("任务不存在或已过期：" + taskId);
         }
@@ -457,6 +733,221 @@ public class McpServer {
         return ToolResult.of(task.resultText, task.result.getAttachments());
     }
 
+    /** 令牌所属用户；没有令牌时返回 null。 */
+    private static String ownerUid(McpAccessTokenStore.Token token) {
+        return token == null ? null : token.getUid();
+    }
+
+    /** 归一化服务基址：去空白与末尾斜杠；null 返回空串。 */
+    private static String normalizeBaseUrl(String value) {
+        if (value == null) {
+            return "";
+        }
+        String text = value.trim();
+        while (text.endsWith("/")) {
+            text = text.substring(0, text.length() - 1);
+        }
+        return text;
+    }
+
+    /**
+     * 解析工具名前缀：显式配置优先，其次系统属性 {@value #TOOL_PREFIX_PROPERTY}，最后用
+     * {@value #DEFAULT_TOOL_PREFIX}；显式空串表示不加前缀。非法字符回退默认值。
+     *
+     * @param configured 配置中的前缀，可为 null
+     * @return 实际使用的前缀
+     */
+    public static String resolveToolPrefix(String configured) {
+        String value;
+        if (configured != null) {
+            value = configured.trim();
+        } else {
+            String property = System.getProperty(TOOL_PREFIX_PROPERTY);
+            value = property == null ? DEFAULT_TOOL_PREFIX : property.trim();
+        }
+        if (value.isEmpty()) {
+            return "";
+        }
+        if (!value.matches("[A-Za-z0-9._-]+")) {
+            System.err.println("[MCP] 工具名前缀含非法字符，已回退默认值：" + value);
+            return DEFAULT_TOOL_PREFIX;
+        }
+        return value;
+    }
+
+    /** 当前对外使用的工具名前缀（空串表示不加前缀）。 */
+    public String getToolPrefix() {
+        return toolPrefix;
+    }
+
+    /** 内部工具名 → 发送给客户端的工具名。 */
+    private String exposedName(String name) {
+        return name == null ? "" : toolPrefix + name;
+    }
+
+    /** 客户端工具名 → 内部工具名（没有前缀时原样返回）。 */
+    private String baseName(String name) {
+        if (name == null) {
+            return "";
+        }
+        if (!toolPrefix.isEmpty() && name.startsWith(toolPrefix)) {
+            return name.substring(toolPrefix.length());
+        }
+        return name;
+    }
+
+    /** 对外的上传地址（真实地址；未配置基址时退回相对路径）。 */
+    private String uploadUrl() {
+        return baseUrl.isEmpty() ? "/upload" : baseUrl + "/upload";
+    }
+
+    /** 对外的下载规则（真实基址 + file_id 占位符）。 */
+    private String mediaUrlTemplate() {
+        return (baseUrl.isEmpty() ? "{mcp_base}" : baseUrl) + "/media?file_id={file_id}";
+    }
+
+    /** 异步任务表的键：同一用户的 id 唯一，不同用户互不影响。 */
+    private static String taskKey(String ownerUid, String code) {
+        return (ownerUid == null ? "anon" : ownerUid) + "|" + code;
+    }
+
+    /** 判断参数是否是合法的任务 id：4 位 base62。 */
+    private static boolean isTaskCode(String code) {
+        if (code == null || code.length() != TASK_CODE_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < code.length(); i++) {
+            if (TASK_CODE_ALPHABET.indexOf(code.charAt(i)) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 随机生成一个任务 id（4 位 base62，不检查是否已被占用）。 */
+    private static String randomTaskCode() {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        char[] chars = new char[TASK_CODE_LENGTH];
+        for (int i = 0; i < chars.length; i++) {
+            chars[i] = TASK_CODE_ALPHABET.charAt(random.nextInt(TASK_CODE_ALPHABET.length()));
+        }
+        return new String(chars);
+    }
+
+    /**
+     * 为新任务生成当前用户内唯一的任务 id，并登记到任务表。
+     * <p>
+     * id 只是随机数，与任务内容、提交顺序、内部对象都没有可推导的关联；同一用户并发提交时
+     * 通过 {@link Map#putIfAbsent} 保证不会拿到同一个 id。随机重试失败后按随机起点顺序扫描整个
+     * base62 空间，保证极端情况下也能登记。
+     * </p>
+     *
+     * @param task 待登记任务
+     * @return 返回给客户端的任务 id
+     */
+    private String registerTask(AsyncTask task) {
+        for (int i = 0; i < TASK_CODE_RANDOM_ATTEMPTS; i++) {
+            String code = randomTaskCode();
+            if (asyncTasks.putIfAbsent(taskKey(task.ownerUid, code), task) == null) {
+                return code;
+            }
+        }
+        int space = 1;
+        for (int i = 0; i < TASK_CODE_LENGTH; i++) {
+            space *= TASK_CODE_ALPHABET.length();
+        }
+        int start = ThreadLocalRandom.current().nextInt(space);
+        for (int offset = 0; offset < space; offset++) {
+            String code = taskCodeOf((start + offset) % space);
+            if (asyncTasks.putIfAbsent(taskKey(task.ownerUid, code), task) == null) {
+                return code;
+            }
+        }
+        throw new IllegalStateException("任务 id 空间已满，无法登记新任务");
+    }
+
+    /** 把 {@code 0 ~ 62^4-1} 的下标写成 4 位 base62（只在随机重试全部撞车时使用）。 */
+    private static String taskCodeOf(int index) {
+        char[] chars = new char[TASK_CODE_LENGTH];
+        int value = index;
+        for (int i = chars.length - 1; i >= 0; i--) {
+            chars[i] = TASK_CODE_ALPHABET.charAt(value % TASK_CODE_ALPHABET.length());
+            value /= TASK_CODE_ALPHABET.length();
+        }
+        return new String(chars);
+    }
+
+    /**
+     * 取消一个仍在执行的异步任务。
+     * <p>
+     * 只有任务仍未结束、属于当前令牌用户、且能定位到本地模型请求（工具把 {@link ToolJob} 作为
+     * 进度接收方传给了 {@code LocalModel.send/require}）时才会真正下发取消；其余情况按“不能取消”
+     * 返回，任务继续执行。取消成功后不在这里直接退费：任务完成回调会收到
+     * {@link com.khjxiaogu.aiwuxia.modelproxy.LocalModelCancelledException}（或从 job 上取回取消
+     * 结果），按其中的返还比例退还预扣配额并结算已经产生的用量。
+     * </p>
+     *
+     * @param data  工具参数 JSON（{@code task_id} 为任务 id）
+     * @param token 已认证令牌，可为 null（匿名任务共用一个 id 空间）
+     * @return 工具结果
+     */
+    private ToolResult cancelTask(String data, McpAccessTokenStore.Token token) {
+        cleanupAsyncTasks();
+        String taskId;
+        try {
+            JsonObject json = JsonParser.parseString(data == null ? "{}" : data).getAsJsonObject();
+            JsonElement value = json.get("task_id");
+            taskId = value == null || value.isJsonNull() ? "" : value.getAsString().trim();
+        } catch (RuntimeException ex) {
+            return ToolResult.failure("参数错误：参数必须是包含 task_id 的 JSON 对象。");
+        }
+        if (taskId.isEmpty()) {
+            return ToolResult.failure("参数错误：缺少 task_id。");
+        }
+        if (!isTaskCode(taskId)) {
+            return ToolResult.failure("参数错误：task_id 必须是异步工具返回的任务 ID。");
+        }
+        AsyncTask task = asyncTasks.get(taskKey(ownerUid(token), taskId));
+        if (task == null) {
+            return ToolResult.failure("任务不存在或已过期：" + taskId);
+        }
+        String uid = ownerUid(token);
+        if (task.ownerUid != null && uid != null && !task.ownerUid.equals(uid)) {
+            // 不暴露别的用户的任务是否存在
+            return ToolResult.failure("任务不存在或已过期：" + taskId);
+        }
+        if (task.settled.get()) {
+            return ToolResult.failure("任务已经结束，无法取消：" + taskId);
+        }
+        ToolJob<?> job = task.job;
+        if (job == null) {
+            return ToolResult.failure("该任务不支持取消：没有可取消的本地模型执行句柄");
+        }
+        LocalModelHandshaker.CancelOutcome outcome;
+        try {
+            // 取消是“一问一答”：本地模型连接器按任务实际实现决定能否停并返回返还比例
+            outcome = LocalModel.cancelTask(job, "MCP 客户端取消任务").get(TASK_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException ex) {
+            return ToolResult.failure("取消请求超时，任务可能仍在执行：" + taskId);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return ToolResult.failure("取消请求被中断：" + taskId);
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+            return ToolResult.failure("取消请求失败：" + describe(cause));
+        }
+        if (outcome == null || !outcome.isCancelled()) {
+            String detail = outcome == null || outcome.getDetail().isEmpty() ? "执行方无法取消该任务"
+                    : outcome.getDetail();
+            return ToolResult.text("任务未取消（" + detail + "），任务继续执行，可用 " + exposedName(TASK_RESULT_TOOL)
+                    + " 查询结果：" + taskId);
+        }
+        return ToolResult.text("任务已取消：task_id=" + taskId + "，返还比例 "
+                + Math.round(outcome.getRefundRatio() * 100d)
+                + "%（按该比例退还本次调用预扣的配额，已经消费的部分仍然扣除）"
+                + (outcome.getDetail().isEmpty() ? "" : "：" + outcome.getDetail()));
+    }
+
     /**
      * 异步任务完成回调：立即解析结果、收集用量并扣费。
      * <p>
@@ -467,19 +958,38 @@ public class McpServer {
     private void finishTask(AsyncTask task, ToolResult result, Throwable error) {
         boolean success;
         String text;
+        // 本地模型执行方确认取消：按它给出的未消费比例退还预扣费用，已经产生的用量照常结算
+        LocalModelCancelledException cancelled = LocalModelCancelledException.find(error);
+        // 工具常把取消异常包进自己的“生成失败”结果里，结算时取回 job 上记录的取消结果补上比例
+        LocalModelHandshaker.CancelOutcome sinkCancel = cancelled == null && task.job != null
+                ? LocalModel.takeCancelOutcome(task.job) : null;
+        double cancelRatio = cancelled != null ? cancelled.getRefundRatio()
+                : (sinkCancel != null && sinkCancel.isCancelled() ? sinkCancel.getRefundRatio() : -1d);
+        boolean wasCancelled = cancelRatio >= 0d;
+        String cancelDetail = cancelled != null ? describe(error)
+                : (sinkCancel == null ? "" : sinkCancel.getDetail());
         try {
             if (error != null) {
                 success = false;
-                text = "任务执行失败：" + describe(error);
+                text = wasCancelled ? "任务已取消：" + cancelDetail : "任务执行失败：" + describe(error);
                 task.result = null;
             } else {
                 success = result == null || result.isSuccess();
                 MessageContents content = result == null ? MessageContents.EMPTY : result.getContent();
-                text = resolveMedia(content, usage -> task.output.addUsage(usage)).toText();
+                text = resolveMedia(content, usage -> task.output.addUsage(usage), task.ownerUid).toText();
+                if (result != null) {
+                    // 附件同样属于工具产出：登记到用户名下，供文件列表与保留期清理使用
+                    registerProducedAttachments(task.ownerUid, result.getAttachments());
+                }
                 if (text == null) {
                     text = "";
                 }
                 task.result = result;
+                if (!success && wasCancelled) {
+                    // 被取消的任务即使工具返回了失败结果，也按取消处理（不退还已消费部分）
+                    text = "任务已取消：" + (cancelDetail.isEmpty() ? text : cancelDetail);
+                    task.result = null;
+                }
             }
         } catch (Throwable ex) {
             ex.printStackTrace();
@@ -496,8 +1006,14 @@ public class McpServer {
             int usagePrice = usageCostOf(task.output);
             if (store != null && task.charge != null) {
                 try {
-                    store.commit(task.charge, usagePrice, System.currentTimeMillis() - task.startedAt,
-                            text.length(), success, success);
+                    if (wasCancelled) {
+                        // 已消费的配额仍然扣除，未消费部分按执行方给出的比例返还
+                        store.refundPartial(task.charge, cancelRatio, usagePrice,
+                                "任务已取消：返还比例 " + Math.round(cancelRatio * 100d) + "%");
+                    } else {
+                        store.commit(task.charge, usagePrice, System.currentTimeMillis() - task.startedAt,
+                                text.length(), success, success);
+                    }
                 } catch (Throwable ex) {
                     ex.printStackTrace();
                 }
@@ -539,6 +1055,14 @@ public class McpServer {
         private final AIOutput output;
         private final McpAccessTokenStore.Charge charge;
         private final long startedAt;
+        /**
+         * 工具返回的 {@link ToolJob}，可为 null。
+         * <p>
+         * 取消任务时用它定位本地模型请求：工具把 job 作为进度接收方传给
+         * {@code LocalModel.send/require}，服务器据此把 job 与正在执行的 reqid 绑定。
+         * </p>
+         */
+        private volatile ToolJob<?> job;
         /** 任务完成时间（由 {@link #finishTask} 写入）；0 表示还没完成。 */
         private volatile long finishedAt;
         private final AtomicBoolean settled = new AtomicBoolean(false);
@@ -547,17 +1071,24 @@ public class McpServer {
         private volatile boolean success = true;
         /** 当前阶段：queued / running；默认按执行中，收到 queued 上报后回退为排队。 */
         private volatile String phase = ToolProgress.STATUS_RUNNING;
+        /** 排队预计时长（毫秒，入队时按队列里前面所有任务的预计耗时累加）；没有时为 null。 */
+        private volatile Long queueEtaMs;
+        /** 本任务在服务队列中的序号（1 起，仅排队状态有意义）；未知时为 null。只显示序号，不显示队列长度。 */
+        private volatile Integer queuePosition;
         /** 首次进入执行的时间；排队期间为 0。 */
         private volatile long runningStartedAt;
         /** 最近一次真实进度（0~1）；没有上报时为 null。 */
         private volatile Double progress;
-        /** 最近一次上报的预计总耗时（毫秒）；没有上报时为 null。 */
+        /** 本任务预计总耗时（毫秒）；排队时是估计值，执行后是处理器上报值。 */
         private volatile Long etaMs;
+        /** 任务归属用户（令牌用户），用于限制只能取消自己的任务；未知时为 null。 */
+        private final String ownerUid;
 
-        AsyncTask(AIOutput output, McpAccessTokenStore.Charge charge, long startedAt) {
+        AsyncTask(AIOutput output, McpAccessTokenStore.Charge charge, long startedAt, String ownerUid) {
             this.output = output;
             this.charge = charge;
             this.startedAt = startedAt;
+            this.ownerUid = ownerUid;
         }
 
         /** 接收工具 job 上报的排队/执行进度。 */
@@ -569,10 +1100,19 @@ public class McpServer {
                 // 尚未真正开始执行时才接受排队；已经开始后迟到的 queued 事件忽略
                 if (runningStartedAt == 0) {
                     this.phase = ToolProgress.STATUS_QUEUED;
+                    // 排队报文带不带预计时间都直接覆盖：离开服务队列（例如改为等资源锁）后，
+                    // 旧的排队预计就不再准确，宁可先不显示
+                    this.queueEtaMs = progress.getQueueEtaMs();
+                    this.etaMs = progress.getEtaMs();
+                    if (progress.getQueuePosition() != null) {
+                        this.queuePosition = progress.getQueuePosition();
+                    }
                 }
                 return;
             }
             this.phase = ToolProgress.STATUS_RUNNING;
+            // 开始执行后不再显示排队序号
+            this.queuePosition = null;
             if (runningStartedAt == 0) {
                 runningStartedAt = System.currentTimeMillis();
             }
@@ -585,26 +1125,43 @@ public class McpServer {
         }
 
         /**
-         * 未完成任务的简短状态文本：只包含状态、已上报的进度和预计剩余时间；
-         * 没有上报的字段直接省略，不做估算。已执行时间达到或超过上报的预计总耗时
-         * （折算后剩余不足 1 秒）时不输出“0秒”，改为“即将完成”的提示文本。
+         * 未完成任务的简短状态文本：只包含状态与两个预计时间——
+         * 排队时给出“排队第 N 位”、排队预计（前面任务还要多久）与“任务预计完成”（排队 + 本任务预计耗时），
+         * 执行中给出进度与“任务预计完成”。没有上报的字段直接省略，不做额外估算；
+         * 只显示本任务排第几，不暴露队列总长度。
          */
         String statusText() {
             boolean queued = ToolProgress.STATUS_QUEUED.equals(phase);
+            long now = System.currentTimeMillis();
             StringBuilder text = new StringBuilder("状态：").append(queued ? "排队中" : "执行中");
-            if (!queued) {
-                Double progress = this.progress;
-                if (progress != null) {
-                    text.append("，进度：").append(Math.round(progress.doubleValue() * 100d)).append('%');
+            if (queued) {
+                Integer position = queuePosition;
+                if (position != null) {
+                    text.append("，排队第 ").append(position.intValue()).append(" 位");
                 }
-                Long remaining = remainingMs(System.currentTimeMillis());
-                if (remaining != null) {
-                    if (remaining.longValue() >= MIN_REMAINING_DISPLAY_MS) {
-                        text.append("，预计剩余：").append(formatDuration(remaining.longValue()));
-                    } else {
-                        // 已超时或只剩不足 1 秒：不要给 AI 返回没有意义的“0秒”
-                        text.append("，预计剩余：即将完成（已接近或超过预估耗时，任务通常很快就会结束，请稍后再查询）");
+                Long queueEta = queueEtaMs;
+                if (queueEta != null) {
+                    text.append("，排队预计：").append(formatDuration(queueEta.longValue()));
+                    Long taskEta = etaMs;
+                    if (taskEta != null) {
+                        // 任务预计完成 = 还要排队的时间 + 本任务预计耗时
+                        text.append("，任务预计完成：")
+                                .append(formatDuration(queueEta.longValue() + taskEta.longValue()));
                     }
+                }
+                return text.toString();
+            }
+            Double progress = this.progress;
+            if (progress != null) {
+                text.append("，进度：").append(Math.round(progress.doubleValue() * 100d)).append('%');
+            }
+            Long remaining = remainingMs(now);
+            if (remaining != null) {
+                if (remaining.longValue() >= MIN_REMAINING_DISPLAY_MS) {
+                    text.append("，任务预计完成：").append(formatDuration(remaining.longValue()));
+                } else {
+                    // 已超时或只剩不足 1 秒：不要给 AI 返回没有意义的“0秒”
+                    text.append("，任务预计完成：即将完成（已接近或超过预估耗时，任务通常很快就会结束，请稍后再查询）");
                 }
             }
             return text.toString();
@@ -777,8 +1334,15 @@ public class McpServer {
                 : "每次调用固定扣除 " + callCost
                         + " 额外配额，工具内部产生的用量（模型调用、图片/视频生成、搜索、存储等）按实际用量另行结算。";
         result.addProperty("instructions", "本服务把本程序注册的 ToolData 以 MCP 工具形式提供。" + charging
-                + "任何工具执行超过 " + (SYNC_WAIT_MS / 1000L) + " 秒会自动转为异步任务并返回 task_id，"
-                + "此时请调用 " + TASK_RESULT_TOOL + " 并传入该 task_id 查询结果（不要重复提交）。");
+                + "任何工具执行超过 " + (SYNC_WAIT_MS / 1000L) + " 秒会自动转为异步任务并返回 task_id"
+                + "（仅当前用户可见、与任务本身无关），"
+                + "此时请调用 " + exposedName(TASK_RESULT_TOOL) + " 并传入该 task_id 查询结果（不要重复提交）。"
+                + "需要中止时调用 " + exposedName(TASK_CANCEL_TOOL) + "：取消是否成功由任务执行方（本地模型客户端）"
+                + "按任务实际实现决定；排队阶段取消固定全额返还，执行中取消按执行方给出的返还比例退还本次"
+                + "调用预扣的配额，已经消费的部分仍然扣除。"
+                + (uploadTokens == null ? ""
+                        : "上传文件：先调用 " + exposedName(UPLOAD_TOKEN_TOOL) + "，再 POST " + uploadUrl()
+                                + "；下载 " + mediaUrlTemplate() + "；可用 " + exposedName(FILES_TOOL) + " 查看文件。"));
         return result;
     }
 
@@ -793,7 +1357,7 @@ public class McpServer {
         JsonArray array = new JsonArray();
         for (ToolData tool : tools) {
             ToolData exposed = fileResolver != null && fileResolver.isUrlContext() ? tool.forUrlContext() : tool;
-            array.add(toMcpTool(exposed));
+            array.add(toMcpTool(exposed, exposedName(exposed.name)));
         }
         JsonObject result = new JsonObject();
         result.add("tools", array);
@@ -837,7 +1401,9 @@ public class McpServer {
         if (params == null || !params.has("name") || params.get("name").isJsonNull()) {
             throw McpException.invalidParams("缺少工具名称 name");
         }
-        String name = params.get("name").getAsString();
+        String requestedName = params.get("name").getAsString();
+        // 工具名统一带对外前缀；收到调用时自动去掉前缀再查内部注册表
+        String name = baseName(requestedName);
         JsonObject arguments;
         if (params.has("arguments") && params.get("arguments").isJsonObject()) {
             arguments = params.getAsJsonObject("arguments");
@@ -846,7 +1412,7 @@ public class McpServer {
         }
         ToolData tool = registry.find(name, token == null ? null : token.getUid());
         if (tool == null || tool.tool == null) {
-            throw McpException.invalidParams("工具不存在或当前不可用：" + name);
+            throw McpException.invalidParams("工具不存在或当前不可用：" + requestedName);
         }
         DirectRound round = acquireDirectRound(sessionId, token);
         // 工具入参里的 URL 在计费/执行之前统一解析成对象存储 ID；
@@ -864,11 +1430,6 @@ public class McpServer {
         String requestId = id == null || id.isJsonNull() ? null : id.getAsString();
         System.out.println("[MCP] tools/call name=" + name + " arguments=" + arguments);
         int callCost = effectiveCallCost();
-        // 任务查询只读状态，不执行工具，固定调用费按 0 计
-        boolean taskQuery = TASK_RESULT_TOOL.equals(name);
-        if (taskQuery) {
-            callCost = 0;
-        }
         boolean free = callCost <= 0;
         if (QUOTA_TOOL.equals(name)) {
             // 配额查询是免费工具：不预扣、不写消费记录
@@ -877,8 +1438,46 @@ public class McpServer {
             Integer balance = available ? Integer.valueOf(store.getPaidBalance(token.getUid())) : null;
             return successResult(text, 0, 0, Integer.valueOf(0), balance, available);
         }
+        if (FILES_TOOL.equals(name)) {
+            // 文件列表由服务端直接处理：按当前令牌用户列出仍在保留期内的文件，免费
+            ToolResult listOutcome = listFiles(arguments.toString(), token);
+            Integer listBalance = store == null || token == null ? null
+                    : Integer.valueOf(store.getPaidBalance(token.getUid()));
+            return successResult(listOutcome.getText(), 0, 0, Integer.valueOf(0), listBalance,
+                    listOutcome.isSuccess());
+        }
+        if (UPLOAD_TOKEN_TOOL.equals(name)) {
+            // 临时上传令牌由服务端直接签发：免费
+            ToolResult issued = issueUploadToken(token);
+            Integer issueBalance = store == null || token == null ? null
+                    : Integer.valueOf(store.getPaidBalance(token.getUid()));
+            return successResult(issued.getText(), 0, 0, Integer.valueOf(0), issueBalance,
+                    issued.isSuccess());
+        }
+        if (TASK_RESULT_TOOL.equals(name)) {
+            // 任务查询由服务端直接处理：只在当前令牌用户的任务 id 空间内查找，
+            // 不预扣费用、不写消费记录；查询本身也不会再被转成新任务。
+            ToolResult queryOutcome = queryTask(arguments.toString(), token);
+            String queryText = resolveMedia(queryOutcome.getContent(), usage -> {
+            }, ownerUid(token)).toText();
+            if (queryText == null) {
+                queryText = "";
+            }
+            Integer queryBalance = store == null || token == null ? null
+                    : Integer.valueOf(store.getPaidBalance(token.getUid()));
+            return successResult(queryText, 0, 0, Integer.valueOf(0), queryBalance,
+                    queryOutcome.isSuccess());
+        }
+        if (TASK_CANCEL_TOOL.equals(name)) {
+            // 任务取消由服务端直接处理：按当前用户的 id 空间校验任务归属，不预扣费用、不写消费记录
+            ToolResult cancelOutcome = cancelTask(arguments.toString(), token);
+            Integer cancelBalance = store == null || token == null ? null
+                    : Integer.valueOf(store.getPaidBalance(token.getUid()));
+            return successResult(cancelOutcome.getText(), 0, 0, Integer.valueOf(0), cancelBalance,
+                    cancelOutcome.isSuccess());
+        }
         McpAccessTokenStore.Charge charge = null;
-        if (store != null && !taskQuery) {
+        if (store != null) {
             // 先按固定调用费预扣：固定费用都不够时直接拒绝，不执行工具；免费模式费用为 0
             charge = store.charge(token, name, callCost, clientIp, requestId);
         }
@@ -889,8 +1488,7 @@ public class McpServer {
         boolean success = true;
         boolean deferredCommit = tool.async;
         if (tool.async) {
-            // 所有 async 工具统一转为后台任务：立即返回 task_id，由 mcp_task_result 查询
-            String taskId = UUID.randomUUID().toString();
+            // 所有 async 工具统一转为后台任务：立即返回任务 id，由 mcp_task_result 查询
             AIOutput taskOutput = new AIOutput.FilledAIOutput(MessageContents.EMPTY, "", null);
             CompletableFuture<ToolResult> future;
             round.inflight.incrementAndGet();
@@ -925,16 +1523,32 @@ public class McpServer {
                     failure = ex;
                 }
                 if (failure != null || (immediate != null && !immediate.isSuccess())) {
-                    String failText = failure != null ? "工具执行失败：" + describe(failure)
+                    LocalModelCancelledException cancelled = LocalModelCancelledException.find(failure);
+                    // 工具可能把取消异常吞成失败结果：再从 job 上取一次取消结果
+                    LocalModelHandshaker.CancelOutcome sinkCancel = cancelled == null && future instanceof ToolJob
+                            ? LocalModel.takeCancelOutcome((ToolJob<?>) future) : null;
+                    double cancelRatio = cancelled != null ? cancelled.getRefundRatio()
+                            : (sinkCancel != null && sinkCancel.isCancelled() ? sinkCancel.getRefundRatio() : -1d);
+                    boolean wasCancelled = cancelRatio >= 0d;
+                    String cancelDetail = cancelled != null ? describe(failure)
+                            : (sinkCancel == null ? "" : sinkCancel.getDetail());
+                    String failText = failure != null
+                            ? (wasCancelled ? "任务已取消：" + cancelDetail : "工具执行失败：" + describe(failure))
                             : immediate.getText();
                     if (failText == null || failText.isEmpty()) {
-                        failText = "本地模型服务不在线或工具不可用。";
+                        failText = "服务无可用节点，请联系系统管理员。";
                     }
                     int failUsage = free ? 0 : usageCostOf(taskOutput);
                     if (store != null && charge != null) {
-                        // 简单失败免基础费，但任务已经产生的用量照常结算
-                        store.commit(charge, failUsage, System.currentTimeMillis() - start,
-                                failText.length(), false, false);
+                        if (wasCancelled) {
+                            // 任务在返回 task_id 之前就被取消：按返还比例退还预扣费用，已产生用量照常结算
+                            store.refundPartial(charge, cancelRatio, failUsage,
+                                    "任务已取消：返还比例 " + Math.round(cancelRatio * 100d) + "%");
+                        } else {
+                            // 简单失败免基础费，但任务已经产生的用量照常结算
+                            store.commit(charge, failUsage, System.currentTimeMillis() - start,
+                                    failText.length(), false, false);
+                        }
                     }
                     Integer failCharged = store == null ? null : Integer.valueOf(failUsage);
                     Integer failBalance = store == null || token == null || free ? null
@@ -942,17 +1556,20 @@ public class McpServer {
                     return successResult(failText, 0, failUsage, failCharged, failBalance, false);
                 }
             }
-            AsyncTask task = new AsyncTask(taskOutput, charge, start);
+            AsyncTask task = new AsyncTask(taskOutput, charge, start, ownerUid(token));
             // 工具返回 ToolJob 时，job 会缓存订阅前的事件，这里先订阅再放进任务表，
             // 查询时就能读到最新的排队/执行状态与 ETA。
             if (future instanceof ToolJob) {
-                ((ToolJob<?>) future).listen(task::updateProgress);
+                ToolJob<?> job = (ToolJob<?>) future;
+                task.job = job;
+                job.listen(task::updateProgress);
             }
-            asyncTasks.put(taskId, task);
+            // 登记时生成随机任务 id：同一用户内唯一，与其他用户互不影响
+            String taskCode = registerTask(task);
             // 完成时立即结算：并发查询不再承担任务用量，避免重复扣费
             future.whenComplete((result, error) -> finishTask(task, result, error));
             cleanupAsyncTasks();
-            text = pendingTaskText(taskId, false);
+            text = pendingTaskText(taskCode, false);
         } else {
             // 同步工具也放到后台线程执行：请求线程最多等待 SYNC_WAIT_MS，
             // 超过 20 秒立即转成异步任务并返回 task_id，工具在后台继续跑。
@@ -961,21 +1578,21 @@ public class McpServer {
             CompletableFuture<ToolResult> future = runToolInBackground(tool, arguments, output, round, jobRef);
             // 调用结束（可能已经转为后台任务）只减计数；本轮由空闲清扫统一提交
             future.whenComplete((ignored, error) -> round.inflight.decrementAndGet());
-            // 内置的任务查询只读状态、不执行工具（内部本身最多等 TASK_WAIT_SECONDS），
-            // 不参与 20 秒转异步，否则会把一次查询再转成任务，导致客户端拿到查询任务的 id。
+            // 内置的任务查询与取消已在上面直接处理，这里都是真正执行工具的调用；
+            // 请求线程最多等待剩余时间，超时后由 deferRunningTask 转成异步任务。
             long remainingMs = start + SYNC_WAIT_MS - System.currentTimeMillis();
             ToolResult result = null;
             Throwable failure = null;
             try {
-                result = taskQuery ? future.get() : future.get(Math.max(1L, remainingMs), TimeUnit.MILLISECONDS);
+                result = future.get(Math.max(1L, remainingMs), TimeUnit.MILLISECONDS);
             } catch (TimeoutException ex) {
                 // 执行已超过 20 秒：立即转为异步任务，结果与计费留给任务完成时处理
-                text = deferRunningTask(future, output, charge, start, jobRef.get());
+                text = deferRunningTask(future, output, charge, start, jobRef.get(), ownerUid(token));
                 deferredCommit = true;
             } catch (InterruptedException ex) {
                 // 请求线程被中断时任务仍在后台执行，同样转成异步任务，避免退费后继续消耗资源
                 Thread.currentThread().interrupt();
-                text = deferRunningTask(future, output, charge, start, jobRef.get());
+                text = deferRunningTask(future, output, charge, start, jobRef.get(), ownerUid(token));
                 deferredCommit = true;
             } catch (ExecutionException ex) {
                 failure = ex.getCause() == null ? ex : ex.getCause();
@@ -985,17 +1602,53 @@ public class McpServer {
             if (!deferredCommit) {
                 if (failure != null) {
                     failure.printStackTrace();
+                    LocalModelCancelledException cancelled = LocalModelCancelledException.find(failure);
                     if (store != null && charge != null) {
-                        store.refund(charge, failure.toString());
+                        if (cancelled != null) {
+                            // 同步路径上被取消：预扣费用按执行方给出的比例退还，已消费部分照常扣除
+                            store.refundPartial(charge, cancelled.getRefundRatio(), 0,
+                                    "任务已取消：返还比例 " + Math.round(cancelled.getRefundRatio() * 100d) + "%");
+                        } else {
+                            store.refund(charge, failure.toString());
+                        }
+                    }
+                    if (cancelled != null) {
+                        return successResult("任务已取消：" + describe(failure), 0, 0, Integer.valueOf(0),
+                                store == null || token == null || free ? null
+                                        : Integer.valueOf(store.getPaidBalance(token.getUid())),
+                                false);
                     }
                     return errorResult("工具执行失败：" + describe(failure), callCost);
                 }
                 success = result == null || result.isSuccess();
                 // 固定处理：多媒体内容里的 id 统一通过 TOS 换成可访问链接，不再把内部 id 直接返回给客户端
                 MessageContents content = result == null ? MessageContents.EMPTY : result.getContent();
-                text = resolveMedia(content, usage -> output.addUsage(usage)).toText();
+                text = resolveMedia(content, usage -> output.addUsage(usage), ownerUid(token)).toText();
+                if (result != null) {
+                    // 附件同样属于工具产出：登记到用户名下，供文件列表与保留期清理使用
+                    registerProducedAttachments(ownerUid(token), result.getAttachments());
+                }
                 if (text == null) {
                     text = "";
+                }
+                if (!success) {
+                    // 工具把取消异常吞成了失败结果：按 job 上记录的取消比例退还预扣费用
+                    LocalModelHandshaker.CancelOutcome sinkCancel = jobRef.get() == null ? null
+                            : LocalModel.takeCancelOutcome(jobRef.get());
+                    if (sinkCancel != null && sinkCancel.isCancelled()) {
+                        double cancelRatio = sinkCancel.getRefundRatio();
+                        int failUsage = free ? 0 : usageCostOf(output);
+                        if (store != null && charge != null) {
+                            store.refundPartial(charge, cancelRatio, failUsage,
+                                    "任务已取消：返还比例 " + Math.round(cancelRatio * 100d) + "%");
+                        }
+                        Integer failBalance = store == null || token == null || free ? null
+                                : Integer.valueOf(store.getPaidBalance(token.getUid()));
+                        String cancelText = "任务已取消：" + (sinkCancel.getDetail().isEmpty() ? text
+                                : sinkCancel.getDetail());
+                        return successResult(cancelText, 0, failUsage, Integer.valueOf(failUsage), failBalance,
+                                false);
+                    }
                 }
             }
         }
@@ -1073,28 +1726,31 @@ public class McpServer {
      * @param charge 预扣费用，可为 null（未启用计费）
      * @param start  本次 {@code tools/call} 的开始时间
      * @param job    工具返回的 {@link ToolJob}，可为 null
+     * @param ownerUid 任务归属用户（令牌用户），可为 null
      * @return 返回给客户端的提示文本
      */
     private String deferRunningTask(CompletableFuture<ToolResult> future, AIOutput output,
-            McpAccessTokenStore.Charge charge, long start, ToolJob<?> job) {
-        String taskId = UUID.randomUUID().toString();
-        AsyncTask task = new AsyncTask(output, charge, start);
+            McpAccessTokenStore.Charge charge, long start, ToolJob<?> job, String ownerUid) {
+        AsyncTask task = new AsyncTask(output, charge, start, ownerUid);
+        task.job = job;
         if (job != null) {
             // job 会缓存订阅前的事件，此时订阅仍能拿到排队/执行进度与预计剩余时间
             job.listen(task::updateProgress);
         }
-        asyncTasks.put(taskId, task);
+        // 转异步时同样生成随机任务 id：只有提交任务的用户能用它查询结果
+        String taskCode = registerTask(task);
         future.whenComplete((result, error) -> finishTask(task, result, error));
         cleanupAsyncTasks();
-        System.out.println("[MCP] 调用超过 " + (SYNC_WAIT_MS / 1000L) + " 秒，已转为异步任务 task_id=" + taskId);
-        return pendingTaskText(taskId, true);
+        System.out.println("[MCP] 调用超过 " + (SYNC_WAIT_MS / 1000L) + " 秒，已转为异步任务 task_id=" + taskCode);
+        return pendingTaskText(taskCode, true);
     }
 
     /** 异步任务提交后返回给客户端的提示文本。 */
-    private static String pendingTaskText(String taskId, boolean converted) {
+    private String pendingTaskText(String taskCode, boolean converted) {
         String prefix = converted ? "工具执行已超过 " + (SYNC_WAIT_MS / 1000L) + " 秒，已转为异步任务，task_id="
                 : "任务已提交，task_id=";
-        return prefix + taskId + "。请调用 " + TASK_RESULT_TOOL + " 并传入该 task_id 查询结果；不要重复提交。";
+        return prefix + taskCode + "。请调用 " + exposedName(TASK_RESULT_TOOL)
+                + " 并传入该 task_id 查询结果；不要重复提交。";
     }
 
     /** 去掉 {@link CompletableFuture} 包装的完成异常（{@link CompletionException}）。 */
@@ -1137,8 +1793,13 @@ public class McpServer {
         return (int) total;
     }
 
-    /** 多媒体 id 的通用格式：72 位内容哈希，可带音频/图片扩展名。 */
-    private static final String MEDIA_ID_REGEX = "[0-9a-f]{72}"
+    /**
+     * 多媒体 id 的通用格式：对象存储 id，可带音频/图片扩展名。
+     * <p>
+     * 这里刻意不使用捕获分组：该片段会被拼进带分组前缀/后缀的文本替换正则，分组序号必须可预测。
+     * </p>
+     */
+    private static final String MEDIA_ID_REGEX = "(?:" + ObjectId.BODY_REGEX + ")"
             + "(?:\\.(?:png|jpe?g|gif|webp|mp3|wav|ogg|m4a|flac|aac|mp4|webm))?";
     /** 文本中的多媒体标签 id：{@code <image id=...>}、{@code <audio id=...>}、{@code <video id=...>}。 */
     private static final Pattern MEDIA_TAG_ID = Pattern.compile(
@@ -1152,12 +1813,15 @@ public class McpServer {
      *
      * @param contents 工具结果内容，可为 null
      * @param addUsage 解析过程中产生的用量接收方，可为 null
+     * @param uid      结果归属用户（用于登记产出文件），可为 null（不登记）
      * @return 处理后的内容，永不为 null
      */
-    private MessageContents resolveMedia(MessageContents contents, Consumer<UsageIntf<?>> addUsage) {
+    private MessageContents resolveMedia(MessageContents contents, Consumer<UsageIntf<?>> addUsage, String uid) {
         if (contents == null) {
             return MessageContents.EMPTY;
         }
+        // 先登记工具产出的文件（无论是否配置了链接解析器），供文件列表与保留期清理使用
+        registerProducedMedia(uid, contents);
         if (contents.isEmpty() || mediaUrlResolver == null) {
             return contents;
         }
@@ -1169,6 +1833,70 @@ public class McpServer {
             }
         }
         return resolved;
+    }
+
+    /** 登记工具产出的附件里的多媒体文件。 */
+    private void registerProducedAttachments(String uid, List<MessageContent> attachments) {
+        if (fileRegistrar == null || uid == null || attachments == null || attachments.isEmpty()) {
+            return;
+        }
+        for (MessageContent content : attachments) {
+            registerContentMedia(uid, content);
+        }
+    }
+
+    /** 登记结果内容里的多媒体文件：媒体段本身 + 文本中的裸 id。 */
+    private void registerProducedMedia(String uid, MessageContents contents) {
+        if (fileRegistrar == null || uid == null || contents == null || contents.isEmpty()) {
+            return;
+        }
+        for (MessageContent content : contents) {
+            registerContentMedia(uid, content);
+        }
+    }
+
+    /** 登记单个内容段里的多媒体文件。 */
+    private void registerContentMedia(String uid, MessageContent content) {
+        if (fileRegistrar == null || uid == null || content == null) {
+            return;
+        }
+        if (content instanceof ImageContent) {
+            registerProducedId(uid, ((ImageContent) content).getImageUrl());
+        } else if (content instanceof AudioContent) {
+            registerProducedId(uid, ((AudioContent) content).getAudioUrl());
+        } else if (content instanceof VideoContent) {
+            registerProducedId(uid, ((VideoContent) content).getVideoUrl());
+        } else if (content.isPlainText()) {
+            registerIdsInText(uid, content.toText());
+        }
+    }
+
+    /** 登记文本中的多媒体 id（{@code <image id=...>}、{@code 图片id：...}）。 */
+    private void registerIdsInText(String uid, String text) {
+        if (fileRegistrar == null || uid == null || text == null || text.isEmpty()) {
+            return;
+        }
+        registerMatchedIds(uid, MEDIA_TAG_ID.matcher(text));
+        registerMatchedIds(uid, MEDIA_TEXT_ID.matcher(text));
+    }
+
+    private void registerMatchedIds(String uid, Matcher matcher) {
+        while (matcher.find()) {
+            registerProducedId(uid, matcher.group(2));
+        }
+    }
+
+    /** 通过登记回调记录一个产出文件；链接、空值与解析失败都忽略。 */
+    private void registerProducedId(String uid, String id) {
+        if (fileRegistrar == null || uid == null || id == null || id.isEmpty() || isMediaLink(id)) {
+            return;
+        }
+        try {
+            fileRegistrar.register(uid, id);
+        } catch (Throwable ex) {
+            // 登记失败不影响结果返回
+            ex.printStackTrace();
+        }
     }
 
     /** 解析单个内容段中的多媒体 id。 */
@@ -1251,13 +1979,23 @@ public class McpServer {
         return buffer.toString();
     }
 
-    /** 通过注册的解析器把媒体 id 换成链接；已经是链接的值原样返回。 */
+    /**
+     * 通过注册的解析器把媒体 id 换成链接；已经是链接的值原样返回。
+     * <p>
+     * id 在这里统一转成对外的 Base64 写法，链接里用的就是短 id；解析器内部按 Base64
+     * 与十六进制都能识别的规则处理，因此旧 hex id 同样可用。
+     * </p>
+     */
     private String resolveMediaUrl(String value, Consumer<UsageIntf<?>> addUsage) {
         if (value == null || value.isEmpty() || isMediaLink(value)) {
             return value;
         }
+        String displayId = ObjectId.shortIdOrNull(value);
+        if (displayId == null) {
+            return value;
+        }
         try {
-            String resolved = mediaUrlResolver.resolve(value, addUsage);
+            String resolved = mediaUrlResolver.resolve(displayId, addUsage);
             return resolved == null || resolved.isEmpty() ? value : resolved;
         } catch (Throwable ex) {
             ex.printStackTrace();
@@ -1283,8 +2021,13 @@ public class McpServer {
 
     /** 把 ToolData 转换为 MCP 工具描述。 */
     private JsonObject toMcpTool(ToolData tool) {
+        return toMcpTool(tool, tool.name);
+    }
+
+    /** 把 ToolData 转换为 MCP 工具描述，并指定对外显示的工具名。 */
+    private JsonObject toMcpTool(ToolData tool, String exposedName) {
         JsonObject json = new JsonObject();
-        json.addProperty("name", tool.name);
+        json.addProperty("name", exposedName);
         json.addProperty("description", tool.description == null ? "" : tool.description);
         JsonObject properties = new JsonObject();
         JsonArray required = new JsonArray();
@@ -1305,9 +2048,10 @@ public class McpServer {
         schema.add("required", required);
         schema.addProperty("additionalProperties", false);
         json.add("inputSchema", schema);
-        // 计费方式通过 _meta 暴露，方便客户端在调用前展示；任务查询与配额查询免费
-        int callCost = (TASK_RESULT_TOOL.equals(tool.name) || QUOTA_TOOL.equals(tool.name)) ? 0
-                : effectiveCallCost();
+        // 计费方式通过 _meta 暴露，方便客户端在调用前展示；任务查询、任务取消与配额查询免费
+        int callCost = (TASK_RESULT_TOOL.equals(tool.name) || TASK_CANCEL_TOOL.equals(tool.name)
+                || QUOTA_TOOL.equals(tool.name) || FILES_TOOL.equals(tool.name)
+                || UPLOAD_TOKEN_TOOL.equals(tool.name)) ? 0 : effectiveCallCost();
         JsonObject meta = new JsonObject();
         meta.addProperty("price", callCost);
         meta.addProperty("callPrice", callCost);

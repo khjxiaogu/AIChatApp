@@ -29,26 +29,31 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.BlockingQueue;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.modelproxy.api.AudioParams;
 import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelApiException;
@@ -59,6 +64,10 @@ import com.khjxiaogu.aiwuxia.modelproxy.api.SvsParams;
 import com.khjxiaogu.aiwuxia.modelproxy.protocol.FileChunkAssembler;
 import com.khjxiaogu.aiwuxia.modelproxy.protocol.LocalModelProtocol;
 import com.khjxiaogu.aiwuxia.modelproxy.protocol.LocalModelProtocol.FileChunk;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectRedirects;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageFeeUsage;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
+import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
 import com.khjxiaogu.aiwuxia.utils.TextCounter;
 import com.khjxiaogu.aiwuxia.utils.ToolProgress;
 import com.khjxiaogu.aiwuxia.voice.LocalVoiceUsage;
@@ -67,6 +76,8 @@ import com.khjxiaogu.webserver.web.lowlayer.WebsocketEvents;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
@@ -88,6 +99,12 @@ import io.netty.util.AttributeKey;
  * 才回退到共享连接池。这样用户把自己的本地模型接入服务器后，其所有会话都会改用该模型，
  * 连接断开或模型离线时又能自动回退到服务器原有的共享模型。
  * </p>
+ * <p>
+ * 任务取消走同一套连接：{@link #cancel(String, String)} 向声明了
+ * {@link LocalModelProtocol#FLAG_CANCEL} 的连接下发 {@code cancel}，连接器回
+ * {@code cancel.result}（是否成功 + 未消费部分的返还比例）。取消成功后等待方以
+ * {@link LocalModelCancelledException} 结束，调用方（例如 MCP 计费）按比例退还预扣配额。
+ * </p>
  */
 public class LocalModelHandshaker implements WebsocketEvents {
 
@@ -104,6 +121,82 @@ public class LocalModelHandshaker implements WebsocketEvents {
 
     /** 二进制文件分块默认空闲超时：60 秒没有新分块就判定失败。 */
     public static final long DEFAULT_FILE_TIMEOUT_MS = 60 * 1000L;
+
+    /**
+     * 等待连接器返回取消回执的上限：15 秒。
+     * <p>
+     * 取消只是“请求中止”，连接器需要按任务实现判断能否停；超过该时间没有回执就按取消失败处理，
+     * 任务继续执行，避免把服务器线程一直占住。
+     * </p>
+     */
+    public static final long CANCEL_TIMEOUT_MS = 15_000L;
+
+    /**
+     * 一次取消请求的结果。
+     * <p>
+     * {@link #isCancelled()} 为 {@code false} 表示任务会继续执行（执行方拒绝、连接不支持取消、
+     * 回执超时或任务已结束），此时 {@link #getRefundRatio()} 一定为 0；为 {@code true} 时
+     * {@link #getRefundRatio()} 是执行方给出的“未消费部分”比例，调用方按该比例退还预扣配额，
+     * 剩余部分视为已经消费。
+     * </p>
+     */
+    public static final class CancelOutcome {
+        /** 是否取消成功。 */
+        private final boolean cancelled;
+        /** 未消费部分的返还比例（0~1）。 */
+        private final double refundRatio;
+        /** 说明，没有时为空串。 */
+        private final String detail;
+
+        private CancelOutcome(boolean cancelled, double refundRatio, String detail) {
+            this.cancelled = cancelled;
+            this.refundRatio = cancelled && !Double.isNaN(refundRatio)
+                    ? Math.max(0d, Math.min(1d, refundRatio)) : 0d;
+            this.detail = detail == null ? "" : detail;
+        }
+
+        /**
+         * 取消成功。
+         *
+         * @param refundRatio 未消费部分的返还比例（0~1）
+         * @param detail      说明，可为 null
+         * @return 结果
+         */
+        public static CancelOutcome cancelled(double refundRatio, String detail) {
+            return new CancelOutcome(true, refundRatio, detail);
+        }
+
+        /**
+         * 取消失败：任务继续执行，不退款。
+         *
+         * @param detail 失败原因，可为 null
+         * @return 结果
+         */
+        public static CancelOutcome rejected(String detail) {
+            return new CancelOutcome(false, 0d, detail);
+        }
+
+        /** 是否取消成功。 */
+        public boolean isCancelled() {
+            return cancelled;
+        }
+
+        /** 未消费部分的返还比例（0~1）；取消失败时为 0。 */
+        public double getRefundRatio() {
+            return refundRatio;
+        }
+
+        /** 说明，没有时为空串。 */
+        public String getDetail() {
+            return detail;
+        }
+
+        @Override
+        public String toString() {
+            return (cancelled ? "cancelled(" + Math.round(refundRatio * 100d) + "%)" : "rejected")
+                    + (detail.isEmpty() ? "" : "：" + detail);
+        }
+    }
 
     /** 读取进度上报对应的时间延长，可用 {@code -DlocalModelProgressTimeoutMs} 覆盖。 */
     private static long readProgressTimeout() {
@@ -166,14 +259,8 @@ public class LocalModelHandshaker implements WebsocketEvents {
         return t;
     });
 
-    /** 按模型类型分组的共享连接池（未声明 {@code uid} 的连接） */
-    private final Map<ModelType, BlockingQueue<Channel>> typedPools = new ConcurrentHashMap<>();
-    /** 每个模型类型的共享在线连接数（不因连接被占用而减少） */
-    private final Map<ModelType, Integer> typedCounts = new ConcurrentHashMap<>();
-    /** 按用户分组的连接池：用户标识 → 模型类型 → 连接池 */
-    private final Map<String, Map<ModelType, BlockingQueue<Channel>>> userPools = new ConcurrentHashMap<>();
-    /** 按用户分组的在线连接数：用户标识 → 模型类型 → 连接数 */
-    private final Map<String, Map<ModelType, Integer>> userCounts = new ConcurrentHashMap<>();
+    /** 连接负载均衡：管理在线连接、待定任务数并选择下发连接。 */
+    private final LocalModelChannelBalancer channelBalancer = new LocalModelChannelBalancer();
     /** 每个连接支持的模型类型集合 */
     private final Map<Channel, Set<ModelType>> channelModelTypes = new ConcurrentHashMap<>();
     /** 每个连接归属的用户，共享连接不在该表中 */
@@ -202,6 +289,32 @@ public class LocalModelHandshaker implements WebsocketEvents {
     /** 最近一次上报的任务状态（queued / running），用于诊断与日志。 */
     private final Map<String, String> taskStatus = new ConcurrentHashMap<>();
     /**
+     * 真实用户标识 → 发给连接器的随机调用者标识。
+     * <p>
+     * 连接器只按这个随机标识做“同类任务按调用者公平轮转”，真实 uid 与请求来源不会离开服务器。
+     * 同一个用户在服务器进程内保持同一个标识，跨客户端也能正确分组。
+     * </p>
+     */
+    private final Map<String, String> callerTokens = new ConcurrentHashMap<>();
+    /**
+     * 排队上报缺失计数：reqid → 连续报告“客户端排队队列中没有它”的次数。
+     * <p>
+     * 连续 {@value #QUEUE_MISS_LIMIT} 次缺失即判定任务失败；任务结束时清除。
+     * </p>
+     */
+    private final Map<String, Integer> queueMisses = new ConcurrentHashMap<>();
+    /**
+     * 任务在所属服务队列里的序号：reqid → 序号（1 起）。
+     * <p>
+     * 由连接器定期上报的排队顺序得出，只用于展示本任务排第几；不记录、不下发队列总长度。
+     * </p>
+     */
+    private final Map<String, Integer> queuePositions = new ConcurrentHashMap<>();
+    /** 最近一次转给进度接收方的任务进度快照；排队序号变化时据此补发一条更新。 */
+    private final Map<String, ToolProgress> lastProgress = new ConcurrentHashMap<>();
+    /** 排队上报连续缺失多少次判定任务失败。 */
+    private static final int QUEUE_MISS_LIMIT = 2;
+    /**
      * 请求 ID → 进度接收方（工具调用状态）。
      * <p>
      * 工具调用把自己的 job 作为 {@code sink} 参数传给 {@code require/send}；连接器上报的
@@ -210,10 +323,54 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * </p>
      */
     private final Map<String, Consumer<ToolProgress>> progressListeners = new ConcurrentHashMap<>();
+    /**
+     * 请求 ID → 附加用量接收方。
+     * <p>
+     * 工具把 job 传给 {@code require/send} 时，{@link com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallContext}
+     * 已经把本轮输出的用量出口注入到 job 上；本地模型协议层在结果完成时把结果里附带的用量
+     * （例如对象存储费）直接记到它上面，各工具与业务 API 不需要写任何计费代码。
+     * </p>
+     */
+    private final Map<String, Consumer<UsageIntf<?>>> usageListeners = new ConcurrentHashMap<>();
     /** 正在接收的二进制文件分块：reqid → 组装器 + 来源连接。 */
     private final Map<String, PendingFile> pendingFiles = new ConcurrentHashMap<>();
+    /**
+     * 等待连接器回执的取消请求：reqid → 结果 future。
+     * <p>
+     * 取消是“一问一答”：服务器发 {@code cancel}，连接器回 {@code cancel.result}。同一任务
+     * 同时只保留一个取消请求，重复调用直接复用同一个 future。
+     * </p>
+     */
+    private final Map<String, CompletableFuture<CancelOutcome>> pendingCancels = new ConcurrentHashMap<>();
+    /**
+     * 每个工具 job 最近一次成功的取消结果：key 是工具传给 {@code send/require} 的进度接收方。
+     * <p>
+     * 工具通常会把取消异常包进自己的“生成失败”结果里（例如 SDXL 捕获 {@link IOException} 后返回
+     * 失败文本），结算时拿不到比例；这里按 job 记一份，MCP 结算时取回（{@link #takeCancelOutcome}）
+     * 就能按比例退还预扣配额。弱引用键：工具 job 释放后条目自动消失，不会长期占用内存。
+     * </p>
+     */
+    private final Map<Consumer<ToolProgress>, CancelOutcome> sinkCancelOutcomes = Collections
+            .synchronizedMap(new java.util.WeakHashMap<>());
+    /**
+     * 服务器侧排队（已经进入 {@code require}、但还没取到连接下发）就被取消的请求。
+     * <p>
+     * 这种任务还没有 reqid↔连接 的登记，无法向连接器下发取消；直接标记取消，由取连接循环看到后
+     * 以返还比例 1 结束（此时没有产生任何本地模型消费）。
+     * </p>
+     */
+    private final Set<String> dispatchCancels = ConcurrentHashMap.newKeySet();
     /** 收到一次进度上报后，把任务超时延长到这个时间之后（毫秒）。 */
     private final long progressTimeoutMs = readProgressTimeout();
+    /**
+     * 接管转发的串行门（按模型类型分组）：同一类型一次只下发一个转发任务。
+     * <p>
+     * 转发目标是外部合成服务（例如 GPT-SoVITS 的 {@code localemp.py}），它们通常只有单并发、
+     * 多请求并发下发会互相堵塞甚至把服务卡死；这里用公平信号量按到达顺序排队，一次只放一个。
+     * 排队期间调用方线程阻塞，它自己负责向服务器发心跳，所以不会因此被判超时。
+     * </p>
+     */
+    private final Map<ModelType, Semaphore> forwardGates = new ConcurrentHashMap<>();
     /** 文件分块接收的空闲超时：超过这个时间没有新分块就失败并丢弃已收到的块（毫秒）。 */
     private final long fileTimeoutMs = readFileTimeout();
     /** 请求超过该大小且客户端支持二进制时，按分块下发（字节）。 */
@@ -475,6 +632,9 @@ public class LocalModelHandshaker implements WebsocketEvents {
         for (Map.Entry<String, String> entry : requestClients.entrySet()) {
             if (clientId.equals(entry.getValue())) {
                 extendDeadline(requestDeadlines.get(entry.getKey()), target);
+                // 断线重连后排队核对从零开始：断线前累计的“缺失次数”不应带到新连接上，
+                // 否则排队中的任务可能在重连后的第一次上报就被判失败。
+                queueMisses.remove(entry.getKey());
                 revived++;
             }
         }
@@ -507,6 +667,15 @@ public class LocalModelHandshaker implements WebsocketEvents {
         channelFlags.remove(conn);
         Set<ModelType> types = channelModelTypes.remove(conn);
         unregisterTypes(conn, uid, types);
+        channelBalancer.forget(conn);
+        // 连接断了：该连接上还没收到回执的取消请求按失败结束，任务本身保留（声明了 client_id
+        // 的连接器重连后会补发结果）
+        for (Map.Entry<String, CompletableFuture<CancelOutcome>> entry : pendingCancels.entrySet()) {
+            if (requestChannels.get(entry.getKey()) == conn
+                    && pendingCancels.remove(entry.getKey(), entry.getValue())) {
+                entry.getValue().complete(CancelOutcome.rejected("连接已断开，取消未完成"));
+            }
+        }
         // 连接断了：该连接上未收全的文件分块全部丢弃
         pendingFiles.entrySet().removeIf(entry -> entry.getValue().channel == conn);
         totalConnections--;
@@ -516,6 +685,11 @@ public class LocalModelHandshaker implements WebsocketEvents {
     public void onMessage(Channel conn, String message) {
         JsonObject jo = LocalModelProtocol.parse(message);
         if (jo == null) {
+            return;
+        }
+        if (LocalModelProtocol.isQueueState(jo)) {
+            // 连接器定期上报的排队状态：核对已下发任务是否还在客户端，连续缺失直接判失败
+            handleQueueState(conn, jo);
             return;
         }
         if (LocalModelProtocol.isProgress(jo)) {
@@ -533,6 +707,15 @@ public class LocalModelHandshaker implements WebsocketEvents {
             handleCapabilities(conn, jo);
             return;
         }
+        if (LocalModelProtocol.isCancelResult(jo)) {
+            // 连接器对取消请求的回执：成功时让等待中的任务带返还比例结束
+            handleCancelResult(jo);
+            return;
+        }
+        if (LocalModelProtocol.isCancel(jo)) {
+            // 取消只由服务器下发给连接器；连接器发来的取消请求没有意义，忽略
+            return;
+        }
         String reqid = LocalModelProtocol.reqid(jo);
         if (reqid.isEmpty()) {
             return;
@@ -548,9 +731,13 @@ public class LocalModelHandshaker implements WebsocketEvents {
             ars.remove(reqid);
             clearProgressState(reqid);
             if (jo.has(LocalModelProtocol.FIELD_ERROR)) {
-                String error = jo.get(LocalModelProtocol.FIELD_ERROR).getAsString();
+                // 错误字段既可能是字符串，也可能是 {"code":...,"message":...} 对象（合成服务的统一错误格式）
+                String error = errorText(jo.get(LocalModelProtocol.FIELD_ERROR));
                 System.err.println("[LocalModelDeploy] 收到错误响应：reqid=" + reqid + " 错误=" + error);
                 future.completeExceptionally(new IOException(error));
+            } else if (LocalModelProtocol.isUrlResult(jo)) {
+                // 只回传“对象存储 url + 文件 48 位 id”：校验后登记重定向，文件本身不进服务器
+                completeUrlResult(reqid, jo, future);
             } else {
                 System.out.println("[LocalModelDeploy] 收到文本响应：reqid=" + reqid + " 大小=" + message.length() + "B");
                 byte[] data = Base64.getDecoder().decode(jo.get(LocalModelProtocol.FIELD_DATA).getAsString());
@@ -625,6 +812,28 @@ public class LocalModelHandshaker implements WebsocketEvents {
             return expectedClient.equals(channelClients.get(conn));
         }
         return expected == null;
+    }
+
+    /**
+     * 按客户端标识找一条当前打开的连接。
+     * <p>
+     * 连接器重连后 Channel 会变，但 {@code client_id} 不变；取消报文必须发到新连接上才能被处理。
+     * </p>
+     *
+     * @param clientId 客户端标识，可为 null
+     * @return 打开的连接；找不到时返回 null
+     */
+    private Channel findChannelByClient(String clientId) {
+        if (clientId == null || clientId.isEmpty()) {
+            return null;
+        }
+        for (Map.Entry<Channel, String> entry : channelClients.entrySet()) {
+            Channel candidate = entry.getKey();
+            if (clientId.equals(entry.getValue()) && candidate.isOpen() && candidate.isActive()) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     /** 日志用的连接描述。 */
@@ -837,55 +1046,219 @@ public class LocalModelHandshaker implements WebsocketEvents {
         conn.writeAndFlush(new TextWebSocketFrame(LocalModelProtocol.capabilities(names, flags).toString()));
     }
 
-    /** 把连接登记到各模型类型的连接池。 */
-    private void registerTypes(Channel conn, String uid, Set<ModelType> types) {
-        if (types == null || types.isEmpty()) {
+    // ==================== 任务取消 ====================
+
+    /**
+     * 请求取消一个正在执行的任务（使用默认原因）。
+     *
+     * @param reqid 请求 ID
+     * @return 取消结果
+     */
+    public CompletableFuture<CancelOutcome> cancel(String reqid) {
+        return cancel(reqid, "服务端请求取消任务");
+    }
+
+    /**
+     * 请求取消一个正在执行的任务。
+     * <p>
+     * 流程：确认任务仍在等待 → 找到下发该任务的连接 → 该连接声明了
+     * {@link LocalModelProtocol#FLAG_CANCEL} 时下发 {@code cancel} 报文 → 等连接器回
+     * {@code cancel.result}（最多 {@link #CANCEL_TIMEOUT_MS}）。
+     * </p>
+     * <p>
+     * 取消成功后立即让等待该任务的调用方以 {@link LocalModelCancelledException} 结束（携带返还比例），
+     * 不会再等任务本身的结果。失败时任务照常继续，调用方不受影响。
+     * </p>
+     *
+     * @param reqid  请求 ID
+     * @param reason 取消原因，可为 null
+     * @return 取消结果 future；永远以正常值完成，不会异常完成
+     */
+    public CompletableFuture<CancelOutcome> cancel(String reqid, String reason) {
+        final String id = reqid == null ? "" : reqid.trim();
+        if (id.isEmpty()) {
+            return CompletableFuture.completedFuture(CancelOutcome.rejected("缺少请求 ID"));
+        }
+        if (!ars.containsKey(id)) {
+            // 还没下发（在服务器侧排队等连接）：没有产生任何本地模型消费，直接标记取消并全额返还
+            if (progressListeners.containsKey(id)) {
+                dispatchCancels.add(id);
+                // 兜底清理：请求线程若刚好在登记与检查之间结束，标记不会有人消费
+                TIMER.schedule(() -> dispatchCancels.remove(id), CANCEL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                System.out.println("[LocalModelDeploy] 任务仍在排队，直接取消并全额返还：reqid=" + id);
+                return CompletableFuture
+                        .completedFuture(CancelOutcome.cancelled(1d, "排队中取消，未开始调用本地模型"));
+            }
+            return CompletableFuture.completedFuture(CancelOutcome.rejected("任务不存在或已经结束"));
+        }
+        Channel ch = requestChannels.get(id);
+        if (ch == null) {
+            // HTTP 回调、registerTask 这类外部任务没有连接，无法下发取消
+            return CompletableFuture.completedFuture(CancelOutcome.rejected("任务不是在连接器上执行的，无法取消"));
+        }
+        if (!ch.isOpen() || !ch.isActive()) {
+            // 断线重连后 Channel 会变：按 client_id 找到同一客户端的新连接，任务仍在那边执行
+            Channel revived = findChannelByClient(requestClients.get(id));
+            if (revived == null) {
+                return CompletableFuture.completedFuture(CancelOutcome.rejected("连接已断开，无法下发取消"));
+            }
+            ch = revived;
+        }
+        if (!hasFlag(ch, LocalModelProtocol.FLAG_CANCEL)) {
+            return CompletableFuture.completedFuture(CancelOutcome.rejected("客户端未声明取消能力"));
+        }
+        CompletableFuture<CancelOutcome> existing = pendingCancels.get(id);
+        if (existing != null) {
+            // 同一个任务已经在等回执：复用同一个结果，避免重复报文
+            return existing;
+        }        CompletableFuture<CancelOutcome> future = new CompletableFuture<>();
+        if (pendingCancels.putIfAbsent(id, future) != null) {
+            CompletableFuture<CancelOutcome> running = pendingCancels.get(id);
+            return running == null ? future : running;
+        }
+        System.out.println("[LocalModelDeploy] 请求取消任务：reqid=" + id + " 来源=" + describeChannel(ch)
+                + (reason == null || reason.trim().isEmpty() ? "" : "（" + reason.trim() + "）"));
+        try {
+            ch.writeAndFlush(new TextWebSocketFrame(LocalModelProtocol.cancel(id, reason).toString()));
+        } catch (Throwable t) {
+            pendingCancels.remove(id, future);
+            future.complete(CancelOutcome.rejected("取消报文发送失败：" + t));
+            return future;
+        }
+        TIMER.schedule(() -> {
+            if (pendingCancels.remove(id, future)) {
+                System.err.println("[LocalModelDeploy] 取消回执超时，任务继续执行：reqid=" + id);
+                future.complete(CancelOutcome.rejected("等待取消回执超时"));
+            }
+        }, CANCEL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        return future;
+    }
+
+    /**
+     * 按工具调用的进度接收方取消它发起的本地模型任务。
+     * <p>
+     * 工具把自己的 {@link com.khjxiaogu.aiwuxia.llm.ToolJob} 作为 sink 传给
+     * {@code LocalModel.send/require}，服务器据此把该 sink 与 reqid 绑定；取消时按 sink 找到
+     * 正在执行的全部本地模型任务。一个工具调用可能先后发起多次本地模型请求，这里逐个取消：
+     * 只要有一个成功即视为取消成功，返还比例取成功项中的<b>最小值</b>（保守退还，避免多退）。
+     * </p>
+     *
+     * @param sink   进度接收方（工具 job），可为 null
+     * @param reason 取消原因，可为 null
+     * @return 取消结果 future；永远以正常值完成
+     */
+    public CompletableFuture<CancelOutcome> cancelBySink(Consumer<ToolProgress> sink, String reason) {
+        if (sink == null) {
+            return CompletableFuture.completedFuture(CancelOutcome.rejected("任务没有绑定进度接收方，无法定位本地模型任务"));
+        }
+        List<CompletableFuture<CancelOutcome>> futures = new ArrayList<>();
+        for (Map.Entry<String, Consumer<ToolProgress>> entry : progressListeners.entrySet()) {
+            if (entry.getValue() != sink) {
+                continue;
+            }
+            // 可能仍在服务器侧排队（还没下发）：cancel() 会按“排队中取消、全额返还”处理
+            futures.add(cancel(entry.getKey(), reason));
+        }
+        if (futures.isEmpty()) {
+            return CompletableFuture.completedFuture(CancelOutcome.rejected("没有正在执行的本地模型任务"));
+        }
+        CompletableFuture<?>[] array = futures.toArray(new CompletableFuture<?>[0]);
+        return CompletableFuture.allOf(array).thenApply(ignored -> {
+            boolean any = false;
+            double ratio = 1d;
+            StringBuilder detail = new StringBuilder();
+            for (CompletableFuture<CancelOutcome> future : futures) {
+                CancelOutcome outcome = future.getNow(null);
+                if (outcome == null) {
+                    continue;
+                }
+                if (outcome.isCancelled()) {
+                    any = true;
+                    ratio = Math.min(ratio, outcome.getRefundRatio());
+                }
+                if (!outcome.getDetail().isEmpty()) {
+                    if (detail.length() > 0) {
+                        detail.append("；");
+                    }
+                    detail.append(outcome.getDetail());
+                }
+            }
+            if (!any) {
+                return CancelOutcome.rejected(detail.length() == 0 ? "任务不支持取消" : detail.toString());
+            }
+            CancelOutcome outcome = CancelOutcome.cancelled(ratio, detail.toString());
+            // 工具可能把取消异常吞成“生成失败”结果，这里留一份给结算方按比例退款
+            sinkCancelOutcomes.put(sink, outcome);
+            return outcome;
+        });
+    }
+
+    /**
+     * 取走某个工具 job 最近一次成功的取消结果（取走后清除，避免重复退款）。
+     *
+     * @param sink 工具传给 {@code send/require} 的进度接收方
+     * @return 取消结果；没有成功取消过时返回 null
+     */
+    public CancelOutcome takeCancelOutcome(Consumer<ToolProgress> sink) {
+        if (sink == null) {
+            return null;
+        }
+        return sinkCancelOutcomes.remove(sink);
+    }
+
+    /**
+     * 处理连接器的取消回执。
+     * <p>
+     * 成功时做两件事：把取消结果交给等待中的调用方；让等待该任务的调用方立即以
+     * {@link LocalModelCancelledException} 结束（携带返还比例）。失败时只记录日志，
+     * 任务与等待方都不受影响。
+     * </p>
+     *
+     * @param message 取消回执
+     */
+    private void handleCancelResult(JsonObject message) {
+        String reqid = LocalModelProtocol.reqid(message);
+        if (reqid.isEmpty()) {
             return;
         }
-        if (uid == null) {
-            for (ModelType type : types) {
-                typedPools.computeIfAbsent(type, k -> new LinkedBlockingQueue<>()).offer(conn);
-                typedCounts.merge(type, 1, Integer::sum);
+        boolean success = LocalModelProtocol.cancelSuccess(message);
+        double refund = LocalModelProtocol.cancelRefund(message);
+        String detail = LocalModelProtocol.cancelReason(message);
+        CompletableFuture<CancelOutcome> pending = pendingCancels.remove(reqid);
+        if (!success) {
+            System.out.println("[LocalModelDeploy] 任务未取消（执行方拒绝或无法取消）：reqid=" + reqid
+                    + (detail.isEmpty() ? "" : "（" + detail + "）"));
+            if (pending != null) {
+                pending.complete(CancelOutcome.rejected(detail));
             }
-        } else {
-            Map<ModelType, BlockingQueue<Channel>> pools = userPools.computeIfAbsent(uid,
-                    k -> new ConcurrentHashMap<>());
-            Map<ModelType, Integer> counts = userCounts.computeIfAbsent(uid, k -> new ConcurrentHashMap<>());
-            for (ModelType type : types) {
-                pools.computeIfAbsent(type, k -> new LinkedBlockingQueue<>()).offer(conn);
-                counts.merge(type, 1, Integer::sum);
-            }
+            return;
         }
+        System.out.println("[LocalModelDeploy] 任务已取消：reqid=" + reqid + " 返还比例="
+                + Math.round(refund * 100d) + "%" + (detail.isEmpty() ? "" : "（" + detail + "）"));
+        if (pending != null) {
+            pending.complete(CancelOutcome.cancelled(refund, detail));
+        }
+        CompletableFuture<ModelGenerationResult> future = ars.remove(reqid);
+        if (future != null) {
+            // 等待方以取消异常结束，携带执行方给出的未消费比例（调用方据此退还预扣配额）
+            future.completeExceptionally(new LocalModelCancelledException(reqid, true, refund, detail));
+        } else if (pending == null) {
+            // 有等待中的取消请求（pending != null）时说明是服务端主动取消、任务由本端先判定结束，
+            // 连接器晚到的回执属于正常情况，不必报错。
+            System.err.println("[LocalModelDeploy] 收到取消回执但没有等待中的任务（可能已超时或已完成）：reqid=" + reqid);
+        }
+        pendingFiles.remove(reqid);
+        clearProgressState(reqid);
+    }
+
+    /** 把连接登记到各模型类型的连接池。 */
+    private void registerTypes(Channel conn, String uid, Set<ModelType> types) {
+        channelBalancer.add(conn, uid, types);
     }
 
     /** 把连接从各模型类型的连接池里摘除。 */
     private void unregisterTypes(Channel conn, String uid, Set<ModelType> types) {
-        if (types == null || types.isEmpty()) {
-            return;
-        }
-        if (uid == null) {
-            for (ModelType type : types) {
-                BlockingQueue<Channel> pool = typedPools.get(type);
-                if (pool != null) {
-                    pool.remove(conn);
-                }
-                typedCounts.merge(type, -1, Integer::sum);
-            }
-        } else {
-            Map<ModelType, BlockingQueue<Channel>> pools = userPools.get(uid);
-            Map<ModelType, Integer> counts = userCounts.get(uid);
-            for (ModelType type : types) {
-                if (pools != null) {
-                    BlockingQueue<Channel> pool = pools.get(type);
-                    if (pool != null) {
-                        pool.remove(conn);
-                    }
-                }
-                if (counts != null) {
-                    counts.merge(type, -1, Integer::sum);
-                }
-            }
-        }
+        channelBalancer.remove(conn, uid, types);
     }
 
     /** 是否是进度上报报文（{@code {"type":"progress","reqid":...}}）。 */
@@ -946,6 +1319,18 @@ public class LocalModelHandshaker implements WebsocketEvents {
                 // eta 不是数字时忽略估计时间，不影响状态与超时
             }
         }
+        Long queueEtaMs = null;
+        if (message.has(LocalModelProtocol.FIELD_QUEUE_ETA)
+                && !message.get(LocalModelProtocol.FIELD_QUEUE_ETA).isJsonNull()) {
+            try {
+                long queueEta = message.get(LocalModelProtocol.FIELD_QUEUE_ETA).getAsLong();
+                if (queueEta > 0) {
+                    queueEtaMs = Long.valueOf(queueEta);
+                }
+            } catch (RuntimeException ignored) {
+                // queue_eta 不是数字时忽略，不影响状态与超时
+            }
+        }
         String logDetail = detail;
         if (progress != null) {
             logDetail = (logDetail + " " + Math.round(progress.doubleValue() * 100) + "%").trim();
@@ -953,16 +1338,26 @@ public class LocalModelHandshaker implements WebsocketEvents {
         if (etaMs != null) {
             logDetail = (logDetail + " 预计 " + Math.round(etaMs.longValue() / 1000d) + "s").trim();
         }
+        if (queueEtaMs != null) {
+            logDetail = (logDetail + " 排队预计 " + Math.round(queueEtaMs.longValue() / 1000d) + "s").trim();
+        }
         String previous = taskStatus.put(reqid, status);
         if (!status.equals(previous)) {
             System.out.println("[LocalModelDeploy] 任务进度：" + reqid + " → " + status
                     + (logDetail.isEmpty() ? "" : "（" + logDetail + "）"));
         }
+        // 排队中才带序号；开始执行后序号不再有意义
+        Integer queuePosition = LocalModelProtocol.STATUS_QUEUED.equals(status) ? queuePositions.get(reqid) : null;
+        if (!LocalModelProtocol.STATUS_QUEUED.equals(status)) {
+            queuePositions.remove(reqid);
+        }
+        ToolProgress event = new ToolProgress(status, progress, etaMs, queueEtaMs, detail, queuePosition);
+        lastProgress.put(reqid, event);
         // 转给正在执行该请求的工具调用；没有绑定（语音合成等非工具路径）时忽略
         Consumer<ToolProgress> listener = progressListeners.get(reqid);
         if (listener != null) {
             try {
-                listener.accept(new ToolProgress(status, progress, etaMs, detail));
+                listener.accept(event);
             } catch (Throwable t) {
                 // 展示失败不能影响任务
                 t.printStackTrace();
@@ -978,6 +1373,154 @@ public class LocalModelHandshaker implements WebsocketEvents {
         deadline.accumulateAndGet(target, Math::max);
     }
 
+    /**
+     * 处理连接器的排队状态上报，核对已下发的任务是否还在这台客户端上。
+     * <p>
+     * 只核对“仍处于排队中”（最近一次进度上报为 {@code queued}）且确实下发给本客户端连接的任务：
+     * 任务在本次上报的排队列表与执行中列表里都找不到时计数加一，连续
+     * {@value #QUEUE_MISS_LIMIT} 次缺失即判定任务失败并结束等待，不必等到超时；再次出现则清零。
+     * </p>
+     *
+     * @param conn    上报排队状态的连接
+     * @param message 排队状态报文
+     */
+    private void handleQueueState(Channel conn, JsonObject message) {
+        Set<String> present = LocalModelProtocol.pendingRequestIds(message);
+        // 整个节点一条队列：按上报顺序编号（1 起），只用于展示本任务排第几，不记录队列总长度
+        Map<String, Integer> reportedPositions = new HashMap<>();
+        List<String> queued = LocalModelProtocol.queuedRequests(message);
+        for (int i = 0; i < queued.size(); i++) {
+            reportedPositions.put(queued.get(i), Integer.valueOf(i + 1));
+        }
+        for (Map.Entry<String, CompletableFuture<ModelGenerationResult>> entry : ars.entrySet()) {
+            String reqid = entry.getKey();
+            if (!LocalModelProtocol.STATUS_QUEUED.equals(taskStatus.get(reqid))) {
+                // 只有排队中的任务参与核对：执行中/已结束的任务不在排队列表里是正常的
+                continue;
+            }
+            if (requestChannels.get(reqid) == null || !isExpectedSource(reqid, conn)) {
+                // 不是下发给本连接（或同一客户端）的任务，不参与核对
+                continue;
+            }
+            if (present.contains(reqid)) {
+                queueMisses.remove(reqid);
+                // 客户端明确表示任务还在：一并续期，避免断线重连后进度心跳中断导致排队任务被误判超时
+                long deadline = System.currentTimeMillis() + progressTimeoutMs;
+                extendDeadline(requestDeadlines.get(reqid), deadline);
+                extendDeadline(registrationDeadlines.get(reqid), deadline);
+                Integer position = reportedPositions.get(reqid);
+                if (position != null) {
+                    applyQueuePosition(reqid, position.intValue());
+                }
+                continue;
+            }
+            // 队列里已经没有它：先清掉可能过期的序号，连续缺失时下面会判失败
+            queuePositions.remove(reqid);
+            int misses = queueMisses.merge(reqid, 1, Integer::sum);
+            if (misses < QUEUE_MISS_LIMIT) {
+                System.out.println("[LocalModelDeploy] 排队上报中缺少该任务（第 " + misses + " 次）：reqid=" + reqid
+                        + " 来源=" + describeChannel(conn));
+                continue;
+            }
+            CompletableFuture<ModelGenerationResult> future = entry.getValue();
+            if (!ars.remove(reqid, future)) {
+                continue;
+            }
+            String clientId = requestClients.get(reqid);
+            System.err.println("[LocalModelDeploy] 任务连续 " + QUEUE_MISS_LIMIT
+                    + " 次不在客户端的排队上报中，判定失败：reqid=" + reqid + " 来源=" + describeChannel(conn));
+            clearProgressState(reqid);
+            // 尽力让连接器丢弃可能残留的排队任务（不等待回执）
+            cancelMissingTask(conn, clientId, reqid);
+            future.completeExceptionally(new IOException(
+                    "本地模型连接器连续 " + QUEUE_MISS_LIMIT + " 次上报的排队队列中没有该任务，已判定为失败"));
+        }
+    }
+
+    /**
+     * 记录任务在服务队列中的序号，并在序号变化时补发一条进度更新。
+     * <p>
+     * 只记录、只下发“本任务排第几”，队列总长度不进入进度对象，也不会展示给前端或 MCP。
+     * </p>
+     *
+     * @param reqid    请求 ID
+     * @param position 序号（1 起）
+     */
+    private void applyQueuePosition(String reqid, int position) {
+        Integer previous = queuePositions.put(reqid, Integer.valueOf(position));
+        if (previous != null && previous.intValue() == position) {
+            return;
+        }
+        ToolProgress last = lastProgress.get(reqid);
+        if (last == null || !ToolProgress.STATUS_QUEUED.equals(last.getStatus())) {
+            // 还没收到过排队上报：等客户端下一次 progress 时自然带上序号
+            return;
+        }
+        ToolProgress updated = new ToolProgress(last.getStatus(), last.getProgress(), last.getEtaMs(),
+                last.getQueueEtaMs(), last.getMessage(), Integer.valueOf(position));
+        lastProgress.put(reqid, updated);
+        Consumer<ToolProgress> listener = progressListeners.get(reqid);
+        if (listener == null) {
+            return;
+        }
+        try {
+            listener.accept(updated);
+        } catch (Throwable t) {
+            // 展示失败不能影响任务
+            t.printStackTrace();
+        }
+    }
+
+    /** 排队核对判定任务丢失后，尽力向连接器下发一次取消，避免它之后仍然执行这个任务。 */
+    private void cancelMissingTask(Channel conn, String clientId, String reqid) {
+        Channel target = conn;
+        if (target == null || !target.isOpen() || !target.isActive()) {
+            target = findChannelByClient(clientId);
+        }
+        if (target == null || !target.isOpen() || !target.isActive()
+                || !hasFlag(target, LocalModelProtocol.FLAG_CANCEL)) {
+            return;
+        }
+        CompletableFuture<CancelOutcome> pending = new CompletableFuture<>();
+        if (pendingCancels.putIfAbsent(reqid, pending) != null) {
+            return;
+        }
+        try {
+            target.writeAndFlush(new TextWebSocketFrame(
+                    LocalModelProtocol.cancel(reqid, "排队上报连续缺失，服务端判定任务失败").toString()));
+        } catch (Throwable t) {
+            pendingCancels.remove(reqid, pending);
+            return;
+        }
+        TIMER.schedule(() -> pendingCancels.remove(reqid, pending), CANCEL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * 把结果里附带的用量统一记给调用方。
+     * <p>
+     * 目前只有“客户端自行上传对象存储、按 url/id 返回”的结果会带对象存储费；这里不区分模型类型，
+     * 一律按 {@link ObjectStorageFeeUsage} 记入调用方（工具 job 注入的用量出口）。
+     * 没有登记用量接收方的调用（语音合成等自带用量监听器的业务）在各自的协议入口处理。
+     * </p>
+     *
+     * @param reqid  请求 ID
+     * @param result 已完成的结 果
+     */
+    private void applyExtras(String reqid, ModelGenerationResult result) {
+        if (result == null || result.storageTokens <= 0L) {
+            return;
+        }
+        Consumer<UsageIntf<?>> usage = usageListeners.get(reqid);
+        if (usage == null) {
+            return;
+        }
+        try {
+            usage.accept(new ObjectStorageFeeUsage(result.storageTokens));
+        } catch (Throwable ex) {
+            System.err.println("[LocalModelDeploy] 记录附加用量失败：reqid=" + reqid + " 错误=" + ex);
+        }
+    }
+
     /** 清理任务相关的进度、截止时间与未完成的分块接收状态。 */
     private void clearProgressState(String reqid) {
         requestDeadlines.remove(reqid);
@@ -985,8 +1528,17 @@ public class LocalModelHandshaker implements WebsocketEvents {
         requestChannels.remove(reqid);
         requestClients.remove(reqid);
         taskStatus.remove(reqid);
+        queueMisses.remove(reqid);
+        queuePositions.remove(reqid);
+        lastProgress.remove(reqid);
         progressListeners.remove(reqid);
+        usageListeners.remove(reqid);
         pendingFiles.remove(reqid);
+        // 任务已经结束：还在等回执的取消请求按“无需取消”收敛，避免等到超时
+        CompletableFuture<CancelOutcome> pendingCancel = pendingCancels.remove(reqid);
+        if (pendingCancel != null) {
+            pendingCancel.complete(CancelOutcome.rejected("任务已经结束，无需取消"));
+        }
     }
 
     /**
@@ -1018,19 +1570,223 @@ public class LocalModelHandshaker implements WebsocketEvents {
 
     /**
      * 处理直接传入的字节数据（可能来自本地或其他来源）。
+     * <p>
+     * 本地合成服务（例如 {@code localemp.py}）失败时会用<b>统一错误包</b>回传：
+     * 与音频走同一个数据接口，只是 {@code type=json}、消息体为
+     * {@code {"type":"error","reqid":"...","error":{"code":"...","message":"..."}}}。
+     * 这里识别这种包并把任务判为失败，避免把错误 JSON 当成音频交下去。
+     * </p>
      *
      * @param reqid  请求 ID
      * @param data   响应的字节数据
-     * @param format 数据格式（如 "mp3"、"wav" 等）
+     * @param format 数据格式（如 "mp3"、"wav"，错误包为 "json"）
      */
     public boolean onMessage(String reqid, byte[] data, String format) {
         CompletableFuture<ModelGenerationResult> future = ars.remove(reqid);
-        if (future != null) {
-            clearProgressState(reqid);
-            future.complete(new ModelGenerationResult(data, format != null ? format : "mp3"));
-            return true;
+        if (future == null) {
+            return false;
         }
-        return false;
+        clearProgressState(reqid);
+        JsonObject json = parseJsonBody(data, format);
+        if (json != null) {
+            ErrorPackage error = errorPackageOf(json);
+            if (error != null) {
+                System.err.println("[LocalModelDeploy] 收到合成错误包：reqid=" + reqid + " code=" + error.code
+                        + " message=" + error.message);
+                future.completeExceptionally(new IOException(error.describe()));
+                return true;
+            }
+            // 对象存储重定向结果：只回传 file_id + url，文件本身留在对象存储
+            if (LocalModelProtocol.isUrlResult(json)) {
+                completeUrlResult(reqid, json, future);
+                return true;
+            }
+        }
+        future.complete(new ModelGenerationResult(data, format != null ? format : "mp3"));
+        return true;
+    }
+
+    /**
+     * 完成一次“对象存储重定向”结果：验证文件 id、对 url 做 HEAD 形式校验，通过后登记重定向。
+     * <p>
+     * 之后按这个 id 访问文件时会 302 跳到对象存储；文件本身不写入服务器存储。
+     * 校验不通过时任务以异常结束，由上层把它当作生成失败处理。
+     * </p>
+     *
+     * @param reqid   请求 ID
+     * @param message 结果报文（{@code file_id}/{@code url} 等字段）
+     * @param future  等待中的结果
+     */
+    private static void completeUrlResult(String reqid, JsonObject message,
+            CompletableFuture<ModelGenerationResult> future) {
+        String fileId = stringField(message, LocalModelProtocol.FIELD_FILE_ID);
+        String url = stringField(message, LocalModelProtocol.FIELD_URL);
+        String format = stringField(message, LocalModelProtocol.FIELD_FORMAT);
+        String contentType = stringField(message, LocalModelProtocol.FIELD_CONTENT_TYPE);
+        long size = -1L;
+        if (message.has(LocalModelProtocol.FIELD_SIZE) && !message.get(LocalModelProtocol.FIELD_SIZE).isJsonNull()) {
+            try {
+                size = message.get(LocalModelProtocol.FIELD_SIZE).getAsLong();
+            } catch (RuntimeException ex) {
+                size = -1L;
+            }
+        }
+        long storageTokens = 0L;
+        if (message.has(LocalModelProtocol.FIELD_STORAGE_TOKENS)
+                && !message.get(LocalModelProtocol.FIELD_STORAGE_TOKENS).isJsonNull()) {
+            try {
+                storageTokens = Math.max(0L, message.get(LocalModelProtocol.FIELD_STORAGE_TOKENS).getAsLong());
+            } catch (RuntimeException ex) {
+                storageTokens = 0L;
+            }
+        }
+        if (ObjectId.toHexResolved(fileId) == null) {
+            System.err.println("[LocalModelDeploy] 对象存储结果的文件 id 不合法：reqid=" + reqid + " id=" + fileId);
+            future.completeExceptionally(new IOException("对象存储结果的文件 id 不合法：" + fileId));
+            return;
+        }
+        RemoteUrl.HeadInfo head = RemoteUrl.head(url, ObjectRedirects.maxBytes());
+        if (head == null) {
+            System.err.println("[LocalModelDeploy] 对象存储结果 HEAD 校验失败：reqid=" + reqid + " id=" + fileId
+                    + " url=" + RemoteUrl.shortUrl(url));
+            future.completeExceptionally(new IOException("对象存储文件校验失败（HEAD 未通过）"));
+            return;
+        }
+        ObjectRedirects.get().record(fileId, head.url, head.contentType, head.size);
+        String resolvedFormat = format;
+        if (resolvedFormat.isEmpty()) {
+            resolvedFormat = RemoteUrl.extensionOf(fileId);
+        }
+        if (resolvedFormat.isEmpty()) {
+            resolvedFormat = RemoteUrl.extensionOf(url);
+        }
+        System.out.println("[LocalModelDeploy] 收到对象存储结果并登记重定向：reqid=" + reqid + " id=" + fileId
+                + " 大小=" + head.size + "B 类型=" + head.contentType
+                + (storageTokens > 0L ? " 对象存储费=" + storageTokens + "token" : "")
+                + " url=" + RemoteUrl.shortUrl(head.url));
+        future.complete(ModelGenerationResult.redirect(fileId, head.url, resolvedFormat, head.contentType, head.size,
+                storageTokens));
+    }
+
+    /**
+     * 把回调字节按 JSON 解析。
+     * <p>
+     * 只有显式声明为 JSON（{@code type=json}）或未声明格式、且消息体以 {@code {} 开头时才解析；
+     * 音频格式的消息一律不解析，避免把正常音频字节误当 JSON。
+     * </p>
+     *
+     * @param data   回调字节
+     * @param format 回调声明的格式
+     * @return JSON 对象；不是 JSON 时返回 null
+     */
+    private static JsonObject parseJsonBody(byte[] data, String format) {
+        if (data == null || data.length == 0) {
+            return null;
+        }
+        String declared = format == null ? "" : format.trim();
+        if (!declared.isEmpty() && !"json".equalsIgnoreCase(declared)) {
+            return null;
+        }
+        // 先看首个非空白字节是不是 '{'：音频字节不必解码成字符串
+        int start = 0;
+        while (start < data.length && (data[start] == ' ' || data[start] == '\r' || data[start] == '\n'
+                || data[start] == '\t')) {
+            start++;
+        }
+        if (start >= data.length || data[start] != '{') {
+            return null;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(
+                    new String(data, start, data.length - start, StandardCharsets.UTF_8));
+            return parsed != null && parsed.isJsonObject() ? parsed.getAsJsonObject() : null;
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    /**
+     * 解析统一错误包（{@code {"type":"error","error":{"code":...,"message":...}}}）。
+     *
+     * @param root JSON 对象
+     * @return 错误包；不是错误包时返回 null
+     */
+    private static ErrorPackage errorPackageOf(JsonObject root) {
+        if (root == null || !root.has(LocalModelProtocol.FIELD_TYPE)
+                || root.get(LocalModelProtocol.FIELD_TYPE).isJsonNull()
+                || !"error".equalsIgnoreCase(root.get(LocalModelProtocol.FIELD_TYPE).getAsString())) {
+            return null;
+        }
+        String code = "";
+        String message = "";
+        JsonElement error = root.get(LocalModelProtocol.FIELD_ERROR);
+        if (error != null && error.isJsonObject()) {
+            JsonObject detail = error.getAsJsonObject();
+            code = stringField(detail, "code");
+            message = stringField(detail, "message");
+        } else if (error != null && !error.isJsonNull()) {
+            message = error.getAsString();
+        }
+        return new ErrorPackage(code, message);
+    }
+
+    /** 取 JSON 对象里的字符串字段，缺失或为 null 时返回空串。 */
+    private static String stringField(JsonObject object, String name) {
+        if (object == null || !object.has(name) || object.get(name).isJsonNull()) {
+            return "";
+        }
+        try {
+            return object.get(name).getAsString().trim();
+        } catch (RuntimeException ex) {
+            return "";
+        }
+    }
+
+    /**
+     * 取错误报文里的可读文本：字符串原样使用，对象优先 {@code message}（附 {@code code}）。
+     *
+     * @param element 错误字段
+     * @return 可读错误文本，永不为 null
+     */
+    private static String errorText(JsonElement element) {
+        if (element == null || element.isJsonNull()) {
+            return "unknown error";
+        }
+        if (element.isJsonObject()) {
+            JsonObject detail = element.getAsJsonObject();
+            String code = stringField(detail, "code");
+            String message = stringField(detail, "message");
+            if (message.isEmpty()) {
+                return code.isEmpty() ? "unknown error" : code;
+            }
+            return code.isEmpty() ? message : message + "（" + code + "）";
+        }
+        try {
+            return element.getAsString();
+        } catch (RuntimeException ex) {
+            return String.valueOf(element);
+        }
+    }
+
+    /** 本地合成服务回传的错误包（{@code {"type":"error","error":{"code":...,"message":...}}}）。 */
+    private static final class ErrorPackage {
+        /** 稳定的对外错误码，可为空串。 */
+        private final String code;
+        /** 稳定的对外提示，可为空串。 */
+        private final String message;
+
+        private ErrorPackage(String code, String message) {
+            this.code = code == null ? "" : code.trim();
+            this.message = message == null ? "" : message.trim();
+        }
+
+        /** 拼成一句可读的错误描述：优先提示语，附错误码。 */
+        private String describe() {
+            if (message.isEmpty()) {
+                return code.isEmpty() ? "本机合成失败" : "本机合成失败（" + code + "）";
+            }
+            return code.isEmpty() ? message : message + "（" + code + "）";
+        }
     }
 
     /**
@@ -1082,8 +1838,7 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * @return 共享连接池中存在该类型的在线连接时返回 true
      */
     public boolean hasOnlineService(ModelType modelType) {
-        Integer count = typedCounts.get(modelType);
-        return count != null && count > 0;
+        return channelBalancer.hasOnline(modelType);
     }
 
     /**
@@ -1109,13 +1864,7 @@ public class LocalModelHandshaker implements WebsocketEvents {
      * @return 用户专属连接在线时返回 true
      */
     public boolean hasUserService(String uid, ModelType modelType) {
-        if (uid == null || uid.isEmpty())
-            return false;
-        Map<ModelType, Integer> counts = userCounts.get(uid);
-        if (counts == null)
-            return false;
-        Integer count = counts.get(modelType);
-        return count != null && count > 0;
+        return channelBalancer.hasUser(uid, modelType);
     }
 
     /**
@@ -1189,61 +1938,6 @@ public class LocalModelHandshaker implements WebsocketEvents {
         return totalConnections > 0;
     }
 
-    /**
-     * 取一条连接：用户专属优先，用户没有可用连接时回退到共享连接池。
-     *
-     * @param uid       用户标识，可为 null 或空
-     * @param modelType 模型类型
-     * @return 取到的连接，等待超时或没有可用连接时返回 null
-     */
-    private Channel acquireChannel(String uid, ModelType modelType) throws InterruptedException {
-        BlockingQueue<Channel> pool;
-        if (hasUserService(uid, modelType)) {
-            Map<ModelType, BlockingQueue<Channel>> pools = userPools.get(uid);
-            pool = pools == null ? null : pools.get(modelType);
-        } else {
-            pool = typedPools.get(modelType);
-        }
-        if (pool == null) return null;
-        return pool.poll(5, TimeUnit.SECONDS);
-    }
-
-    /**
-     * 归还连接：按连接自身的归属放回对应用户的连接池或共享连接池。
-     * <p>
-     * 连接在请求期间可能已经关闭：关闭时 {@link #onClose(Channel)} 会把它从池中移除并清空归属，
-     * 这里必须先确认连接仍然活跃且仍登记在池中，避免把已关闭的连接塞回池里（尤其是不能把
-     * 用户的连接误放回共享池）。
-     * </p>
-     *
-     * @param ch 连接
-     */
-    private void releaseChannel(Channel ch) {
-        if (ch == null || !ch.isOpen() || !ch.isActive())
-            return;
-        Set<ModelType> types = channelModelTypes.get(ch);
-        if (types == null)
-            return;
-        String uid = channelUsers.get(ch);
-        if (uid == null) {
-            for (ModelType type : types) {
-                BlockingQueue<Channel> pool = typedPools.get(type);
-                if (pool != null) {
-                    pool.offer(ch);
-                }
-            }
-            return;
-        }
-        Map<ModelType, BlockingQueue<Channel>> pools = userPools.get(uid);
-        if (pools == null) return;
-        for (ModelType type : types) {
-            BlockingQueue<Channel> pool = pools.get(type);
-            if (pool != null) {
-                pool.offer(ch);
-            }
-        }
-    }
-
     private static void addFuture(Channel ch, CompletableFuture<ModelGenerationResult> future) {
         ConcurrentLinkedQueue<CompletableFuture<ModelGenerationResult>> q = ch.attr(RESULTS_KEY).get();
         if (q == null) {
@@ -1296,6 +1990,141 @@ public class LocalModelHandshaker implements WebsocketEvents {
     }
 
     /**
+     * 接管转发一个请求给外部合成服务（例如 GPT-SoVITS 的 {@code localemp.py}）。
+     * <p>
+     * 与 {@link #require(ModelType, String, JsonObject)} 的区别是<b>不做报文层面的检测</b>：
+     * </p>
+     * <ul>
+     *   <li>不登记 {@code requestDeadlines}：没有请求超时，合成慢也不会被判失败；</li>
+     *   <li>不写 {@code taskStatus}：不参与排队状态核对（{@code handleQueueState} 只核对
+     *       被上报为 {@code queued} 的任务）；</li>
+     *   <li>不加入连接的待完成列表：不会被“重连补发”那套逻辑延后处理。</li>
+     * </ul>
+     * <p>
+     * 但<b>链接断开仍然算失败</b>：转发会监听目标连接的 {@code closeFuture}，合成服务的连接一断，
+     * 等待中的任务立即以异常结束（{@code 本机合成服务连接已断开}），不会永久挂着等回调。
+     * 这样任务的生命周期由本地模型连接器接管：连接器继续向服务器发心跳和排队信息，服务器侧的
+     * 截止时间随之续期；合成服务本身不需要回任何心跳/排队报文。结果通过同一条连接上的文本响应、
+     * {@link #onMessage(String, byte[], String)} 的 HTTP 回调，或本地合成服务的统一错误包（{@code type=json}）
+     * 完成。
+     * </p>
+     *
+     * @param modelType 模型类型
+     * @param reqid     请求唯一 ID
+     * @param request   请求 JSON（会被补上 reqid/type/caller）
+     * @return 等待合成服务回传的 Future；下发失败时异常完成
+     */
+    public CompletableFuture<ModelGenerationResult> forward(ModelType modelType, String reqid, JsonObject request) {
+        if (modelType == null) {
+            return CompletableFuture.failedFuture(new IOException("本地模型调用缺少类型"));
+        }
+        if (reqid == null || reqid.isEmpty()) {
+            return CompletableFuture.failedFuture(new IOException("本地模型调用缺少 reqid"));
+        }
+        if (request == null) {
+            return CompletableFuture.failedFuture(new IOException("本地模型调用缺少请求体"));
+        }
+        if (!hasOnlineService(null, modelType)) {
+            System.err.println("[LocalModelDeploy] 没有可转发的本地模型连接：type=" + modelType + " reqid=" + reqid);
+            return CompletableFuture.failedFuture(new IOException("no local model found for type: " + modelType));
+        }
+        if (!request.has("reqid")) {
+            request.addProperty("reqid", reqid);
+        }
+        if (!request.has("type")) {
+            request.addProperty("type", modelType.toString());
+        }
+        if (!request.has(LocalModelProtocol.FIELD_CALLER)) {
+            request.addProperty(LocalModelProtocol.FIELD_CALLER, callerToken(null));
+        }
+        // 一次只下发一个转发任务：合成服务通常单并发，并发下发会互相堵塞
+        Semaphore gate = forwardGates.computeIfAbsent(modelType, k -> new Semaphore(1, true));
+        long queuedAt = System.currentTimeMillis();
+        try {
+            if (!gate.tryAcquire()) {
+                System.out.println("[LocalModelDeploy] 转发排队：前一个 " + modelType + " 任务还没结束，reqid="
+                        + reqid + " 等待下发");
+                gate.acquire();
+                System.out.println("[LocalModelDeploy] 转发排队结束：reqid=" + reqid + " 等待="
+                        + (System.currentTimeMillis() - queuedAt) + "ms");
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return CompletableFuture.failedFuture(new IOException("等待转发串行队列被中断"));
+        }
+        Channel ch;
+        try {
+            ch = channelBalancer.pick(null, modelType, 5000L);
+        } catch (InterruptedException ex) {
+            gate.release();
+            Thread.currentThread().interrupt();
+            return CompletableFuture.failedFuture(new IOException("等待可转发的本地模型连接被中断"));
+        }
+        if (ch == null) {
+            gate.release();
+            System.err.println("[LocalModelDeploy] 等待可转发的连接超时：reqid=" + reqid + " type=" + modelType);
+            return CompletableFuture.failedFuture(
+                    new IOException("no available local model channel for type: " + modelType));
+        }
+        if (!ch.isOpen() || !ch.isActive()) {
+            channelBalancer.done(ch);
+            gate.release();
+            return CompletableFuture.failedFuture(new IOException("取到的本地模型连接已关闭"));
+        }
+        CompletableFuture<ModelGenerationResult> future = new CompletableFuture<>();
+        CompletableFuture<ModelGenerationResult> previous = ars.put(reqid, future);
+        if (previous != null && !previous.isDone()) {
+            System.err.println("[LocalModelDeploy] 同一个 reqid 已有等待中的任务，按最新任务接管：reqid=" + reqid);
+        }
+        requestChannels.put(reqid, ch);
+        // 合成服务的连接断开即视为任务失败：转发没有请求超时，只靠这条链接断开检测收尾，
+        // 避免任务永久挂住。closeFuture 已完成时监听器会立刻触发，顺带覆盖“登记前连接就断了”的竞态。
+        ChannelFuture closeFuture = ch.closeFuture();
+        ChannelFutureListener closeListener = closed -> {
+            if (future.completeExceptionally(new IOException("本机合成服务连接已断开"))) {
+                System.err.println("[LocalModelDeploy] 合成本连接断开，转发任务判为失败：reqid=" + reqid
+                        + " channel=" + ch.remoteAddress());
+            }
+        };
+        closeFuture.addListener(closeListener);
+        String payload = request.toString();
+        long sentAt = System.currentTimeMillis();
+        System.out.println("[LocalModelDeploy] 接管转发：reqid=" + reqid + " type=" + modelType + " channel="
+                + ch.remoteAddress() + " 报文=" + payload.length() + "B（串行下发、不设超时、不参与排队核对）");
+        try {
+            sendRequest(ch, reqid, payload);
+        } catch (RuntimeException ex) {
+            closeFuture.removeListener(closeListener);
+            ars.remove(reqid, future);
+            clearProgressState(reqid);
+            channelBalancer.done(ch);
+            gate.release();
+            return CompletableFuture.failedFuture(new IOException("下发到本地合成服务失败：" + ex, ex));
+        }
+        future.whenComplete((result, error) -> {
+            closeFuture.removeListener(closeListener);
+            channelBalancer.done(ch);
+            ars.remove(reqid, future);
+            clearProgressState(reqid);
+            gate.release();
+            if (error instanceof java.util.concurrent.CancellationException) {
+                System.out.println("[LocalModelDeploy] 接管转发已放弃：reqid=" + reqid + " 用时="
+                        + (System.currentTimeMillis() - sentAt) + "ms");
+                return;
+            }
+            if (error != null) {
+                System.err.println("[LocalModelDeploy] 接管转发失败：reqid=" + reqid + " 错误=" + error);
+                return;
+            }
+            System.out.println("[LocalModelDeploy] 接管转发完成：reqid=" + reqid + " "
+                    + (result != null && result.isUrlBacked() ? "重定向 id=" + result.fileId + " " + result.size + "B"
+                            : "大小=" + (result == null || result.bodyData == null ? 0 : result.bodyData.length) + "B")
+                    + " 用时=" + (System.currentTimeMillis() - sentAt) + "ms");
+        });
+        return future;
+    }
+
+    /**
      * 通用模型请求方法。调用者指定模型类型，由系统选择支持该类型的共享连接发送请求。
      * <p>
      * 这是不带用户的旧入口，只使用共享连接池；需要优先使用某个用户自己的本地模型时，
@@ -1323,6 +2152,22 @@ public class LocalModelHandshaker implements WebsocketEvents {
     public CompletableFuture<ModelGenerationResult> require(ModelType modelType, String reqid, JsonObject request,
             long timeoutMs) {
         return require(null, modelType, reqid, request, timeoutMs);
+    }
+
+    /**
+     * 取某个用户对连接器的匿名调用者标识。
+     * <p>
+     * 标识是随机的 12 位十六进制串，与真实 uid 没有任何可推导关系；同一个用户在进程内复用同一个
+     * 标识，连接器据此把同一用户的同类任务排在一起公平轮转。真实 uid 不会写入下发给连接器的报文。
+     * </p>
+     *
+     * @param uid 真实用户标识，可为 null/空（所有未登录调用共用一个匿名标识）
+     * @return 随机调用者标识
+     */
+    private String callerToken(String uid) {
+        String key = uid == null || uid.isEmpty() ? "" : uid;
+        return callerTokens.computeIfAbsent(key,
+                k -> UUID.randomUUID().toString().replace("-", "").substring(0, 12));
     }
 
     /**
@@ -1389,15 +2234,23 @@ public class LocalModelHandshaker implements WebsocketEvents {
                     + (targetUser == null ? "(shared)" : targetUser) + " reqid=" + reqid);
             return CompletableFuture.failedFuture(new IOException("no local model found for type: " + modelType));
         }
-
         request.addProperty("reqid", reqid);
         if (!request.has("type")) {
             request.addProperty("type", modelType.toString());
         }
-        // 工具调用把自己的 job 传了进来；每次真正下发请求前登记，失败重试时由 finally 清掉、
-        // 下一轮重新登记
+        // 调用者标识：连接器按它做同类任务的公平轮转。它是随机值，与真实 uid 无关，
+        // 真实用户 ID 与来源不会下发到连接器。
+        if (!request.has(LocalModelProtocol.FIELD_CALLER)) {
+            request.addProperty(LocalModelProtocol.FIELD_CALLER, callerToken(targetUser));
+        }
+        // 工具调用把自己的 job 传了进来；先登记，之后排队期间被取消也能按 job 找到这个 reqid
         final Consumer<ToolProgress> toolSink = sink;
         if (toolSink != null) {
+            progressListeners.put(reqid, toolSink);
+            // job 上已经由工具调用上下文注入了本轮输出的用量出口，这里只登记“把附加用量交给谁”
+            if (toolSink instanceof ToolJob) {
+                usageListeners.put(reqid, ((ToolJob<?>) toolSink)::acceptUsage);
+            }
             // 连接池/资源锁的等待发生在服务器和连接器两侧：先亮“排队中”，
             // 连接器随后会用 queued/running 覆盖成更准确的状态
             try {
@@ -1408,84 +2261,119 @@ public class LocalModelHandshaker implements WebsocketEvents {
         }
 
         return CompletableFuture.supplyAsync(() -> {
-            while (true) {
-                Channel ch = null;
-                CompletableFuture<ModelGenerationResult> future = null;
-                try {
-                    if (!hasOnlineService(targetUser, modelType))
-                        throw new IOException("no local model found for type: " + modelType);
-
-                    ch = acquireChannel(targetUser, modelType);
-                    if (ch == null) {
-                        System.err.println("[LocalModelDeploy] 等待可用连接超时，继续重试：reqid=" + reqid + " type="
-                                + modelType + " uid=" + (targetUser == null ? "(shared)" : targetUser));
-                        continue;
-                    }
-                    // 取到的连接可能已经关闭而尚未从池中移除，跳过它重新取
-                    if (!ch.isOpen() || !ch.isActive()) {
-                        System.err.println("[LocalModelDeploy] 取到已关闭的连接，跳过：reqid=" + reqid + " channel="
-                                + ch.remoteAddress());
-                        continue;
-                    }
-
-                    future = new CompletableFuture<>();
-                    ars.put(reqid, future);
-                    if (toolSink != null) {
-                        progressListeners.put(reqid, toolSink);
-                    }
-                    // 记录请求来源：连接 + 客户端标识。断线重连后客户端标识不变，可用于接续任务
-                    requestChannels.put(reqid, ch);
-                    String clientId = channelClients.get(ch);
-                    if (clientId != null) {
-                        requestClients.put(reqid, clientId);
-                    }
-                    // 截止时间可变：连接器在生成期间持续上报进度，服务端据此延长超时
-                    AtomicLong deadline = new AtomicLong(System.currentTimeMillis() + waitMillis);
-                    requestDeadlines.put(reqid, deadline);
-                    addFuture(ch, future);
-                    // 请求体可能很大（例如图生图的参考图），只序列化一次
-                    String payload = request.toString();
-                    System.out.println("[LocalModelDeploy] 下发请求：reqid=" + reqid + " type=" + modelType + " uid="
-                            + (targetUser == null ? "(shared)" : targetUser) + " channel=" + ch.remoteAddress()
-                            + " 超时=" + waitMillis + "ms 报文=" + payload.length() + "B");
-                    long sentAt = System.currentTimeMillis();
-                    sendRequest(ch, reqid, payload);
-
-                    while (true) {
-                        long remaining = deadline.get() - System.currentTimeMillis();
-                        if (remaining <= 0) {
-                            System.err.println("[LocalModelDeploy] 请求超时：reqid=" + reqid + " type=" + modelType
-                                    + " 已等待=" + (System.currentTimeMillis() - sentAt) + "ms（进度上报会延长超时）");
-                            throw new IOException("Connection timeout");
+            try {
+                while (true) {
+                    // 每轮等待连接期间刷新附件，避免排在长任务后面时附件过期
+                    LocalModelAttachments.shared().touch(reqid);
+                    Channel ch = null;
+                    CompletableFuture<ModelGenerationResult> future = null;
+                    boolean retry = false;
+                    try {
+                        if (dispatchCancels.remove(reqid)) {
+                            // 排队期间被取消：还没下发到连接器，没有产生消费，返还比例固定为 1
+                            System.out.println("[LocalModelDeploy] 任务在排队期间被取消，全额返还：reqid=" + reqid);
+                            throw new LocalModelCancelledException(reqid, true, 1d, "排队中取消，未开始调用本地模型");
                         }
-                        try {
-                            ModelGenerationResult result = future.get(remaining, TimeUnit.MILLISECONDS);
-                            System.out.println("[LocalModelDeploy] 任务完成：reqid=" + reqid + " type=" + modelType
-                                    + " 大小=" + (result.bodyData == null ? 0 : result.bodyData.length) + "B 用时="
-                                    + (System.currentTimeMillis() - sentAt) + "ms");
-                            return result;
-                        } catch (java.util.concurrent.TimeoutException e) {
-                            // 等待期间可能刚收到进度上报，重新按最新截止时间判断
-                            if (!ch.isOpen() || !ch.isActive()
-                                    || System.currentTimeMillis() >= deadline.get()) {
-                                System.err.println("[LocalModelDeploy] 连接已关闭或超时：reqid=" + reqid + " type="
-                                        + modelType + " 已等待=" + (System.currentTimeMillis() - sentAt) + "ms");
-                                throw new IOException("Connection timeout");
+                        if (toolSink != null) {
+                            // 每轮重新登记：上一轮 finally 的清理会清掉这份排队登记
+                            progressListeners.put(reqid, toolSink);
+                            if (toolSink instanceof ToolJob) {
+                                usageListeners.put(reqid, ((ToolJob<?>) toolSink)::acceptUsage);
                             }
                         }
-                    }
-                } catch (Exception e) {
-                    System.err.println("[LocalModelDeploy] 任务失败：reqid=" + reqid + " type=" + modelType + " 错误="
-                            + e);
-                    throw new RuntimeException(e);
-                } finally {
-                    ars.remove(reqid);
-                    clearProgressState(reqid);
-                    if (ch != null) {
-                        if (future != null) removeFuture(ch, future);
-                        releaseChannel(ch);
+                        if (!hasOnlineService(targetUser, modelType))
+                            throw new IOException("no local model found for type: " + modelType);
+
+                        ch = channelBalancer.pick(targetUser, modelType, 5000L);
+                        if (ch == null) {
+                            System.err.println("[LocalModelDeploy] 等待可用连接超时，继续重试：reqid=" + reqid + " type="
+                                    + modelType + " uid=" + (targetUser == null ? "(shared)" : targetUser));
+                            retry = true;
+                            continue;
+                        }
+                        // 取到的连接可能已经关闭而尚未从池中移除，跳过它重新取
+                        if (!ch.isOpen() || !ch.isActive()) {
+                            System.err.println("[LocalModelDeploy] 取到已关闭的连接，跳过：reqid=" + reqid + " channel="
+                                    + ch.remoteAddress());
+                            retry = true;
+                            continue;
+                        }
+                        if (dispatchCancels.remove(reqid)) {
+                            // 取连接的瞬间被取消：连接刚取出但请求还没发出去
+                            System.out.println("[LocalModelDeploy] 任务在下发前被取消，全额返还：reqid=" + reqid);
+                            throw new LocalModelCancelledException(reqid, true, 1d, "排队中取消，未开始调用本地模型");
+                        }
+
+                        future = new CompletableFuture<>();
+                        ars.put(reqid, future);
+                        // 结果完成时把附带的附加用量（对象存储费等）统一记给调用方的用量出口：
+                        // 工具与业务 API 不用区分类型、也不用自己加计费代码
+                        future.thenAccept(result -> applyExtras(reqid, result));
+                        // 记录请求来源：连接 + 客户端标识。断线重连后客户端标识不变，可用于接续任务
+                        requestChannels.put(reqid, ch);
+                        String clientId = channelClients.get(ch);
+                        if (clientId != null) {
+                            requestClients.put(reqid, clientId);
+                        }
+                        // 截止时间可变：连接器在生成期间持续上报进度，服务端据此延长超时
+                        AtomicLong deadline = new AtomicLong(System.currentTimeMillis() + waitMillis);
+                        requestDeadlines.put(reqid, deadline);
+                        addFuture(ch, future);
+                        // 请求体可能很大（例如图生图的参考图），只序列化一次
+                        String payload = request.toString();
+                        // 连接可能被前面的长任务占用了很久，真正下发前刷新附件有效期
+                        LocalModelAttachments.shared().touch(reqid);
+                        System.out.println("[LocalModelDeploy] 下发请求：reqid=" + reqid + " type=" + modelType + " uid="
+                                + (targetUser == null ? "(shared)" : targetUser) + " channel=" + ch.remoteAddress()
+                                + " 超时=" + waitMillis + "ms 报文=" + payload.length() + "B");
+                        long sentAt = System.currentTimeMillis();
+                        sendRequest(ch, reqid, payload);
+
+                        while (true) {
+                            long remaining = deadline.get() - System.currentTimeMillis();
+                            if (remaining <= 0) {
+                                System.err.println("[LocalModelDeploy] 请求超时：reqid=" + reqid + " type=" + modelType
+                                        + " 已等待=" + (System.currentTimeMillis() - sentAt) + "ms（进度上报会延长超时）");
+                                throw new IOException("Connection timeout");
+                            }
+                            try {
+                                ModelGenerationResult result = future.get(remaining, TimeUnit.MILLISECONDS);
+                                System.out.println("[LocalModelDeploy] 任务完成：reqid=" + reqid + " type=" + modelType
+                                        + (result.isUrlBacked()
+                                                ? " 重定向 id=" + result.fileId + " " + result.size + "B 用时="
+                                                : " 大小="
+                                                        + (result.bodyData == null ? 0 : result.bodyData.length) + "B 用时=")
+                                        + (System.currentTimeMillis() - sentAt) + "ms");
+                                return result;
+                            } catch (java.util.concurrent.TimeoutException e) {
+                                // 等待期间可能刚收到进度上报，重新按最新截止时间判断
+                                if (!ch.isOpen() || !ch.isActive()
+                                        || System.currentTimeMillis() >= deadline.get()) {
+                                    System.err.println("[LocalModelDeploy] 连接已关闭或超时：reqid=" + reqid + " type="
+                                            + modelType + " 已等待=" + (System.currentTimeMillis() - sentAt) + "ms");
+                                    throw new IOException("Connection timeout");
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        System.err.println("[LocalModelDeploy] 任务失败：reqid=" + reqid + " type=" + modelType + " 错误="
+                                + e);
+                        throw new RuntimeException(e);
+                    } finally {
+                        ars.remove(reqid);
+                        clearProgressState(reqid);
+                        if (retry && toolSink != null) {
+                            // 还在排队重试：保留排队登记，期间仍可以按 job 取消（返还比例固定为 1）
+                            progressListeners.put(reqid, toolSink);
+                        }
+                        if (ch != null) {
+                            if (future != null) removeFuture(ch, future);
+                            channelBalancer.done(ch);
+                        }
                     }
                 }
+            } finally {
+                dispatchCancels.remove(reqid);
             }
         });
     }
@@ -1561,6 +2449,8 @@ public class LocalModelHandshaker implements WebsocketEvents {
         } catch (RuntimeException ex) {
             return CompletableFuture.failedFuture(ex);
         }
+        // 任务从排队到结束前都保留附件：不因等待连接或执行时间过长而过期
+        LocalModelAttachments.shared().pin(call.reqid);
         return require(uid, call.type, call.reqid, request, timeoutMs, sink)
                 .whenComplete((result, error) -> LocalModelAttachments.shared().release(call.reqid));
     }
@@ -1578,6 +2468,8 @@ public class LocalModelHandshaker implements WebsocketEvents {
         AudioParams params = new AudioParams(chara, audioSegments(content));
         return send(null, LocalModelCall.audio(reqid, params), DEFAULT_REQUEST_TIMEOUT_MS).thenApply(result -> {
             usageListener.accept(new LocalVoiceUsage(len));
+            // 对象存储费只随 url/id 方式的结果返回；按字节回传时 storageTokens 恒为 0
+            result.addStorageFee(usageListener);
             return result;
         });
     }

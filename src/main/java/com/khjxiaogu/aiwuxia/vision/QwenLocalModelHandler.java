@@ -19,7 +19,6 @@ import com.khjxiaogu.aiwuxia.modelproxy.api.QwenParams;
 import com.khjxiaogu.aiwuxia.modelproxy.cache.LocalModelFileCache;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock.ResourcePermit;
-import com.khjxiaogu.aiwuxia.tools.TaskPriority;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
 
 /**
@@ -68,7 +67,23 @@ public final class QwenLocalModelHandler {
 			public Response handle(LocalModelCall<?> call, ProgressReporter progress, AttachmentFetcher fetcher) {
 				return handleTyped(call, effectiveLock, resolvedBaseUrl, progress, fetcher);
 			}
+
+			@Override
+			public long estimateEtaMs(LocalModelCall<?> call) {
+				// 按动作估算（text2image / edit 可分别配置，未配置回落到 qwenEtaMs）
+				try {
+					return etaMs(LocalModelCodec.encodeLegacyJson(call));
+				} catch (RuntimeException ex) {
+					return 0L;
+				}
+			}
 		};
+	}
+
+	/** 本次 Qwen 请求的预计总耗时（毫秒）：按动作取 {@code -Dqwen<动作>EtaMs}，回落到 {@code qwenEtaMs}。 */
+	private static long etaMs(JsonObject request) {
+		String action = JsonConfig.getTrimmed(request, "action");
+		return LocalModelEta.resolve(60_000L, LocalModelEta.propertyName("qwen", action), "qwenEtaMs");
 	}
 
 	/** 类型化调用：把参考图附件 id 拉回成字节。 */
@@ -134,7 +149,7 @@ public final class QwenLocalModelHandler {
 			String baseUrl, ProgressReporter progress) {
 		progress.queued("等待本地模型资源");
 		long queuedAt = System.currentTimeMillis();
-		try (ResourcePermit permit = lock.acquire(RESOURCE_AMOUNT, TaskPriority.HIGH)) {
+		try (ResourcePermit permit = lock.acquire(RESOURCE_AMOUNT, ProgressReporter.arrivalTimeOf(progress))) {
 			System.out.println("[Qwen-LocalModel] 已获取资源锁（排队 " + (System.currentTimeMillis() - queuedAt)
 					+ "ms）" + (request.has("reqid") ? " reqid=" + request.get("reqid").getAsString() : ""));
 			QwenImageApi api = new QwenImageApi(baseUrl);
@@ -153,8 +168,7 @@ public final class QwenLocalModelHandler {
 			List<QwenImageApi.ImageResult> images;
 			// 排队结束、正式把请求下发给 ComfyUI 的那一刻才切到“执行中”
 			// 不同动作（text2image / edit）可以分别配置预计耗时，未配置时回落到 qwenEtaMs
-			progress.running("已下发 ComfyUI", LocalModelEta.resolve(60_000L,
-					LocalModelEta.propertyName("qwen", action), "qwenEtaMs"));
+			progress.running("已下发 ComfyUI", etaMs(request));
 			if ("text2image".equals(action)) {
 				int width = JsonConfig.getInt(request, "width", 768);
 				int height = JsonConfig.getInt(request, "height", 1024);

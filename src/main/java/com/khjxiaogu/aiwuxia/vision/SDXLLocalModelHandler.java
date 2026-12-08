@@ -16,7 +16,6 @@ import com.khjxiaogu.aiwuxia.modelproxy.api.SdxlAction;
 import com.khjxiaogu.aiwuxia.modelproxy.api.SdxlParams;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock;
 import com.khjxiaogu.aiwuxia.tools.ResourceLock.ResourcePermit;
-import com.khjxiaogu.aiwuxia.tools.TaskPriority;
 
 /**
  * SDXL（SD WebUI / A1111 / Forge）的请求处理器。
@@ -62,6 +61,16 @@ public final class SDXLLocalModelHandler {
 			public Response handle(LocalModelCall<?> call, ProgressReporter progress, AttachmentFetcher fetcher) {
 				return SDXLLocalModelHandler.handle(call, effectiveLock, progress, fetcher);
 			}
+
+			@Override
+			public long estimateEtaMs(LocalModelCall<?> call) {
+				// 按动作估算：反推 15s、普通生图 45s、分区生图翻倍，均可用 -Dsdxl*EtaMs 覆盖
+				try {
+					return etaMs(call.requireParams(SdxlParams.class).action);
+				} catch (RuntimeException ex) {
+					return 0L;
+				}
+			}
 		};
 	}
 
@@ -91,7 +100,7 @@ public final class SDXLLocalModelHandler {
 		String sdwebuiUrl = System.getProperty("sdwebuiUrl");
 		progress.queued("等待本地模型资源");
 		long queuedAt = System.currentTimeMillis();
-		try (ResourcePermit permit = lock.acquire(RESOURCE_AMOUNT, TaskPriority.HIGH)) {
+		try (ResourcePermit permit = lock.acquire(RESOURCE_AMOUNT, ProgressReporter.arrivalTimeOf(progress))) {
 			long waited = System.currentTimeMillis() - queuedAt;
 			// 参考图按需拉取：只用到图的反推/图生图才会真正下载
 			byte[] imageBytes = readAttachment(call, params.image, fetcher);

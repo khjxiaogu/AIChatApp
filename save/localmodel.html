@@ -888,7 +888,15 @@
             lastError: '',
             requests: 0,
             activeRequests: 0,
+            /** 还没执行完的任务数（含排队中）：本地服务一次只收到一个任务。 */
+            pendingTasks: 0,
+            /** 串行执行链：任务按到达顺序排队，一次只向本地服务下发一个。 */
+            taskChain: Promise.resolve(),
             ws: null,
+            /** 正在转发给本地服务的请求的中止句柄：连接断开时用它立即中止，别让合成白跑。 */
+            fetchController: null,
+            /** 是否因为连接断开而中止了在途请求（用于把错误提示成“连接已断开”而不是超时）。 */
+            abortForDisconnect: false,
             busyCheck: false,
             reconnectTimer: null,
             reconnectAttempts: 0
@@ -1214,7 +1222,9 @@
         var hint = card.querySelector('[data-role="hint"]');
         if (svc.status === 'online') {
             hint.textContent = svc.activeRequests > 0
-                ? '处理中 ' + svc.activeRequests + ' 个任务 · 累计 ' + svc.requests + ' 个'
+                ? (svc.pendingTasks > 1
+                    ? '排队/处理中 ' + svc.pendingTasks + ' 个任务 · 累计 ' + svc.requests + ' 个'
+                    : '处理中 · 累计 ' + svc.requests + ' 个')
                 : '已上线 · 已处理 ' + svc.requests + ' 个任务';
             hint.className = 'hint ok';
         } else if (svc.lastError) {
@@ -1456,6 +1466,7 @@
             svc.failures = 0;
             svc.lastError = '';
             svc.reconnectAttempts = 0;
+            svc.abortForDisconnect = false;
             setStatus(svc, 'online', '已上线');
             log('ok', svc.def.name + '：已上线（model_type=' + svc.type + '）');
         };
@@ -1484,6 +1495,15 @@
             }
             svc.ws = null;
             updateServerPill();
+            // 连接断开：正在转发给本地服务的请求立即中止，任务按失败处理，避免合成白跑
+            if (svc.fetchController) {
+                svc.abortForDisconnect = true;
+                try {
+                    svc.fetchController.abort();
+                } catch (ignore) {
+                    // 中止失败不影响后面的失败处理
+                }
+            }
             if (!svc.enabled) {
                 setStatus(svc, 'off', '未启用');
                 return;
@@ -1515,7 +1535,33 @@
 
     /* ===================== 请求转发 ===================== */
 
-    async function handleServerRequest(svc, raw) {
+    /** 排队/执行期间向服务器补发进度的间隔（毫秒）：用来续期服务器侧的请求超时。 */
+    var PROGRESS_HEARTBEAT_MS = 20000;
+
+    /** 向服务器上报任务状态；连接已断开时静默返回 false。 */
+    function sendProgress(svc, reqid, status, message) {
+        if (!isOpen(svc)) {
+            return false;
+        }
+        try {
+            var payload = { type: 'progress', reqid: reqid, status: status };
+            if (message) {
+                payload.message = message;
+            }
+            svc.ws.send(JSON.stringify(payload));
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /**
+     * 收到服务器任务：加入本服务自己的串行队列，一次只向本地服务下发一个任务。
+     * <p>同一个服务上的任务按到达顺序执行：前一个没结束时后面的只排队，不会同时打到本地服务，
+     * 避免本地服务（SD WebUI / TTS / SVS）被并发请求堵塞。排队与执行期间都会持续给服务器发
+     * 进度和心跳，服务器侧的截止时间因此不断续期，不会把正在排队或执行的本地任务判成超时。</p>
+     */
+    function handleServerRequest(svc, raw) {
         var req;
         try {
             req = JSON.parse(raw);
@@ -1528,18 +1574,52 @@
             return;
         }
         var reqid = String(req.reqid);
+        var ahead = svc.pendingTasks;
         svc.requests += 1;
         svc.activeRequests += 1;
+        svc.pendingTasks += 1;
         syncCard(svc.key);
         log('info', svc.def.name + '：收到任务 ' + shortId(reqid)
-            + (req.action ? '（' + req.action + '）' : '（type=' + (req.type || svc.type) + '）'));
+            + (req.action ? '（' + req.action + '）' : '（type=' + (req.type || svc.type) + '）')
+            + (ahead > 0 ? '，前面还有 ' + ahead + ' 个任务，排队等待' : ''));
+        var task = { req: req, reqid: reqid, queuedAt: Date.now(), queueTimer: null };
+        if (ahead > 0) {
+            // 排队中也要让服务器知道任务还活着：先报 queued，再按间隔补心跳
+            sendProgress(svc, reqid, 'queued', '排队等待前一个任务');
+            task.queueTimer = setInterval(function () {
+                sendProgress(svc, reqid, 'queued', '排队等待前一个任务');
+            }, PROGRESS_HEARTBEAT_MS);
+        }
+        // 串行链：一次只执行一个任务；单个任务失败不影响后面的任务
+        svc.taskChain = svc.taskChain.then(function () {
+            return runServerTask(svc, task);
+        }).catch(function () {
+            // runServerTask 自己处理异常，这里只兜底避免执行链中断
+        });
+    }
 
+    /** 执行一个任务：把排队心跳换成执行心跳，转发给本地服务并回传结果。 */
+    async function runServerTask(svc, task) {
+        var reqid = task.reqid;
+        if (task.queueTimer) {
+            clearInterval(task.queueTimer);
+            task.queueTimer = null;
+        }
+        if (task.queuedAt && Date.now() - task.queuedAt > 2000) {
+            log('info', svc.def.name + '：任务 ' + shortId(reqid) + ' 开始执行（排队 '
+                + (Date.now() - task.queuedAt) + 'ms）');
+        }
+        var heartbeat = null;
         var started = Date.now();
         try {
             if (!isOpen(svc)) {
                 throw new Error('连接已断开');
             }
-            var out = await relay(svc, req);
+            sendProgress(svc, reqid, 'running', '已下发本地服务');
+            heartbeat = setInterval(function () {
+                sendProgress(svc, reqid, 'running', '本地服务处理中');
+            }, PROGRESS_HEARTBEAT_MS);
+            var out = await relay(svc, task.req);
             if (!isOpen(svc)) {
                 throw new Error('连接已断开，结果未回传');
             }
@@ -1560,7 +1640,11 @@
                 onHealthFailure(svc, message);
             }
         } finally {
-            svc.activeRequests -= 1;
+            if (heartbeat) {
+                clearInterval(heartbeat);
+            }
+            svc.pendingTasks = Math.max(0, svc.pendingTasks - 1);
+            svc.activeRequests = Math.max(0, svc.activeRequests - 1);
             syncCard(svc.key);
         }
     }
@@ -1591,6 +1675,8 @@
         var timer = setTimeout(function () {
             controller.abort();
         }, Math.max(5000, settings.requestTimeoutMs));
+        // 登记在途请求句柄：WebSocket 断开时由 onclose 立即中止，避免合成白跑
+        svc.fetchController = controller;
 
         var resp;
         try {
@@ -1604,13 +1690,24 @@
                 signal: controller.signal
             });
         } catch (e) {
-            var err = new Error(e && e.name === 'AbortError'
-                ? '请求本地服务超时（' + Math.round(settings.requestTimeoutMs / 1000) + ' 秒）'
-                : ('无法连接本地服务：' + (e && e.message ? e.message : String(e))));
+            var aborted = e && e.name === 'AbortError';
+            var reasonText;
+            if (aborted && svc.abortForDisconnect) {
+                // 连接断开导致的中止：任务必须按失败处理
+                reasonText = '连接已断开，任务已中止';
+            } else if (aborted) {
+                reasonText = '请求本地服务超时（' + Math.round(settings.requestTimeoutMs / 1000) + ' 秒）';
+            } else {
+                reasonText = '无法连接本地服务：' + (e && e.message ? e.message : String(e));
+            }
+            var err = new Error(reasonText);
             err.networkFailure = true;
             throw err;
         } finally {
             clearTimeout(timer);
+            if (svc.fetchController === controller) {
+                svc.fetchController = null;
+            }
         }
 
         if (!resp.ok) {

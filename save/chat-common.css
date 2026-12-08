@@ -412,6 +412,20 @@ img {
     background: rgba(255,255,255,0.3);
 }
 
+/* ---- 设置弹层头部：返回主页 + 关闭 ---- */
+.setting-header-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.setting-header .ui-back {
+    min-height: 32px;
+    padding: 0 12px;
+    font-size: 0.85rem;
+}
+
 .model-selector {
     margin-bottom: 28px;
 }
@@ -602,6 +616,55 @@ html.day-mode .setting-hint {
     transform: translateX(22px);
 }
 
+/* ---- 设置面板内的下拉（语音模型切换） ---- */
+.setting-select {
+    /* 固定宽度：选项内容多少不再影响下拉框大小 */
+    flex: 0 0 auto;
+    width: 240px;
+    max-width: 66%;
+    min-width: 0;
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.3);
+    background: rgba(255,255,255,0.15);
+    color: inherit;
+    font-size: 0.9rem;
+    outline: none;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.setting-select:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.setting-select option {
+    color: #1f2733;
+    background: #fff;
+}
+
+/* ---- 按说话人分音色（世界演出）：人名 → 语音模型逐行选择 ---- */
+.voice-speaker-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 46vh;
+    overflow-y: auto;
+    margin-bottom: 10px;
+    padding-right: 2px;
+}
+
+.voice-speaker-label {
+    font-size: 0.95rem;
+    opacity: 0.9;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 /* ---- 消息内操作（撤回/重说）：跟在最新一条消息末尾 ---- */
 .msg-actions {
     display: flex;
@@ -652,6 +715,47 @@ html.day-mode .setting-hint {
     width: 13px;
     height: 13px;
     flex: none;
+}
+
+/* ---- 朗读入口（历史记录行 / 消息末尾）：播放已有音频、生成或重新生成音频 ---- */
+.voice-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    color: inherit;
+    opacity: 0.6;
+    cursor: pointer;
+    vertical-align: middle;
+    transition: opacity 0.2s, color 0.2s, background 0.2s;
+}
+
+.voice-btn:hover {
+    opacity: 1;
+    color: #2a7fff;
+    background: rgba(42,127,255,0.12);
+}
+
+/* 合成中：变淡并缓慢闪烁，同时拒绝重复点击（点击判断在模板里） */
+.voice-btn.is-busy {
+    cursor: progress;
+    opacity: 0.45;
+    animation: voice-btn-busy 1s ease-in-out infinite;
+}
+
+@keyframes voice-btn-busy {
+    50% {
+        opacity: 0.15;
+    }
+}
+
+/* 消息末尾的朗读入口（没有历史面板的页面用） */
+.msg-voice {
+    display: flex;
+    gap: 6px;
+    margin-top: 2px;
 }
 
 /* ---- 响应式 ---- */
@@ -881,6 +985,11 @@ html.day-mode .setting-switch {
 html.day-mode .setting-switch.is-on {
     background: rgba(42,127,255,0.9);
     border-color: #2a7fff;
+}
+
+html.day-mode .setting-select {
+    background: rgba(0,0,0,0.05);
+    border-color: rgba(0,0,0,0.2);
 }
 
 /* ---- 模型目录树 ---- */

@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,23 +19,30 @@ import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelHandshaker;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelReferences;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
+import com.khjxiaogu.aiwuxia.modelproxy.api.AttachmentRef;
+import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
 import com.khjxiaogu.aiwuxia.modelproxy.api.SvsOptions;
+import com.khjxiaogu.aiwuxia.modelproxy.api.SvsParams;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.state.history.message.AudioContent;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.voice.LocalSVSUsage;
 
 /**
  * SVS（歌声转换 / RVC）MCP，统一走本地模型通道。
  * <p>
- * 输入任意 http/https 音频链接，通过 {@link LocalModel#requireSvs} 把请求交给已接入的
- * {@code model_type=svs} 本地模型客户端（见 {@code LocalModelConnectionService}），
- * 由模型侧的 {@code vision.SvsLocalModelHandler} 调用 localemp.py 完成变声，再把结果音频回传。
- * 本类不再直接访问 localemp（真正的 localemp HTTP 调用已抽到 {@code vision.SvsApi}），
- * 也不持有资源锁。
+ * 输入按项目通用的“链接或文件 id”参数接收：外部 http(s) 链接直接交给本地模型客户端下载；
+ * 对象存储 id / 项目媒体链接登记成附件，由本地模型客户端按需拉取字节并转成 localemp 能访问的地址。
+ * 请求通过 {@link LocalModel} 的本地模型通道交给已接入的 {@code model_type=svs} 本地模型客户端
+ * （见 {@code LocalModelConnectionService}），由模型侧的 {@code vision.SvsLocalModelHandler}
+ * 调用 localemp.py 完成变声，再把结果音频回传。本类不直接访问 localemp，也不持有资源锁。
  * </p>
  * <p>
  * <b>无默认音色、无请求状态</b>：每次调用都由模型显式传入角色名，按
@@ -42,7 +50,7 @@ import com.khjxiaogu.aiwuxia.voice.LocalSVSUsage;
  * 配置文件每次调用时重新读取，修改后无需重启。工具 {@value #TOOL_LIST_VOICES} 可列出全部可用角色。
  * </p>
  * <p>
- * {@code svs_convert} 参数：{@code audio_url}、{@code voice}、{@code pitch}（-24~24）、
+ * {@code svs_convert} 参数：{@code audio}（链接或对象存储 id）、{@code voice}、{@code pitch}（-24~24）、
  * {@code filter_radius}（0~7）、{@code protect}（0~1）、{@code do_split}（默认 true）。
  * 固定使用临时文件，不提供文件名参数。工具声明为异步，MCP 层会立即返回 {@code task_id}，
  * 再用通用 {@code mcp_task_result} 轮询获取音频。
@@ -103,11 +111,10 @@ public class SvsMcp implements ToolProvider {
 
 	private ToolData createConvertTool() {
 		return new ToolData.Builder(TOOL_CONVERT,
-				"通过已接入的本地 SVS 模型（LocalModel）把任意音频链接转换为指定角色音色的歌声。"
-						+ "与音频平台无关：audio_url 传 http/https 音频地址，voice 传 " + TOOL_LIST_VOICES
-						+ " 中的角色名；结果音频作为附件返回。")
-				.putParam("audio_url", "要转换的音频链接，必须是 http/https，支持任意音频平台。", "音频链接")
-				.putParam("voice", "角色名，必须是 " + TOOL_LIST_VOICES + " 中的一项；由配置映射到音频 ID。", "角色名")
+				"通过本地 SVS 模型把音频转换为指定角色音色。audio 传音频链接或文件id，voice 传可用角色名；"
+						+ "结果音频作为附件返回。")
+				.putDeferredUrlParam("audio", "要转换的音频", "音频")
+				.putParam("voice", "角色名，必须是可用角色之一（可用 " + TOOL_LIST_VOICES + " 查询）。", "角色名")
 				.putParam("pitch", "变调半音，-24~24，默认 0。正数升高、负数降低。", "变调")
 				.putParam("filter_radius", "中值滤波半径，0~7，默认 0；0~2 不滤波，3~7 启用滤波。", "滤波半径")
 				.putParam("protect", "防撕裂保护，0~1，默认 0；0.33 为常用折中值，>=0.5 相当于关闭保护。", "保护强度")
@@ -116,10 +123,10 @@ public class SvsMcp implements ToolProvider {
 				.tool((data, output, manager) -> {
 					try {
 						JsonObject jo = JsonParser.parseString(data).getAsJsonObject();
-						String audioUrl = JsonConfig.getNonBlankString(jo, "audio_url", "");
-						if (!isHttpUrl(audioUrl)) {
+						String audio = JsonConfig.getNonBlankString(jo, "audio", "");
+						if (audio.isEmpty()) {
 							return CompletableFuture.completedFuture(
-									ToolResult.text("参数错误：audio_url 必须是 http/https 音频链接。"));
+									ToolResult.text("参数错误：缺少音频 audio。"));
 						}
 						String role = JsonConfig.getNonBlankString(jo, "voice", "");
 						if (role.isEmpty()) {
@@ -139,9 +146,23 @@ public class SvsMcp implements ToolProvider {
 						boolean doSplit = JsonConfig.getBool(jo, "do_split", DEFAULT_DO_SPLIT);
 						if (!LocalModel.hasOnlineService(ModelType.SVS)) {
 							return CompletableFuture.completedFuture(ToolResult.failure(
-									"本地模型服务未连接：请先启动并连接 LocalModelConnectionService（svs 模型）。"));
+									LocalModelServiceMessages.SVS_UNAVAILABLE));
 						}
-						return convert(audioUrl, audioId, pitch, filterRadius, protect, doSplit, output);
+						String reqid = UUID.randomUUID().toString();
+						AttachmentRef audioRef;
+						try {
+							audioRef = LocalModelReferences.register(tos, reqid, null, audio,
+									AttachmentRef.KIND_AUDIO, "", null,
+									output == null ? null : output::addUsage);
+						} catch (Throwable ex) {
+							return CompletableFuture.completedFuture(ToolResult.failure(
+									"SVS 生成失败：音频引用处理失败：" + rootMessage(ex)));
+						}
+						if (audioRef == null) {
+							return CompletableFuture.completedFuture(
+									ToolResult.failure("参数错误：音频不存在或已清理。"));
+						}
+						return convert(audioRef, audioId, reqid, pitch, filterRadius, protect, doSplit, output);
 					} catch (IllegalArgumentException ex) {
 						return CompletableFuture.completedFuture(ToolResult.text("参数错误：" + ex.getMessage()));
 					} catch (Throwable ex) {
@@ -179,8 +200,8 @@ public class SvsMcp implements ToolProvider {
 	}
 
 	/** 通过本地模型通道转换音频，并把结果音频上传到对象存储。 */
-	private ToolJob<ToolResult> convert(String audioUrl, String audioId, int pitch,
-			int filterRadius, double protect, boolean doSplit, AIOutput output) {
+	private ToolJob<ToolResult> convert(AttachmentRef audioRef, String audioId, String reqid,
+			int pitch, int filterRadius, double protect, boolean doSplit, AIOutput output) {
 		SvsOptions options;
 		try {
 			options = SvsOptions.builder()
@@ -196,38 +217,51 @@ public class SvsMcp implements ToolProvider {
 		} catch (IllegalArgumentException ex) {
 			return ToolJob.completed(ToolResult.text("参数错误：" + ex.getMessage()));
 		}
-		// 不传 name：本地服务必须使用临时文件
-		String reqid = UUID.randomUUID().toString();
+		// 参数对象里只放附件 id；字节由本地模型客户端按需拉取，外部链接则直接交给它下载
+		SvsParams params = new SvsParams(audioRef.id, null, options);
+		LocalModelCall<SvsParams> call = LocalModelCall.svs(reqid, params,
+				Collections.singletonList(audioRef));
 		// 交给本地模型的任务，用 ToolJob 接收 queued/running 与 ETA，MCP 查询时即可返回预计剩余时间
-		return ToolJob.supplyFuture(job -> LocalModel.requireSvs(reqid, audioUrl, null, options, job)
+		return ToolJob.supplyFuture(job -> LocalModel.lhs
+				.send(null, call, LocalModelHandshaker.DEFAULT_REQUEST_TIMEOUT_MS, job)
 				.thenApply(result -> uploadResult(result, doSplit, output))
 				.exceptionally(ex -> ToolResult.failure("SVS 生成失败：" + rootMessage(ex))));
 	}
 
 	/** 上传结果音频并构造附件结果。 */
 	private ToolResult uploadResult(ModelGenerationResult result, boolean doSplit, AIOutput output) {
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+		if (result == null || !result.hasData()) {
 			return ToolResult.failure("SVS 生成失败：本地模型没有返回音频数据。");
 		}
-		if (output != null) {
-			output.addUsage(new LocalSVSUsage(result.bodyData.length, doSplit));
-		}
 		String audioId;
-		try {
-			audioId = tos == null ? FileUtil.toDataUrl(result.bodyData)
-					: tos.uploadIfNotExists(result.bodyData, output == null ? null : output::addUsage);
-		} catch (IOException ex) {
-			ex.printStackTrace();
-			return ToolResult.failure("SVS 生成失败：音频保存失败，" + rootMessage(ex));
+		if (result.isUrlBacked()) {
+			// 本地模型把音频放进了对象存储：直接用它的 48 位 id，音频不再落到服务器存储
+			audioId = result.fileId;
+			if (output != null && result.size > 0L) {
+				output.addUsage(new LocalSVSUsage((int) Math.min(Integer.MAX_VALUE, result.size), doSplit));
+			}
+		} else {
+			byte[] data = result.data();
+			if (data == null || data.length == 0) {
+				return ToolResult.failure("SVS 生成失败：本地模型没有返回音频数据。");
+			}
+			if (output != null) {
+				output.addUsage(new LocalSVSUsage(data.length, doSplit));
+			}
+			try {
+				audioId = tos == null ? FileUtil.toDataUrl(data)
+						: tos.uploadIfNotExists(data, output == null ? null : output::addUsage);
+			} catch (IOException ex) {
+				ex.printStackTrace();
+				return ToolResult.failure("SVS 生成失败：音频保存失败，" + rootMessage(ex));
+			}
+		}
+		if (audioId == null || audioId.isEmpty()) {
+			return ToolResult.failure("SVS 生成失败：对象存储没有返回音频 id。");
 		}
 		String displayName = "SVS 歌声";
-		return ToolResult.of("SVS 生成成功，音频id为：" + audioId + "。",
+		return ToolResult.of("SVS 生成成功，音频id为：" + ObjectId.shortId(audioId) + "。",
 				new AudioContent(audioId, displayName));
-	}
-
-	private static boolean isHttpUrl(String value) {
-		return value != null && (value.regionMatches(true, 0, "http://", 0, 7)
-				|| value.regionMatches(true, 0, "https://", 0, 8));
 	}
 
 	private static int intField(JsonObject json, String key, int fallback, int min, int max) {

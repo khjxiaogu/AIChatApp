@@ -24,6 +24,7 @@ import com.khjxiaogu.aiwuxia.llm.ModelBudget;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.state.Role;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 
@@ -147,7 +148,7 @@ public class FetchMcp {
 			else if (isImageType(mimeType)) {
 				byte[] imageData = FileUtil.readAll(connection.getInputStream());
 
-				return "图片id："+tos.uploadIfNotExists(imageData, output == null ? null : output::addUsage);
+				return "图片id："+ObjectId.shortId(tos.uploadIfNotExists(imageData, output == null ? null : output::addUsage));
 			}
 			// 其他不支持的类型，不下载正文
 			else {

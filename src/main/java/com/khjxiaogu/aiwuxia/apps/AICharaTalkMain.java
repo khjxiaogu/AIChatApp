@@ -28,6 +28,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.UUID;
@@ -54,7 +55,6 @@ import com.khjxiaogu.aiwuxia.state.session.AISession;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
 import com.khjxiaogu.aiwuxia.state.status.AttributeValidator;
 import com.khjxiaogu.aiwuxia.subagent.HistoryCompacter;
-import com.khjxiaogu.aiwuxia.utils.HistoryCompactor;
 import com.khjxiaogu.aiwuxia.utils.SequentialStateExecutor;
 import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
 import com.khjxiaogu.aiwuxia.voice.VoiceTagger;
@@ -219,12 +219,8 @@ public class AICharaTalkMain extends AIApplication {
 		// b.object().add("role", "system").add("content", "目前对话轮次："+row).end();
 		HistoryHolder history = state.getHistory();
 		if (history != null && !history.isEmpty()) {
-			HistoryCompactor.compact(history, 150000, 20000, t->getRoleName(state,t)+"：", s->{
-				compactor.compactHistory(state ,state.getHistoryState(), s,charaset,state::addUsage);
-				String summary=compactor.constructHistory(state.getHistoryState());
-				state.setLastSummary(summary);
-				state.setDialogRows((int) (history.getContextLimit()-5));
-			});
+			// 本轮请求只用“完整历史 + 上一版摘要”构建：压缩不再在这里同步等摘要模型，
+			// 而是在请求构建完之后触发后台压缩（见下面 triggerHistoryCompaction），轮末统一提交
 			String lastSummary=state.getLastSummary();
 			if(lastSummary!=null) {
 				b.addHistoryItem(Role.SYSTEM, lastSummary);
@@ -236,7 +232,12 @@ public class AICharaTalkMain extends AIApplication {
 			}
 		}
 		b.prefix("==对话==");
-		return b.build();
+		AIRequest request=b.build();
+		// 请求已构建、尚未发出：触发后台历史压缩（与主请求并行），压缩结果下一轮生效
+		Map<String,String> workState=new LinkedHashMap<>(state.getHistoryState());
+		triggerHistoryCompaction(state, history, 150000, 20000, t->getRoleName(state,t)+"：",
+				compacterSummaryTask(compactor, state, workState, charaset, history, ""));
+		return request;
 
 	}
 
@@ -441,11 +442,16 @@ public class AICharaTalkMain extends AIApplication {
 				logger.info("正在生成语音："+ftext);
 				File aud=new File(basePath,"voice");
 				aud.mkdirs();
-				CompletableFuture<ModelGenerationResult> data=VoiceModelHandler.getAudioData(state.getExtraData().voiceModel,getRoleName(state, Role.ASSISTANT),state.user, ftext, faudioId, state::addUsage);
+				// 分说话人的语音模型选择：该角色的单独选择优先，否则用会话默认模型
+				CompletableFuture<ModelGenerationResult> data=VoiceModelHandler.getAudioData(state.getVoiceModelHint(getRoleName(state, Role.ASSISTANT)),getRoleName(state, Role.ASSISTANT),state.user, ftext, faudioId, state::addUsage);
 				
 				ModelGenerationResult rslt=data.get();
+				byte[] audio = rslt == null ? null : rslt.data();
+				if (audio == null || audio.length == 0) {
+					return false;
+				}
 				try(FileOutputStream fos=new FileOutputStream(new File(aud,faudioId+".mp3"))){
-					fos.write(rslt.bodyData);
+					fos.write(audio);
 				};
 				return true;
 			} catch (Exception e) {

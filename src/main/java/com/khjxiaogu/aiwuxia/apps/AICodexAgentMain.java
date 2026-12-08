@@ -26,6 +26,8 @@ package com.khjxiaogu.aiwuxia.apps;
 import java.io.File;
 import java.io.IOException;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import com.google.gson.JsonObject;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
@@ -42,7 +44,6 @@ import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.session.AISession;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
-import com.khjxiaogu.aiwuxia.utils.HistoryCompactor;
 import com.khjxiaogu.aiwuxia.utils.MessageReader;
 
 /**
@@ -138,24 +139,7 @@ public class AICodexAgentMain extends AIApplication {
         builder.addHistoryItem(Role.SYSTEM, system);
         HistoryHolder history = state.getHistory();
         if (history != null && !history.isEmpty()) {
-            HistoryCompactor.compact(history, 90000, 20000,
-                    role -> role == Role.USER ? "用户：" : "助手：",
-                    removed -> {
-                        // Codex 自己保存了完整线程；这里用模型把被移除的历史压成真正的摘要，
-                        // 并保留上一版摘要，避免每次压缩都丢掉更早的信息。
-                        String text = removed == null ? "" : removed.trim();
-                        if (text.length() > 6000) {
-                            text = text.substring(text.length() - 6000);
-                        }
-                        try {
-                            state.setLastSummary(makeSummaryrequest(state, text));
-                        } catch (Throwable t) {
-                            t.printStackTrace();
-                            String previous = state.getLastSummary();
-                            state.setLastSummary((previous == null || previous.isEmpty() ? "" : previous + "\n")
-                                    + text);
-                        }
-                    });
+            // 本轮请求只用“完整历史 + 上一版摘要”构建：压缩改到请求构建完之后触发，不再阻塞本轮
             String lastSummary = state.getLastSummary();
             if (lastSummary != null && !lastSummary.isEmpty()) {
                 builder.addHistoryItem(Role.SYSTEM, "（较早对话摘要，仅供参考）\n" + lastSummary);
@@ -165,21 +149,59 @@ public class AICodexAgentMain extends AIApplication {
                 builder.addHistoryItem(iterator.next());
             }
         }
-        return builder.build();
+        AIRequest request = builder.build();
+        // 请求已构建、尚未发出：触发后台历史压缩（与主请求并行），压缩结果下一轮生效
+        Map<String, String> workState = new LinkedHashMap<>(state.getHistoryState());
+        triggerHistoryCompaction(state, history, 90000, 20000,
+                role -> role == Role.USER ? "用户：" : "助手：",
+                dialog -> {
+                    // Codex 自己保存了完整线程；这里用模型把被移除的历史压成真正的摘要，
+                    // 并保留上一版摘要，避免每次压缩都丢掉更早的信息。
+                    String text = dialog == null ? "" : dialog.trim();
+                    if (text.length() > 6000) {
+                        text = text.substring(text.length() - 6000);
+                    }
+                    String summary;
+                    try {
+                        // 后台只用触发时拍下的“上一版摘要”，不读会被本轮请求改写的会话状态
+                        summary = makeSummaryrequest(state, workState.get("lastSummary"), text);
+                    } catch (Throwable t) {
+                        // 摘要模型失败时降级：把这批对话原文续在上一版摘要后面（与旧行为一致）
+                        t.printStackTrace();
+                        String previous = workState.get("lastSummary");
+                        summary = (previous == null || previous.isEmpty() ? "" : previous + "\n") + text;
+                    }
+                    final String result = summary;
+                    return () -> state.setLastSummary(result);
+                });
+        return request;
     }
 
     /**
      * 用模型压缩被移除的历史；保留上一版摘要作为前情，避免旧信息被覆盖。
      */
     public String makeSummaryrequest(AISession state, String summary) throws IOException {
+        return makeSummaryrequest(state, state.getLastSummary(), summary);
+    }
+
+    /**
+     * 用模型压缩被移除的历史。
+     *
+     * @param previousSummary 上一版摘要（压缩事务在后台使用的是触发时拍下的副本），可为 null
+     * @param summary         本次待压缩的对话块
+     * @return 新的摘要正文（可能为空串）
+     */
+    public String makeSummaryrequest(AISession state, String previousSummary, String summary) throws IOException {
+        // 摘要请求与主请求并行：不共用会话的可变工具管理器，摘要只要正文
         Builder builder = AIRequest.builder(state).taskType(TaskType.CODE)
-                .strength(ReasoningStrength.MEDIUM).temperature(0.3f).maxTokens(2048);
+                .strength(ReasoningStrength.MEDIUM).temperature(0.3f).maxTokens(2048)
+                .toolCallManager(null);
         builder.addHistoryItem(Role.SYSTEM,
                 "你是对话历史压缩器。把给定的对话块压缩成中文摘要，保留：用户需求、已完成的工作、"
                         + "验证结果、未完成事项和下一步；不要写工具名、线程 id、路径、审批/沙箱等内部细节。"
                         + "只输出摘要正文，控制在 800 字以内。");
         StringBuilder user = new StringBuilder();
-        String previous = state.getLastSummary();
+        String previous = previousSummary;
         if (previous != null && !previous.trim().isEmpty()) {
             user.append("=== 前情提要 ===\n").append(previous.trim()).append("\n\n");
         }

@@ -101,6 +101,17 @@ WebSocketAISession.onOpen → prepareScene(state) → 下发 status 帧
 回调都提交到它上面串行执行。这意味着同一会话内不必加锁，但也**不要在里面长时间阻塞**，
 否则该会话所有操作都会卡住（LLM 调用本身是流式的，会把线程占住，属预期行为）。
 
+**加载与卸载**：`AIChatService` 把会话缓存在 `uidsockets` 里，连接断开后不立即卸载：
+
+1. 引用（连接、正在生成、后台任务）归零时，`markRelease` 排一个 10 秒计时器
+   （`-DsessionReleaseDelayMs` 可调，0 表示立即卸载）；同一会话只保留一个计时器。
+2. 计时期间引用恢复（刷新/重连）会取消计时器，继续复用同一个会话对象。
+3. 计时到点再复核引用（`ChatIdentity.hasActiveReferences` / `claimRelease`），仍为 0 才 `close()`
+   并从 `uidsockets` 移除。
+
+应用层可以监听 `SessionLifecycleListener.onSessionClosed` 释放自己按会话/用户缓存的资源：
+例如 `AIWorldMain` 的 `WorldAppRuntime` 按 uid 计引用，最后一个会话卸载时一起卸载世界运行时。
+
 ---
 
 ## 4. 消息处理链（handlers）
@@ -298,26 +309,38 @@ reasoner.join();   // 正文处理完再 join，异常会在这里抛出
 
 ## 7. 历史压缩与"长期记忆"
 
-上下文超限时把早期对话压成摘要，两件东西配合：
+上下文超限时把早期对话压成摘要（事务式：摘要与主请求并行，轮末统一提交、下一轮生效）：
 
 ```java
-HistoryCompactor.compact(history, limit, min,           // 触发阈值 / 保留下限
-    role -> role == Role.USER ? "【你】：" : "",          // 压缩文本的行前缀
-    summary -> {                                        // 超出 limit 时的回调
-        state.setLastSummary(compactor.compactHistory(state, state.getHistoryState(),
-                summary, state.getExtra().get("charaset"), state::addUsage));
-        state.setDialogRows((int) (history.getContextLimit() - 5));
+// 请求已经构建完、尚未发出时触发：选块同步完成，摘要模型在后台跑
+Map<String, String> workState = new LinkedHashMap<>(state.getHistoryState());
+triggerHistoryCompaction(state, history, limit, min,   // 触发阈值 / 保留下限
+    role -> role == Role.USER ? "【你】：" : "",         // 压缩文本的行前缀
+    dialog -> {                                        // 后台摘要任务（只读工作副本）
+        compacter.compactHistory(state, workState, dialog,
+                state.getExtra().get("charaset"), state::addUsage);
+        return () -> {                                 // 轮末提交动作：把摘要写回会话
+            compacter.applySummaryState(state.getHistoryState(), workState);
+            state.setLastSummary(compacter.constructHistory(state.getHistoryState()));
+            state.setDialogRows((int) (history.getContextLimit() - 5));
+        };
     });
 String lastSummary = state.getLastSummary();           // 每轮都作为 SYSTEM 消息塞进请求
 ```
 
 | 类型 | 作用 |
 |---|---|
-| `utils.HistoryCompactor` | **静态工具**：判断/触发压缩、遍历有效上下文（`history.validContextIterator()`） |
-| `subagent.HistoryCompacter` | **有状态摘要器**：`new HistoryCompacter(摘要系统提示, 版本号)`，把对话块压成摘要文本，结果存在 `state.getHistoryState()` 里 |
+| `utils.HistoryCompactor` | **静态工具**：`prepare(...)` 同步选块 + 后台摘要并返回事务；`compact(...)` 是同步入口（管理指令用）；遍历有效上下文用 `history.validContextIterator()` |
+| `utils.HistoryCompaction` | **压缩事务**：会话在轮末（`handleSpeech` 的 finally）统一提交；摘要失败/超时整份作废，历史零改动 |
+| `subagent.HistoryCompacter` | **有状态摘要器**：`new HistoryCompacter(摘要系统提示, 版本号)`，把对话块压成摘要文本，结果存在 `state.getHistoryState()` 里；`applySummaryState(target, work)` 把后台工作副本合并回会话 |
 
 `state.getHistoryState()` 是随存档持久化的 `Map<String,String>`，可以放自己的分级记忆
 （各 app 用它存"前情提要""角色记忆"等分节文本）。
+
+压缩触发时框架会在本轮回复的**显示内容**开头放一个 `compact` 内容段（`state.history.message.CompactContent`）：
+它**不进入模型上下文**，`toText()` 为空，因此只渲染文本的前端看不到它；想展示的前端按 `type == "compact"`
+读 `text` 自行渲染（目前 `painter.html`、`custom.html` 会显示“已压缩历史记录”）。世界演出的导演/演员上下文
+（`WorldActorContext`）不经过这里，不会带标记。
 
 ---
 
@@ -434,7 +457,7 @@ MultimediaApi api = SDXLAgentMcp.createMultimediaApi(path, tos, lora, charas, fa
 
 MultimediaRequest request = MultimediaRequest.builder("一个女孩在樱花树下")
         .attachments(referenceImages)      // 可选，ImageContent/VideoContent/AudioContent
-        .option("duration", "8")           // 可选，实现相关参数（语音用 role）
+        .option("duration", "8")           // 可选，实现相关参数（语音用 role / context / guidance）
         .storage(tos)                      // 可选，用于解析/上传附件
         .build();
 
@@ -566,14 +589,15 @@ java -Ddeepseektoken=你的key -Dfile.encoding=UTF-8 `
 
 ### 10.3 SVS（歌声转换）
 
-`com.khjxiaogu.aiwuxia.mcp.SvsMcp` 是唯一的 SVS 工具层：输入任意 http/https 音频链接，
-通过 `LocalModel.requireSvs` 把请求交给已接入的 `svs` 本地模型通道，结果音频上传对象存储后作为附件返回。
+`com.khjxiaogu.aiwuxia.mcp.SvsMcp` 是唯一的 SVS 工具层：输入按项目通用的“链接或文件 id”参数
+（`audio`，通过 `putDeferredUrlParam` 声明），登记成 `LocalModelReferences` 附件后，通过
+`LocalModelCall.svs`（带附件）交给已接入的 `svs` 本地模型通道，结果音频上传对象存储后作为附件返回。
 聊天进程**不直接访问 localemp.py**，也不持有资源锁。
 
 SvsMcp 不设置默认音色、每次请求无状态：`voice` 传角色名，按
 `config/svs-voices.json`（`{"角色名":"音频id"}`）解析出实际模型名；配置文件每次调用重新读取。
 工具 `list_svs_voices` 列出可用角色（刻意避开 `list_voice_speakers` / `list_characters`）。
-`svs_convert` 参数：`audio_url`、`voice`、`pitch`（-24~24）、
+`svs_convert` 参数：`audio`（http/https 链接、项目媒体链接或对象存储 id）、`voice`、`pitch`（-24~24）、
 `filter_radius`（0~7）、`protect`（0~1）、`do_split`（默认 true）。
 `do_split=false` 时不做伴奏分离、不混伴奏；固定使用临时文件，不提供文件名参数。
 每次成功生成按输出体积计费：`LocalSVSUsage` 每 0.6 MiB 计 5000 token；
@@ -588,7 +612,10 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
   `StageFrame`；旧版会把 `stream` 当未知参数忽略并返回一次性纯文本，按响应的 `Content-Type`
   自动退化到原读取路径；
 - `com.khjxiaogu.aiwuxia.vision.SvsLocalModelHandler`：注册到统一管理器的 `svs` 处理器，
-  负责资源锁与进度上报，内部调用 `SvsApi`（处理器需与服务器在同一 JVM）。每条 stage 帧都用
+  负责资源锁与进度上报，内部调用 `SvsApi`（处理器需与服务器在同一 JVM）。不论音源是外部
+  HTTP 链接还是对象 id / data URL，都会先由客户端下载到本地、写入 `save/tts-cache`，并通过
+  同进程 `VoiceModelLocalServer` 的 `/aichat/tts/cache?file=...` 公开给 localemp，处理结束
+  立即删除；下载发生在进入执行队列之前，不会占用资源锁。每条 stage 帧都用
   `eta_total_seconds` 作为进度协议的 `eta` 重新上报，文案分别为“下载音频 x%”“伴奏分离
   （音频 x 秒）”“人声合成（音频 x 秒）”，因此计划耗时可以在任务中途修正；首个阶段帧到达
   前的初始估计取 `-DsvsEtaMs`（默认 60000 毫秒）。
@@ -628,12 +655,12 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
 | 层 | 类 | 职责 |
 |---|---|---|
 | 传输 | `modelproxy.transport.LocalModelTransport`（SPI）、`WebSocketLocalModelTransport`、`LocalModelTransportFactory` | 只管连接与文本收发。新增协议（TCP 自定义帧、stdio、IPC…）实现接口 + 工厂即可，业务层零改动 |
-| 协议 | `modelproxy.protocol.LocalModelProtocol` | 请求 / 响应 / 进度 / 能力集合报文的字段与编解码，服务端与连接器共用 |
+| 协议 | `modelproxy.protocol.LocalModelProtocol` | 请求 / 响应 / 进度 / 能力集合 / 取消任务报文的字段与编解码，服务端与连接器共用 |
 | 会话 | `modelproxy.LocalModelClient` | 一条连接 + “模型类型 → 处理器”表：按请求的 `type` 分发、进度心跳、重连、按类型健康检查 |
 | 模型调用 | `vision.SvsApi` / `SvsLocalModelHandler`、`vision.SDXLApi` / `SDXLLocalModelHandler` / `QwenLocalModelHandler` / `H3LocalModelHandler`、`voice.AudioLocalModelHandler` | 只把请求翻译成 SD WebUI / localemp / ComfyUI / TTS 调用；`SDXLApi` 负责 SDXL 的路径、采样器、分区参数与结果还原，`SvsApi` 负责 localemp 的请求拼装与回调等待，服务器只下发 `action` + 语义参数 |
 | 请求对象 | `modelproxy.api.LocalModelCall` + `LocalModelCodec` | 统一信封：`type` + `reqid` + 各 API 独立参数对象（`SdxlParams` / `AudioParams` / `SvsParams` / `QwenParams` / `H3Params`，彼此无继承）+ `attachments[]`；服务端只构造对象，客户端只解析对象 |
-| 附件 | `LocalModelAttachments` / `AttachmentFetcher` | 附件只登记字节来源、按 `reqid` 作用域保存；客户端在**同一条 WebSocket** 上发 `{"type":"attachment.get",...}`，服务器按 `LMA1` 二进制分块回传；请求结束自动释放，不走 HTTP、不内联 Base64。服务端知道内容哈希时会在附件里带上内容键（`key`，即对象存储 id），供部署侧直接命中磁盘缓存 |
-| 部署侧缓存 | `modelproxy.cache.LocalModelFileCache` / `vision.ComfyUploadSupport` | 连接器把成功结果按内容键落盘；拉取输入附件前先查缓存。输出与输入共用 `save/localmodel_cache`，服务端对象 id 与缓存键是同一套 72 位哈希，所以“用上次生成的图继续图生图/反推”不需要再传一遍文件。上传 ComfyUI 前再查一次上传记录，同内容只上传一次 |
+| 附件 | `LocalModelAttachments` / `AttachmentFetcher` | 附件只登记字节来源、按 `reqid` 作用域保存；客户端在**同一条 WebSocket** 上发 `{"type":"attachment.get",...}`，服务器按 `LMA1` 二进制分块回传；请求结束自动释放，不走 HTTP、不内联 Base64。服务端知道内容哈希时会在附件里带上内容键（`key`，即对象存储 id），供部署侧直接命中磁盘缓存。任务从下发到结束期间附件被固定（pin），**只要任务还在排队/执行就不会因 TTL 过期**；结束后随请求释放，未释放的按兜底 TTL（默认 2 小时，`-DlocalModelAttachmentTtlMinutes` 可调）清理 |
+| 部署侧缓存 | `modelproxy.cache.LocalModelFileCache` / `vision.ComfyUploadSupport` | 连接器把成功结果按内容键落盘；拉取输入附件前先查缓存。输出与输入共用 `save/localmodel_cache`，服务端对象 id 与缓存键（内容哈希）是同一份内容，所以“用上次生成的图继续图生图/反推”不需要再传一遍文件。上传 ComfyUI 前再查一次上传记录，同内容只上传一次 |
 
 - 各处理器由 `LocalModelConnectionService.createHandlers()` 统一注册，不再各自建连接；
   `audio` 始终注册：优先把朗读请求转发给主动接入本机的 TTS 客户端（例如 GPT-SoVITS 的
@@ -667,9 +694,11 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
   不再内联 Base64）；上传 ComfyUI 前再按“地址 + 子目录 + 内容键”查已上传记录
   （`vision.ComfyUploadSupport`），ComfyUI input 目录里已有同一文件时直接复用、不再上传。
   附件缓存与上传缓存命中/未命中都会打印 `[LocalModelCache]` / `[ComfyUpload]` 日志。
-- 进度协商：处理器用 `ProgressReporter` 上报状态，语义固定——`queued` = 正在等待本地资源锁
-  （排队），`running` = 请求已经正式下发给对应的本地软件（SD WebUI / localemp / ComfyUI / TTS，
-  执行中），另有可选的进度比例和预计总耗时 `eta`。连接器在状态/进度**变化时立即上报**；
+- 进度协商：处理器用 `ProgressReporter` 上报状态，语义固定——`queued` = 正在排队（等待同一处理器的
+  执行队列/退避，或等待本地模型资源锁；可带 `queue_eta` 排队预计时长与本任务 `eta`），
+  `running` = 请求已经正式下发给对应的本地软件
+  （SD WebUI / localemp / ComfyUI / TTS，执行中），另有可选的进度比例和预计总耗时 `eta`。
+  连接器在状态/进度**变化时立即上报**；
   与上次成功上报完全相同（状态、进度、ETA、说明都没变）的更新会被丢弃，避免重复报文。
   ETA 由各处理器按请求的 API/动作解析（`LocalModelEta`）：先查 `-D<模型><动作>EtaMs`（例如
   `-DsdxlImg2imgEtaMs`），再回落到原来的 ETA 属性（如 `sdxlEtaMs`、`h3FrameEtaMs`），最后用内置默认值。
@@ -680,6 +709,25 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
   空闲超过一个心跳间隔（`-DlocalModelProgressIntervalMs`，默认 20 秒）时连接器会补一条心跳，防止服务端判超时；
   服务端收到 `progress` 报文后把该任务超时延长到现在 + 3 分钟（`-DlocalModelProgressTimeoutMs`），
   `registerTask` 注册的外部任务同样适用；
+- **任务取消**：连接器在能力标记里额外声明 `cancel`（`LocalModelProtocol.FLAG_CANCEL`，和
+  `chunked` 一样随握手 URL / `capabilities` 报文下发）。服务器用
+  `LocalModel.cancelTask(reqid)`（或按工具 job 的 `LocalModel.cancelTask(sink, reason)`）下发
+  `{"type":"cancel","reqid":...}`，连接器**按任务实际实现**决定能否取消并回 `cancel.result`：
+  排队/还没开始调用本地模型的任务固定 `refund=1`（全额），已执行的任务交给处理器新增的
+  `RequestHandler.cancel(...)` 钩子判断；`success=false` 时任务继续执行、不退款。
+  取消成功后等待方以 `LocalModelCancelledException` 结束，`LocalModelClient` 不再回传结果、
+  调用记录记为 `cancelled`。MCP 工具调用按 `refund` 比例调
+  `McpAccessTokenStore.refundPartial(...)`：已消费的预扣配额仍然扣除，未消费部分退回；
+  对外工具是 `mcp_task_cancel`（传 `task_id`，免费、按令牌用户校验任务归属）；
+- **停止生成时取消运行中的工具**：用户停止生成（`AIOutput#interrupt`）会触发工具调用上下文
+  注册的中断回调：正在执行的 `ToolJob` 逐个交给 `LocalModel.cancelTask(job, ...)` 尽力中止
+  本地模型请求，工具调用管理器同时取消全部运行中的后台任务；无法取消的任务仍按原逻辑等它跑完，
+  未启动的工具调用结果统一写成“用户已停止生成。”；
+- **调用记录（两段式写库）**：`LocalModelClient` 在任务开始时同步插入一条 `running` 记录
+  （`LocalModelServiceStore.start`，返回行主键），结束时用同一个主键异步更新为最终状态
+  （`ok` / `external` / `error` / `cancelled`）。进程在任务中途崩溃/被杀时，记录停留在 `running`；
+  下次打开 `save/localmodel.db` 时统一标记为 `interrupted` 并补上结束时间与说明，管理页显示
+  “已中断”。请求级拒绝（管理页禁用、没有处理器）仍直接写一条完整记录；
 - 能力集合：连接 URL 的 `model_type` 是初始值，运行期 `LocalModelClient.setModelTypes(...)`（或
   `LocalModelConnectionService.setModelTypes(...)`）发送
   `{"type":"capabilities","model_types":[...]}`，服务器更新连接池并回执；
@@ -687,7 +735,59 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
   恢复后自动重新加入；
 - 资源锁只在**模型服务**一侧（`LocalModelConnectionService` 持有的 `ResourceLock`），聊天进程的
   MCP 不再加锁。H3 处理器 `H3LocalModelHandler` 的 int8 / NVFP4 两个档位都固定占用 14 份
-  （资源锁默认总容量 14 份，等于独占）。
+  （资源锁默认总容量 14 份，等于独占）。资源锁按**任务到达时间**先来先得：队头到达最早，
+  到达时间相同按申请先后；
+- **插空执行（队头预留）**：队头任务资源不够、正等其它任务释放时，后面的任务可以使用
+  「队头就位那一刻的空闲份数」插空执行（非独占申请，按到达时间先后）；队头等待释放的
+  预定部分不允许插空，它释放出来的资源只留给队头。预定部分**全部释放**（含冷却）后禁止新的
+  插空，已经在跑的插空任务继续跑完，队头需要的份数凑齐后执行——需要全部资源的任务（如 H3）
+  即“所有资源释放后才执行”。这样既能让小任务填补大任务等待期间的空隙，又不会把大任务饿死
+  （原 `TaskPriority` / `-DlocalModelMaxOvertakes` 已删除）；
+- **释放冷却（不做全局串行）**：`ResourceLock` 在任务结束时不会立刻归还资源，而是再额外占用
+  `-DlocalModelResourceCooldownMs`（默认 1000 毫秒，0 表示立即归还）后才加回可用量；归还动作
+  在后台定时器上执行，不阻塞调用线程。同一个资源上前后两个任务因此至少间隔 1 秒，不同资源的任务
+  仍可并行；不是所有服务串行；
+- **服务端连接下发与负载均衡**：服务器不再把连接“取出后独占到一个任务结束”。
+  `LocalModelChannelBalancer` 统一管理用户池与共享池：每次下发选择“已下发但尚未完成”任务最少的
+  连接（待定量相同按最久未使用轮转），下发后连接仍可继续接收其它任务；任务结束只把该连接的待定
+  计数减一。因此任务会尽快送达客户端，由客户端的 `BackoffRequestHandler` / `ServiceBackoff`
+  负责调用者公平与到达时间排序；服务端只在池里没有任何在线连接时等待（每 5 秒重试）。
+- **服务执行队列**：每个处理器由 `BackoffRequestHandler` 包一层（`modelproxy.ServiceBackoff`）：
+  同一处理器一次只执行一个任务，同一处理器的两次执行之间至少间隔
+  `-DlocalModelServiceDelayMs`（默认 500 毫秒），并可叠加按服务配置的退避冷却
+  （上次运行耗时 × 系数，默认 0）。
+  **排队按调用者公平 + 到达时间**：每个调用者本轮最多执行一个任务，轮到谁由各自队首任务的
+  到达时间决定（先到达的先执行；到达时间相同按入队先后），同一调用者内部严格按到达顺序。
+  一个人连续提交多个任务不会把其他人的任务全部堵在后面；一个调用者本轮执行过一次后，
+  它剩下的任务“退避”到本轮队尾（其它还没轮到过的调用者先执行），对外仍然只显示“排队中”，
+  不暴露退避状态。
+  调用者标识由服务器下发（`caller` 字段，随机 12 位十六进制，与真实 uid 无关联，真实 uid 与来源
+  不会发给本地模型客户端）。排队期间上报 `queued(queue_eta, eta)`：
+  `queue_eta` = 还要等多久才开始（当前间隔/退避剩余 + 按轮转顺序排在前面任务的预计耗时及间隔累计），
+  `eta` = 本任务预计耗时（处理器 `RequestHandler.estimateEtaMs(call)` 给出）。MCP 的
+  `mcp_task_result` 显示“状态：排队中，排队第 N 位，排队预计：…，任务预计完成：…”。不同服务的任务
+  仍可并行，资源争用由资源锁负责。退避系数按服务用系统属性覆盖：`-DlocalModelBackoff=0.5`（全部服务）或
+  `-DlocalModelBackoffSdxl` / `Qwen` / `H3` / `Svs` / `Audio`（单服务优先）。启动日志会打印
+  实际生效的系数与固定间隔；H3 视频生成 ETA 在理论耗时 × 1.15 之后默认再加 30 秒
+  （`-Dh3EtaExtraMs` 可调，只影响预计时间，不影响计费；Foley/截帧/读时长不加）。
+- **附件先取完再执行**：带附件的任务在 `BackoffRequestHandler` 中先用后台线程通过
+  `AttachmentFetcher` 预取全部附件，附件取完之前不进入执行；预取期间任务仍出现在排队快照里，
+  但按队尾处理，其它已就绪任务可以越过它。附件全部取完（或预取失败）后才获得执行权，
+  避免下载占用执行队列、拖慢整个节点。
+- **异种服务资源冲突按到达时间**：不同模型类型之间没有统一执行队列，由共享 `ResourceLock`
+  仲裁。资源锁的等待者带任务到达时间（处理器通过 `ProgressReporter#arrivalTimeMs()` 传给
+  `ResourceLock.acquire(...)`），只检查到达最早的申请：资源够就授予，不够时后面的任务不能越过它
+  先拿资源；到达时间相同按申请先后。因此多个处理器同时有任务时，先到达的任务先拿资源。
+- **节点级排队上报与丢失判定**：本地模型连接器每 `-DlocalModelQueueReportMs`（默认 5000 毫秒，
+  最小 1000）向服务器发送一次 `queue_state` 报文，内容是**整个节点**的排队顺序（`queued`，
+  不按模型类型分组）与执行中的任务（`running`）。节点队列由连接器合并各服务队列得到：
+  每个服务内部保持公平顺序，不同服务之间按队首任务的到达时间决定先后。
+  服务器按上报顺序给每个排队任务记一个序号（1 起），随进度事件下发给前端
+  （`tool_status` / `task` 帧的 `queue` 字段）并在 MCP 的 `mcp_task_result` 中显示“排队第 N 位”
+  ——**只显示当前任务排第几，不下发队列总长度**；开始执行后序号自动清空。服务器只核对
+  **最近一次上报为 `queued`** 的任务：任务连续两次既不在排队列表也不在执行列表里，就判定该任务
+  在客户端已经丢失，立刻以失败结束（不必等到超时），并尽力向连接器补一条取消；再次出现则清零。
+  请求分块还在传输（尚未入队）的任务不参与核对，避免大报文被误判。
 
 `NapCatAIConnector` 注册的 `sdxl` / `sdxl-nsfw` / `sdxl-agent` / `svs` / `qwen` / `h3video` /
 `h3video-agent` 工具都走
@@ -715,6 +815,14 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
 
 完整帧表见 `save/ai-protocol.js` 文件头注释（`status`/`message`/`content`/`remove`/`batch_messages`/
 `thinking`/`tool_call`/`audio`/`done`/`scene`/`input`/`toolApproval`/`local_request`/`pong`…）。
+`message`/`content`/`batch_messages` 里的 `content` 是结构化内容数组：纯文本是字符串或 `{type:"text",text}`，
+图片/视频带 id 与描述，`{type:"compact",text}` 是历史压缩标记（只在显示内容里、不进入模型上下文，
+纯文本前端拿到空文本，只有自己处理该类型的前端才展示）。
+上行帧同样统一带 `type`：`genVoice{id?,regenerate?}` 可以为历史记录里的任意一条助手消息生成朗读音频
+（省略 `id` 表示最新一条，与旧前端兼容；`regenerate=true` 时该条已有音频也重新合成并覆盖，缺省直接回发
+已有音频）。合成期间服务端下发 `voicePending{id,pending}`，成功后与自动朗读一样下发 `audio{id,audioId}`，
+失败回 `notice`。合成期间会话不会被释放（`canReleaseWhenIdle()`），期间刷新/断线重连会复用同一个会话，
+`audio` 帧补发到新连接；成功后先 `flush()` 把 audioId 写进会话存档，再下发 `audio` 帧。
 前端页面通过 `?chatid=xxx` 打开，WebSocket 地址由 `aiSiteWsBase() + this.url + "/chatsocket?..."` 拼出；
 `aiSiteWsBase()` 使用 `save/site.json` 的 `ws_host`（未配置时与 `host` 相同），网页地址用 `aiSiteHttpBase()`。
 
@@ -731,7 +839,7 @@ localemp.py 的实际 HTTP 调用在模型侧完成，分两层：
 | 撤回/重新生成没反应 | `doRevert` 要求 `getDialogRow() > getMinDialogRow()`；另外 Web 端走的是 WS 帧 `revert`/`regen`，**在输入框里打「撤回」两个字没用** |
 | 流式正文开头总是空一行 | 正常现象，流式实现会先推空段落，读的时候跳过开头空行 |
 | 一句话生成完但前端一直"生成中" | handler 链没有正常结束（抛了未捕获的 `Error`，或阻塞在流读取上） |
-| 上下文越来越长、费用暴涨 | 没做历史压缩；补 `HistoryCompactor.compact(...)`（`write` 与 `sql` 两个内置 app 就没做，长文写作必然撞上限） |
+| 上下文越来越长、费用暴涨 | 没做历史压缩；在请求构建完之后调 `triggerHistoryCompaction(...)`（`write` 与 `sql` 两个内置 app 就没做，长文写作必然撞上限） |
 | 计费为 0 | 忘了 `resp.addUsageListener(state::addUsage)` |
 | 显示名和 `meta.json` 里的 `name` 不一致 | 正常：显示名取 `getName()`，`meta.name` 只用于加载门槛 |
 | 改完文件不生效 | app 实例是全局单例，构造在启动/`reload()` 时完成，**改提示词要重启或触发 reload** |

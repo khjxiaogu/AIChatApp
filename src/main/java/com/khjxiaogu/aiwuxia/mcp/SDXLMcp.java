@@ -46,6 +46,7 @@ import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelAttachments;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelReferences;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.modelproxy.api.AttachmentRef;
@@ -53,6 +54,7 @@ import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
 import com.khjxiaogu.aiwuxia.modelproxy.api.SdxlAction;
 import com.khjxiaogu.aiwuxia.modelproxy.api.SdxlParams;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.state.Role;
 import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MutableMessageContents;
@@ -116,6 +118,22 @@ public class SDXLMcp implements ToolProvider {
 		 * @throws IOException 执行失败
 		 */
 		byte[] send(LocalModelCall<SdxlParams> call, Consumer<ToolProgress> sink) throws IOException;
+
+		/**
+		 * 执行一次调用并返回完整结果（含对象存储费等元信息）。
+		 * <p>
+		 * 默认实现把 {@link #send} 的字节包成普通结果；远程通道会覆盖它，保留 url/id 结果的费用信息。
+		 * </p>
+		 *
+		 * @param call 统一调用对象
+		 * @param sink 进度接收方，可为 null
+		 * @return 完整结果
+		 * @throws IOException 执行失败
+		 */
+		default ModelGenerationResult sendResult(LocalModelCall<SdxlParams> call, Consumer<ToolProgress> sink)
+				throws IOException {
+			return new ModelGenerationResult(send(call, sink), "bin");
+		}
 	}
 
 	/**
@@ -125,20 +143,33 @@ public class SDXLMcp implements ToolProvider {
 	 * @return 执行通道
 	 */
 	public static Channel remoteChannel(String uid) {
-		return (call, sink) -> {
-			try {
-				ModelGenerationResult result = LocalModel.send(uid, call, sink).get();
-				if (result == null || result.bodyData == null) {
+		return new Channel() {
+			@Override
+			public byte[] send(LocalModelCall<SdxlParams> call, Consumer<ToolProgress> sink) throws IOException {
+				byte[] data = sendResult(call, sink).data();
+				if (data == null || data.length == 0) {
 					throw new IOException("本地模型没有返回数据");
 				}
-				return result.bodyData;
-			} catch (InterruptedException ex) {
-				Thread.currentThread().interrupt();
-				throw new IOException("请求被中断", ex);
-			} catch (ExecutionException ex) {
-				Throwable cause = ex.getCause() == null ? ex : ex.getCause();
-				String message = cause.getMessage();
-				throw new IOException(message == null || message.isEmpty() ? "本地模型调用失败" : message, cause);
+				return data;
+			}
+
+			@Override
+			public ModelGenerationResult sendResult(LocalModelCall<SdxlParams> call, Consumer<ToolProgress> sink)
+					throws IOException {
+				try {
+					ModelGenerationResult result = LocalModel.send(uid, call, sink).get();
+					if (result == null || !result.hasData()) {
+						throw new IOException("本地模型没有返回数据");
+					}
+					return result;
+				} catch (InterruptedException ex) {
+					Thread.currentThread().interrupt();
+					throw new IOException("请求被中断", ex);
+				} catch (ExecutionException ex) {
+					Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+					String message = cause.getMessage();
+					throw new IOException(message == null || message.isEmpty() ? "本地模型调用失败" : message, cause);
+				}
 			}
 		};
 	}
@@ -213,12 +244,51 @@ public class SDXLMcp implements ToolProvider {
 	}
 
 	/**
+	 * 经本地模型连接器执行时，当前是否有 SDXL 可用节点。
+	 * <p>
+	 * 直连 {@code -DsdwebuiUrl} 的本地通道（{@code viaLocalModelConnector = false}）不参与该判断：
+	 * 它不经过本地模型服务，失败由 HTTP 调用本身决定。
+	 * </p>
+	 *
+	 * @return 经本地模型连接器且没有可用节点时返回 true
+	 */
+	private boolean localModelUnavailable() {
+		return viaLocalModelConnector && !LocalModel.hasOnlineService(connectorUid, ModelType.SDXL);
+	}
+
+	/**
+	 * 把失败异常转成工具提示：本地模型无可用节点时用统一文案，其它失败沿用调用方给的提示。
+	 *
+	 * @param ex       失败异常
+	 * @param fallback 其它失败的提示
+	 * @return 工具提示
+	 */
+	private static String failureText(Throwable ex, String fallback) {
+		for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+			String message = cause.getMessage();
+			if (LocalModelServiceMessages.SDXL_UNAVAILABLE.equals(message)
+					|| (message != null && (message.contains("no local model found")
+							|| message.contains("service disabled")))) {
+				return LocalModelServiceMessages.SDXL_UNAVAILABLE;
+			}
+			if (cause.getCause() == cause) {
+				break;
+			}
+		}
+		return fallback;
+	}
+
+	/**
 	 * 组织一次 SDXL 调用：参考图是对象存储 id 时登记为附件（客户端按需拉取），
 	 * 其它引用继续走原来的链接/Base64 兜底。
 	 */
 	private byte[] generate(SdxlAction action, String prompt, String negative, int steps, int width, int height,
 			String imageRef, double denoising, boolean isRow, String ratio, AIOutput output,
 			Consumer<ToolProgress> sink) throws IOException {
+		// 经本地模型连接器执行时，先确认有可用节点：不在线时直接给出统一提示，不登记附件、不发请求
+		if (localModelUnavailable()) {
+			throw new IOException(LocalModelServiceMessages.SDXL_UNAVAILABLE);
+		}
 		String reqid = UUID.randomUUID().toString();
 		List<AttachmentRef> attachments = new ArrayList<>();
 		String image = null;
@@ -247,7 +317,17 @@ public class SDXLMcp implements ToolProvider {
 		}
 		SdxlParams params = new SdxlParams(action, prompt, negative, steps, width, height, image, denoising, isRow,
 				ratio);
-		return channel.send(LocalModelCall.sdxl(reqid, params, attachments), sink);
+		ModelGenerationResult result = channel.sendResult(LocalModelCall.sdxl(reqid, params, attachments), sink);
+		if (result == null || !result.hasData()) {
+			throw new IOException("本地模型没有返回数据");
+		}
+		// 对象存储费：只有客户端自行上传对象存储、按 url/id 返回的结果才带这笔费用
+		result.addStorageFee(output == null ? null : output::addUsage);
+		byte[] data = result.data();
+		if (data == null || data.length == 0) {
+			throw new IOException("本地模型没有返回数据");
+		}
+		return data;
 	}
 
 	/** 解析结果字节为 JSON。 */
@@ -601,7 +681,7 @@ public class SDXLMcp implements ToolProvider {
 	/**
 	 * 从图片引用里取出对象存储 id。
 	 * <p>
-	 * 既接受裸 id（72 位十六进制，可带扩展名），也接受本程序的图片链接：
+	 * 既接受裸 id（对象存储 id，可带扩展名），也接受本程序的图片链接：
 	 * {@code /painter/image?image_id=...}、{@code /aichat/mcp/media?file_id=...}。
 	 * 规则与本地模型附件解析共用 {@link RemoteUrl#objectIdOf(String)}，避免两处不一致。
 	 * </p>
@@ -828,8 +908,9 @@ public class SDXLMcp implements ToolProvider {
 							return CompletableFuture.completedFuture(ToolResult.text(sb.toString()));
 						} catch (IOException e) {
 							e.printStackTrace();
+							return CompletableFuture.completedFuture(
+									ToolResult.failure(failureText(e, "服务暂不可用")));
 						}
-						return CompletableFuture.completedFuture(ToolResult.failure("服务暂不可用"));
 						
 					}
 					return CompletableFuture.completedFuture(ToolResult.text("参数格式错误"));
@@ -903,7 +984,8 @@ public class SDXLMcp implements ToolProvider {
 									imageResult("生成成功，", fn, imageText(fn, extras, caption)));
 						} catch (IOException e) {
 							e.printStackTrace();
-							return CompletableFuture.completedFuture(ToolResult.failure("图片生成失败，服务暂不可用。"));
+							return CompletableFuture.completedFuture(
+									ToolResult.failure(failureText(e, "图片生成失败，服务暂不可用。")));
 						}
 					}catch(Throwable t) {
 						t.printStackTrace();
@@ -1020,7 +1102,8 @@ public class SDXLMcp implements ToolProvider {
 									imageResult("生成成功，", fn, imageText(fn, "", caption)));
 						} catch (IOException e) {
 							e.printStackTrace();
-							return CompletableFuture.completedFuture(ToolResult.failure("图片生成失败，服务暂不可用。"));
+							return CompletableFuture.completedFuture(
+									ToolResult.failure(failureText(e, "图片生成失败，服务暂不可用。")));
 						}
 					}catch(Throwable t) {
 						t.printStackTrace();
@@ -1098,7 +1181,8 @@ public class SDXLMcp implements ToolProvider {
 									imageResult("生成成功，", fn, imageText(fn, "", caption)));
 						} catch (IOException e) {
 							e.printStackTrace();
-							return CompletableFuture.completedFuture(ToolResult.failure("图片生成失败，服务暂不可用。"));
+							return CompletableFuture.completedFuture(
+									ToolResult.failure(failureText(e, "图片生成失败，服务暂不可用。")));
 						}
 					}catch(Throwable t) {
 						t.printStackTrace();
@@ -1117,7 +1201,7 @@ public class SDXLMcp implements ToolProvider {
 	 * 普通绘画会话仍保留 id，方便后续图生图使用。
 	 */
 	private String imageText(String fn, String extras, String caption) {
-		return (contentIdMode ? "" : "图片id为：" + fn + "。") + extras + caption;
+		return (contentIdMode ? "" : "图片id为：" + ObjectId.shortId(fn) + "。") + extras + caption;
 	}
 
 	/**

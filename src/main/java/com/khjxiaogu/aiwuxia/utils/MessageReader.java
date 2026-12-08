@@ -78,6 +78,23 @@ public class MessageReader{
             lock.notifyAll();
         }
     }
+    /**
+     * 非阻塞排空当前已经到达的文本内容，不等待后续流。
+     * 用于工具调用前把导演已经输出的正文先写入会话。
+     */
+    public String drainAvailableText() {
+        StringBuilder sb = new StringBuilder();
+        synchronized (lock) {
+            while (!internal.isEmpty()) {
+                MessageContent content = internal.pollFirst();
+                if (content != null) {
+                    sb.append(content.toText());
+                }
+            }
+        }
+        return sb.toString();
+    }
+
     public MessageContent read() throws IOException {
 
 

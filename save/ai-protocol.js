@@ -18,17 +18,23 @@
  *     }});
  *
  * 统一下行协议（服务端 -> 浏览器，全部带 type）：
- *   status{generating,[conversation_id,price,tokens,isVoiceEnabled,isVoiceSupported,isVoiceUsable,models,modelTree,model,tasks[],toolCalls[]]}
- *   model{model} / voice{isVoiceEnabled?|isVoiceSupported?|isVoiceUsable?} / notice{content}
+ *   status{generating,[conversation_id,price,tokens,isVoiceEnabled,isVoiceSupported,isVoiceUsable,
+ *          voiceModel,voiceModels,voiceSpeakers,models,modelTree,model,tasks[],toolCalls[]]}
+ *   model{model} / voice{isVoiceEnabled?|isVoiceSupported?|isVoiceUsable?|voiceModel|voiceModels|voiceSpeakers} / notice{content}
+ *     语音模型：voiceModel 为当前默认语音模型（"gptsovits"/"mimo"/"volcano"，空为自动）；
+ *     voiceModels 为该角色支持的模型 [{id,name,configured,available,default}]；
+ *     voiceSpeakers 只在按说话人分音色的应用（世界演出）下发，每项 {name,model,models[]}，
+ *     用于按人名逐个切换语音模型。
  *   sendResult{msgId,ok,reason}（对某次发送的确认/拒收，只发给发起连接）
  *   sendbox{action:"refill",content,msgId?,requestId?}（有条件回填，不再表示清空）
  *   message{id,title,content[]} / content{id,content[]} / remove{id} / batch_messages{messages[],prepend,hasMore,oldestId,newestId}
  *   thinking{content} / tool_call{call_id,tool_name} / audio{id,audioId} / done{price,tokens} / scene{scene,scene_data}
- *   tool_status{call_id,state:"queued"|"running"|"succeeded"|"failed"|"cancelled"|"rejected",tool,name[,elapsed][,eta][,remaining][,progress][,message]}
+ *   tool_status{call_id,state:"queued"|"running"|"succeeded"|"failed"|"cancelled"|"rejected",tool,name[,elapsed][,eta][,remaining][,progress][,queue][,message]}
  *   （只展示 queued=排队中、running=执行中；其余状态仅用于清理显示，不显示“完成”；
  *    执行中不再下发开始/当前时间：有预计总耗时 eta 时给 remaining（剩余秒数），否则给 elapsed（已执行秒数），
- *    前端按本地时钟逐秒计数，服务端每 5 秒重发一次状态快照校准）
- *   task{state:"created"|"done"|"failed",id,tool,name[,elapsed][,eta][,remaining][,progress][,stage][,message]}
+ *    前端按本地时钟逐秒计数，服务端每 5 秒重发一次状态快照校准；
+ *    queue 只是“本任务排队第几位”（1 起），不含队列总长度）
+ *   task{state:"created"|"done"|"failed",id,tool,name[,elapsed][,eta][,remaining][,progress][,stage][,queue][,message]}
  *   （异步工具任务，即梦视频等长任务；H3 已改为同步。计时字段含义同 tool_status）
  *   input{input,prompt} / toolApproval{...} / toolApprovalResult{...} / local_request{...} / pong{id}
  * 其中 content[] 为结构化内容数组：
@@ -50,6 +56,18 @@
  * tokens 为本轮新增的配额用量（当轮累计 getEquivantTokens 的增加值，只有数值、不带明细）；
  * 历史记录（batch_messages 的每一项）另带 token_cost，表示该条记录所属轮次的配额用量
  * （标准化后为 aiOnBatch 收到的 items[].tokenCost），实时轮次的同一个值由 done.tokens 下发。
+ *
+ * 常用上行帧（浏览器 -> 服务端，全部带 type）：
+ *   generate / stop / revert{requestId} / regen{requestId} / prompt{input,content}
+ *   message{...} / requestBackLog{before_id?,limit?} / setVoiceEnabled{voiceEnabled} / model{model}
+ *   setVoiceModel{voiceModel,speaker?}：切换语音模型；speaker 为空时改会话默认模型，
+ *     世界演出按人切换时带上人名（voiceModel 空串表示自动）。
+ *   toolApproval{id,approved,reason?}
+ *   genVoice{id?,regenerate?}：为指定历史条目生成朗读音频。
+ *     省略 id 表示最新一条回复（旧前端行为）；带 id 时朗读该条历史记录，
+ *     因此历史记录里的任意一条助手消息都能重新生成音频；
+ *     regenerate=true 时该条已有音频也重新合成并覆盖，缺省直接播放已有音频。
+ *   服务端在合成期间下发 voicePending{id,pending:true|false}，成功后下发 audio{id,audioId}。
  */
 (function (global) {
 	'use strict';
@@ -61,20 +79,22 @@
 	/** 触发加载更早历史记录的顶部阈值（px） */
 	var HISTORY_TOP_THRESHOLD = 60;
 	/** 心跳发送间隔与等待 pong 的超时时间 */
-	var HEARTBEAT_INTERVAL = 10000;
-	var HEARTBEAT_TIMEOUT = 10000;
-	/** 打字机基准速度：每秒揭示的字符数 */
-	var REVEAL_BASE_CPS = 25;
+	var HEARTBEAT_INTERVAL = 1000;
+	var HEARTBEAT_TIMEOUT = 1000;
+	/** 打字机基准速度：每秒揭示的字符数（越小越慢） */
+	var REVEAL_BASE_CPS = 12;
 	/** 积压超过该字符数后开始加速追赶 */
-	var REVEAL_CATCHUP_AFTER = 30;
+	var REVEAL_CATCHUP_AFTER = 60;
 	/** 每多积压 1 个字符，每秒额外揭示的字符数 */
-	var REVEAL_CATCHUP_GAIN = 6;
+	var REVEAL_CATCHUP_GAIN = 2;
+	/** 追赶时的速度上限，避免长文一帧刷完 */
+	var REVEAL_MAX_CPS = 40;
 	/** 单帧最大步进秒数，避免切回前台时一帧刷完 */
 	var REVEAL_MAX_STEP = 0.1;
 	/** 场景图片槽位：与服务端 scene 值一致，页面模板直接读 aiImages[槽位] */
 	var AI_IMAGE_SLOTS = ['front', 'side', 'back'];
 	/** 等待服务端 sendResult 确认的时间（与心跳超时同量级） */
-	var SEND_ACK_TIMEOUT = 10000;
+	var SEND_ACK_TIMEOUT = 1000;
 	/** 重连后等待历史记录落地再处理 Outbox 的宽限时间 */
 	var OUTBOX_RESOLVE_DELAY = 1500;
 	/** recentSends 的保留上限与有效期：用于匹配迟到的回填帧 */
@@ -187,6 +207,13 @@
 				aiVoiceEnabled: false,     // 语音会话开关（status.isVoiceEnabled / voice.isVoiceEnabled）
 				aiVoiceSupported: false,   // 对应 App 是否包含朗读服务（status.isVoiceSupported；与在线状态无关）
 				aiVoiceUsable: false,      // 当前语音服务是否在线可用（status.isVoiceUsable / voice.isVoiceUsable）
+				// ---- 语音模型（tts 后端）选择：由 status / voice 帧维护 ----
+				aiVoiceModel: '',          // 当前默认语音模型标识（空为自动；后端 id：gptsovits/mimo/volcano）
+				aiVoiceModels: [],         // 当前角色支持的模型 [{id,name,configured,available,default}]
+				aiVoiceSpeakers: [],       // 按说话人分音色的应用（世界演出）：[{name,model,models[]}]
+				// 正在合成朗读音频的消息：{消息id: true}，由 voicePending 帧维护。
+				// 历史记录里的“朗读”按钮据此显示生成中并防止重复点击，audio 帧到达时自动清除。
+				aiVoicePending: {},
 				aiModel: '',               // 当前生效模型标识（status.model / model.model，空为默认模型）
 				aiModelTree: [],           // 可用模型目录树（status.modelTree）
 				// ---- 异步工具任务（视频生成等长任务）：由 task 帧增量维护，status.tasks 恢复全量 ----
@@ -339,6 +366,13 @@
 			aiOnToolApprovalResult: function (frame) {},
 			/** 音频生成完成 */
 			aiOnAudio: function (frame) {},
+			/**
+			 * 某条消息的朗读合成状态变化。
+			 * <p>公共层已合并进 {@code aiVoicePending}，页面一般只需在这里做额外提示。</p>
+			 *
+			 * @param {Object} frame voicePending 帧（{id,pending}）
+			 */
+			aiOnVoicePending: function (frame) {},
 			/**
 			 * 异步工具任务状态变化（创建/完成/失败）。
 			 * <p>
@@ -1190,13 +1224,79 @@
 				this._aiRequestId = requestId;
 				return this.aiSendFrame('regen', { requestId: requestId });
 			},
-			/** 为最后一条回复生成语音 */
-			aiSendGenVoice: function () {
-				return this.aiSendFrame('genVoice');
+			/**
+			 * 为指定历史条目生成朗读音频。
+			 * <p>
+			 * 省略 {@code id} 时朗读最新一条回复（与旧行为一致）；带 {@code id} 时为该条历史记录
+			 * 生成音频，所以历史面板里的旧消息也能朗读。服务端合成成功后回 {@code audio} 帧，
+			 * 失败只回 {@code notice}；合成期间可通过 {@link #aiVoicePending} 判断状态。
+			 * </p>
+			 *
+			 * @param {Number|String} [id]    目标消息标识符，省略表示最新一条
+			 * @param {Boolean} [regenerate]  该条已有音频时是否重新合成（默认 false：直接播放已有音频）
+			 * @return {Boolean} 是否已交给 WebSocket（连接未就绪时为 false）
+			 */
+			aiSendGenVoice: function (id, regenerate) {
+				var frame = {};
+				if (id != null && id !== '') {
+					var num = Number(id);
+					frame.id = isNaN(num) ? id : num;
+				}
+				if (regenerate)
+					frame.regenerate = true;
+				var sent = this.aiSendFrame('genVoice', frame);
+				// 服务端也会下发 voicePending，这里先本地置位，点击后立刻有反馈
+				if (sent && frame.id != null)
+					this.aiApplyVoicePending({ id: frame.id, pending: true });
+				return sent;
+			},
+			/**
+			 * 合并朗读合成状态帧（{@code voicePending{id,pending}}）。
+			 * <p>
+			 * 合成结束时服务端下发 {@code pending:false}；{@code audio} 帧到达时也会顺手清掉，
+			 * 避免漏帧后按钮一直停在“生成中”。
+			 * </p>
+			 *
+			 * @param {Object} frame voicePending 帧
+			 */
+			aiApplyVoicePending: function (frame) {
+				if (!frame || frame.id == null)
+					return;
+				if (frame.pending)
+					this.$set(this.aiVoicePending, frame.id, true);
+				else
+					this.$delete(this.aiVoicePending, frame.id);
+			},
+			/**
+			 * 某条消息是否正在生成朗读音频。
+			 *
+			 * @param {Number|String} id 消息标识符
+			 * @return {Boolean}
+			 */
+			aiVoicePendingFor: function (id) {
+				return id != null && !!this.aiVoicePending[id];
 			},
 			/** 开关语音会话 */
 			aiSetVoiceEnabled: function (enabled) {
 				return this.aiSendFrame('setVoiceEnabled', { voiceEnabled: !!enabled });
+			},
+			/**
+			 * 切换语音模型。
+			 * <p>
+			 * 不传 {@code speaker} 时改会话的默认语音模型；世界演出等按人分音色的应用传人名，
+			 * 只改该说话人的选择（{@code model} 为空串表示恢复自动）。服务端会校验模型是否支持
+			 * 该音色，并以 {@code voice} 帧回发最终状态。
+			 * </p>
+			 *
+			 * @param {String} model   模型标识（gptsovits / mimo / volcano，空串为自动）
+			 * @param {String} [speaker] 说话人（人名），省略表示默认模型
+			 * @return {Boolean} 是否已交给 WebSocket
+			 */
+			aiSetVoiceModel: function (model, speaker) {
+				var frame = { voiceModel: model == null ? '' : String(model) };
+				if (speaker != null && String(speaker).length)
+					frame.speaker = String(speaker);
+				return this.aiSendFrame('setVoiceModel', frame);
 			},
 			/** 切换模型（空字符串表示默认模型） */
 			aiSetModel: function (model) {
@@ -1363,21 +1463,26 @@
 			 */
 			aiRevealStep: function (dt) {
 				var queue = this._aiRevealQueue || [];
-				var active = false;
-				for (var i = 0; i < queue.length; i++) {
-					var msg = queue[i];
-					if (!msg || msg.revealed == null)
+				// 只推进队首消息：一句完整显示完，下一句才开始，避免多行/多条并发打字
+				while (queue.length > 0) {
+					var msg = queue[0];
+					if (!msg || msg.revealed == null) {
+						queue.shift();
 						continue;
+					}
 					var total = (msg.text == null ? '' : String(msg.text)).length;
-					if (msg.revealed >= total)
+					if (msg.revealed >= total) {
+						queue.shift();
 						continue;
+					}
 					var backlog = total - msg.revealed;
-					// 积压越多揭示越快：短句接近逐字，长文自动追赶
-					var cps = REVEAL_BASE_CPS + Math.max(0, backlog - REVEAL_CATCHUP_AFTER) * REVEAL_CATCHUP_GAIN;
+					// 积压越多揭示越快：短句接近逐字，长文自动追赶但封顶
+					var cps = Math.min(REVEAL_MAX_CPS,
+							REVEAL_BASE_CPS + Math.max(0, backlog - REVEAL_CATCHUP_AFTER) * REVEAL_CATCHUP_GAIN);
 					msg.revealed = Math.min(total, msg.revealed + cps * dt);
-					active = true;
+					return true;
 				}
-				return active;
+				return false;
 			},
 			/** 启动/继续揭示循环（空闲时自动停止） */
 			_aiStartRevealLoop: function () {
@@ -1794,6 +1899,12 @@
 			aiResetGenerationState: function () {
 				this.aiGenerating = false;
 				this.aiStopping = false;
+				// 断开/重连后无法知道合成进度：清掉“朗读生成中”，恢复按钮可点击
+				var pending = this.aiVoicePending || {};
+				for (var id in pending) {
+					if (Object.prototype.hasOwnProperty.call(pending, id))
+						this.$delete(this.aiVoicePending, id);
+				}
 			},
 			/**
 			 * 更新连接状态并通知页面；非 connected 状态时顺带复位生成状态。
@@ -1938,6 +2049,7 @@
 							this.aiVoiceSupported = !!frame.isVoiceSupported;
 						if (frame.isVoiceUsable != null)
 							this.aiVoiceUsable = !!frame.isVoiceUsable;
+						this.aiApplyVoiceModels(frame);
 						this.aiOnVoice(frame);
 						return;
 					case 'scene':
@@ -1973,7 +2085,13 @@
 						this.aiOnRemove(frame);
 						return;
 					case 'audio':
+						// 音频到达即结束该条的“生成中”状态（漏掉 voicePending 帧时也能复位）
+						this.aiApplyVoicePending({ id: frame.id, pending: false });
 						this.aiOnAudio(frame);
+						return;
+					case 'voicePending':
+						this.aiApplyVoicePending(frame);
+						this.aiOnVoicePending(frame);
 						return;
 					case 'task':
 						// 异步工具任务（视频生成等长任务）：创建时加入列表，结束时移除
@@ -1987,6 +2105,24 @@
 			/** 结构化内容数组 -> 纯文本 */
 			aiContentToText: function (content) {
 				return contentToText(content);
+			},
+			/**
+			 * 合并语音模型状态（{@code voiceModel} / {@code voiceModels} / {@code voiceSpeakers}）。
+			 * <p>
+			 * status 与 voice 帧共用：只更新帧里实际出现的字段，避免切换开关等帧把模型列表清空。
+			 * </p>
+			 *
+			 * @param {Object} frame 下行帧
+			 */
+			aiApplyVoiceModels: function (frame) {
+				if (!frame)
+					return;
+				if (frame.voiceModel !== undefined)
+					this.aiVoiceModel = frame.voiceModel || '';
+				if (Array.isArray(frame.voiceModels))
+					this.aiVoiceModels = frame.voiceModels;
+				if (Array.isArray(frame.voiceSpeakers))
+					this.aiVoiceSpeakers = frame.voiceSpeakers;
 			},
 			/**
 			 * 把状态帧写入公共状态变量（页面的 aiOnStatus 只需处理额外的页面专属逻辑）。
@@ -2010,6 +2146,7 @@
 					this.aiVoiceSupported = !!frame.isVoiceSupported;
 				if (frame.isVoiceUsable != null)
 					this.aiVoiceUsable = !!frame.isVoiceUsable;
+				this.aiApplyVoiceModels(frame);
 				if (frame.model !== undefined)
 					this.aiModel = frame.model || '';
 				if (frame.modelTree)
@@ -2191,6 +2328,8 @@
 						remainingBaseMs: timing.remainingBaseMs,
 						etaMs: timing.etaMs,
 						progress: shownProgress,
+						// 排队序号：只表示本任务排第几（不含队列长度），非排队状态时为空
+						queue: (frame.queue === undefined || frame.queue === null) ? null : Number(frame.queue),
 						receivedAt: Date.now(),
 						message: frame.message || '',
 					};
@@ -2241,6 +2380,10 @@
 							remainingBaseMs: timing.remainingBaseMs,
 							etaMs: timing.etaMs,
 							progress: this.aiMergeProgress(existing, progress),
+							// 排队序号：只表示本任务排第几（不含队列长度）
+							queue: (frame.queue === undefined || frame.queue === null)
+								? (existing && existing.queue !== undefined ? existing.queue : null)
+								: Number(frame.queue),
 							receivedAt: receivedAt,
 							message: frame.message || '',
 						});
@@ -2814,12 +2957,21 @@
 
 	/**
 	 * WebSocket 是否使用加密协议（wss）。
-	 * <p>取 site-config.js 的 {@code wsSecure}；未单独配置 {@code wsHost} 时与站点一致。</p>
+	 * <p>
+	 * 站点已配置（{@code host} 或 {@code wsHost} 任一非空）时直接采用服务端下发的
+	 * {@code wsSecure}：未单独配置 {@code ws_secure} 时它等于 {@code secure}，与站点一致；
+	 * 单独配置 {@code ws_secure} 时可让 WebSocket 与网页走不同协议。
+	 * 站点未配置时仍跟随当前页面的 {@code location.protocol}。
+	 * </p>
 	 *
 	 * @return {Boolean} 是否加密
 	 */
 	function siteWsSecure() {
 		var cfg = global.AI_SITE;
+		if (cfg && typeof cfg.wsSecure === 'boolean'
+			&& ((typeof cfg.host === 'string' && cfg.host)
+				|| (typeof cfg.wsHost === 'string' && cfg.wsHost)))
+			return cfg.wsSecure;
 		if (cfg && typeof cfg.wsHost === 'string' && cfg.wsHost)
 			return cfg.wsSecure !== false;
 		return siteSecure();

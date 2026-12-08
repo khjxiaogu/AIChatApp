@@ -5,7 +5,7 @@ package com.khjxiaogu.aiwuxia.modelproxy.api;
  */
 public final class SvsParams {
 
-	/** 音源地址（待转换/演唱的歌曲）。 */
+	/** 音源引用（音频链接，或附件 id；待转换/演唱的歌曲）。 */
 	public final String url;
 	/** 音源名称，可为 null。 */
 	public final String name;
@@ -25,7 +25,7 @@ public final class SvsParams {
 	 */
 	public void validate() {
 		if (url.isEmpty()) {
-			throw new LocalModelApiException("SVS 缺少音源地址 url");
+			throw new LocalModelApiException("SVS 缺少音源引用");
 		}
 		if (options == null) {
 			throw new LocalModelApiException("SVS 缺少合成参数");

@@ -28,6 +28,7 @@ import java.io.IOException;
 
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelHandshaker;
+import com.khjxiaogu.aiwuxia.modelproxy.record.LocalModelAdmin;
 import com.khjxiaogu.webserver.annotations.Adapter;
 import com.khjxiaogu.webserver.annotations.GetBy;
 import com.khjxiaogu.webserver.annotations.HttpMethod;
@@ -132,6 +133,91 @@ public class VoiceModelLocalServer extends AbstractServiceClass {
     }
 
     /**
+     * 本地模型服务管理页：查看各服务调用情况，并启用/禁用指定服务。
+     * <p>
+     * 页面地址 {@code /aichat/localmodel/admin}，数据来自本地模型服务进程的 SQLite 记录库
+     * （{@code save/localmodel.db}）。本机回环地址直接访问；其它来源需要携带
+     * {@code ?token=<localVoiceToken>}。本地模型服务未单独启动时返回 503。
+     * </p>
+     *
+     * @param req HTTP 请求
+     * @param res HTTP 响应
+     */
+    @HttpPath("/localmodel/admin")
+    public void localModelAdminPage(Request req, Response res) {
+        LocalModelAdmin admin = LocalModelAdmin.current();
+        if (admin == null) {
+            LocalModelAdmin.writeUnavailable(res);
+            return;
+        }
+        admin.page(req, res);
+    }
+
+    /**
+     * 管理接口：各服务开关、在线能力与调用统计。
+     *
+     * @param req HTTP 请求
+     * @param res HTTP 响应
+     */
+    @HttpPath("/localmodel/admin/status")
+    public void localModelAdminStatus(Request req, Response res) {
+        LocalModelAdmin admin = LocalModelAdmin.current();
+        if (admin == null) {
+            LocalModelAdmin.writeUnavailable(res);
+            return;
+        }
+        admin.status(req, res);
+    }
+
+    /**
+     * 管理接口：最近调用明细，支持 {@code service}、{@code limit}、{@code offset} 参数。
+     *
+     * @param req HTTP 请求
+     * @param res HTTP 响应
+     */
+    @HttpPath("/localmodel/admin/calls")
+    public void localModelAdminCalls(Request req, Response res) {
+        LocalModelAdmin admin = LocalModelAdmin.current();
+        if (admin == null) {
+            LocalModelAdmin.writeUnavailable(res);
+            return;
+        }
+        admin.calls(req, res);
+    }
+
+    /**
+     * 管理接口：启用/禁用服务（POST，参数 {@code service}、{@code enabled}）。
+     *
+     * @param req HTTP 请求
+     * @param res HTTP 响应
+     */
+    @HttpPath("/localmodel/admin/toggle")
+    public void localModelAdminToggle(Request req, Response res) {
+        LocalModelAdmin admin = LocalModelAdmin.current();
+        if (admin == null) {
+            LocalModelAdmin.writeUnavailable(res);
+            return;
+        }
+        admin.toggle(req, res);
+    }
+
+    /**
+     * 管理接口：清空调用记录（POST）。
+     *
+     * @param req HTTP 请求
+     * @param res HTTP 响应
+     */
+    @HttpPath("/localmodel/admin/clear")
+    public void localModelAdminClear(Request req, Response res) {
+        LocalModelAdmin admin = LocalModelAdmin.current();
+        if (admin == null) {
+            LocalModelAdmin.writeUnavailable(res);
+            return;
+        }
+        admin.clear(req, res);
+    }
+
+    /**
      * 公开 TTS 串联链路的中间音频，供 localemp 合成器下载。
      * <p>
      * ming-TTS 按句合成、拼接后的整段 WAV 写在这里，localemp 通过
@@ -226,7 +312,10 @@ public class VoiceModelLocalServer extends AbstractServiceClass {
     public ResultDTO dataPost(@Query("reqid") String reqid,
                               @Query("type") String type,
                               @GetBy(DataIn.class) byte[] data) {
-        LocalModel.lhs.onMessage(reqid, data, type);
+        if (!LocalModel.lhs.onMessage(reqid, data, type)) {
+            // 任务已失败/已完成（例如连接中断后已判失败），这里只留痕，HTTP 仍回 200 让客户端不必重试
+            System.out.println("[LocalAudio] 收到回调但没有等待中的任务：reqid=" + reqid + " type=" + type);
+        }
         return new ResultDTO(200);
     }
 

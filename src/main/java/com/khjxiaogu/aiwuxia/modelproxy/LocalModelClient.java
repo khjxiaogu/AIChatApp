@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -40,9 +41,12 @@ import com.khjxiaogu.aiwuxia.modelproxy.cache.LocalModelFileCache;
 import com.khjxiaogu.aiwuxia.modelproxy.protocol.FileChunkAssembler;
 import com.khjxiaogu.aiwuxia.modelproxy.protocol.LocalModelProtocol;
 import com.khjxiaogu.aiwuxia.modelproxy.protocol.LocalModelProtocol.FileChunk;
+import com.khjxiaogu.aiwuxia.modelproxy.record.LocalModelInvocation;
 import com.khjxiaogu.aiwuxia.modelproxy.transport.LocalModelTransport;
 import com.khjxiaogu.aiwuxia.modelproxy.transport.LocalModelTransportFactory;
 import com.khjxiaogu.aiwuxia.modelproxy.transport.WebSocketTransportFactory;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageFeeUsage;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.utils.ContentHash;
 import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
 
@@ -64,6 +68,10 @@ import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
  *       也不会把结果投递给另一个接收端；</li>
  *   <li>处理期间按固定间隔向服务器上报 {@code progress} 报文（状态 + 可选进度），
  *       服务器据此延长该任务的超时时间；</li>
+ *   <li>收到服务器的 {@code cancel} 报文时按任务的实际状态回应：排队/未开始消费的任务直接取消并
+ *       固定返还 1，已经开始执行的任务交给处理器的 {@link RequestHandler#cancel(CancelRequest)}
+ *       判断，并用 {@code cancel.result} 回执“是否成功 + 返还比例”；取消后不再回传结果，
+ *       调用记录标记为 {@code cancelled}；</li>
  *   <li>连接断开后按重连间隔自动重连，重连时会用当前最新的能力集合重建地址；</li>
  *   <li>每种模型可单独注册健康检查：连续失败只把该类型从能力集合移除，不影响连接与其它模型，
  *       恢复后自动重新加入。</li>
@@ -92,6 +100,10 @@ public class LocalModelClient {
 	public static final int DEFAULT_HEALTH_CHECK_FAILURE_THRESHOLD = 3;
 	/** 进度心跳默认间隔：20 秒。 */
 	public static final long DEFAULT_PROGRESS_INTERVAL_MS = 20_000L;
+	/** 排队状态上报默认间隔：5 秒。 */
+	public static final long DEFAULT_QUEUE_REPORT_INTERVAL_MS = 5_000L;
+	/** 结果改用对象存储 url+id 回传的默认阈值：128 KiB。 */
+	public static final long DEFAULT_URL_RESULT_KIB = 128L;
 
 	/**
 	 * 详细调试开关：{@code -DlocalModelDebug=true} 时额外打印心跳、进度等高频日志。
@@ -126,6 +138,60 @@ public class LocalModelClient {
 		 * @throws Exception 探测过程中的任何异常都视为本次检查失败
 		 */
 		boolean isHealthy() throws Exception;
+	}
+
+	/**
+	 * 调用记录监听器：请求开始与结束各回调一次。
+	 * <p>
+	 * 任务开始时 {@link #onStart(LocalModelInvocation)} 会先写一条 {@code running} 记录，
+	 * 返回行主键；任务结束时 {@link #onFinish(long, LocalModelInvocation)} 用同一个主键更新成最终
+	 * 状态。这样进程在任务中途崩溃时，数据库里仍能留下“这个任务开始了、但没有收尾”，
+	 * 下次启动可以标记为 {@code interrupted}。
+	 * </p>
+	 * <p>
+	 * 回调在请求处理线程上执行，实现方应只做少量工作；本项目的实现
+	 * {@link com.khjxiaogu.aiwuxia.modelproxy.record.LocalModelServiceStore} 在开始时同步插入
+	 * （保证崩溃前已落库），结束时把更新放到后台线程。
+	 * </p>
+	 */
+	@FunctionalInterface
+	public interface InvocationListener {
+		/**
+		 * 收到一条完整的调用记录（没有走开始/结束两段式时的兜底入口）。
+		 *
+		 * @param invocation 调用记录
+		 */
+		void onInvocation(LocalModelInvocation invocation);
+
+		/**
+		 * 任务开始：写一条 {@code running} 记录。
+		 * <p>
+		 * 默认不处理、返回 0；此时结束时会退回 {@link #onInvocation(LocalModelInvocation)} 插入
+		 * 一条完整记录（兼容只实现单方法的监听器）。
+		 * </p>
+		 *
+		 * @param invocation 任务开始时的记录（状态为 running）
+		 * @return 记录行主键；0 表示没有落库或不需要更新
+		 */
+		default long onStart(LocalModelInvocation invocation) {
+			return 0L;
+		}
+
+		/**
+		 * 任务结束：把开始写的那条记录更新成最终状态。
+		 * <p>
+		 * {@code rowId<=0} 表示开始没有落库（例如记录在任务开始后才启用），退回
+		 * {@link #onInvocation(LocalModelInvocation)} 插入一条完整记录。
+		 * </p>
+		 *
+		 * @param rowId      开始记录的主键，可为 0
+		 * @param invocation 任务结束时的完整记录
+		 */
+		default void onFinish(long rowId, LocalModelInvocation invocation) {
+			if (rowId <= 0L) {
+				onInvocation(invocation);
+			}
+		}
 	}
 
 	/**
@@ -172,6 +238,140 @@ public class LocalModelClient {
 		default Response handle(LocalModelCall<?> call, ProgressReporter progress, AttachmentFetcher fetcher) {
 			return handle(LocalModelCodec.encodeLegacyJson(call), progress);
 		}
+
+		/**
+		 * 估算本次任务要跑多久（毫秒），供全局排队计算“排在前面的任务还要多久”。
+		 * <p>
+		 * 由各模型处理器按自己的 API/参数给出（例如 SDXL 按 action 与分辨率、H3 按档位与时长、
+		 * 语音按固定估计）；默认返回 0 表示不提供估计，此时排队计算会把该任务当成 0 时长。
+		 * 调用发生在任务开始之前，实现不要做网络请求或占用资源。
+		 * </p>
+		 *
+		 * @param call 统一调用对象
+		 * @return 预计总耗时（毫秒）；未知时返回 0
+		 */
+		default long estimateEtaMs(LocalModelCall<?> call) {
+			return 0L;
+		}
+
+		/**
+		 * 服务器请求取消该任务时回调：由处理器按任务的实际实现决定能不能停。
+		 * <p>
+		 * 默认实现返回 {@link CancelDecision#reject(String) 不可取消}，即老处理器保持原有行为；
+		 * 支持取消的处理器覆盖本方法，在确认任务已经停下（或可以停下）后返回
+		 * {@link CancelDecision#cancel(double, String)}，并给出未消费部分的返还比例。
+		 * </p>
+		 * <p>
+		 * 回调在读线程上执行，实现必须快速返回，不要在这里等待任务真正结束：确认取消成功后，
+		 * 本类会把任务标记为已取消、通知服务端并打断处理线程；处理器返回的结果会被丢弃，
+		 * 不会再回传给服务器。
+		 * </p>
+		 *
+		 * @param request 取消请求（reqid、模型类型、当前阶段与取消原因）
+		 * @return 取消决策，永不为 null
+		 */
+		default CancelDecision cancel(CancelRequest request) {
+			return CancelDecision.reject("该任务类型不支持取消");
+		}
+	}
+
+	/**
+	 * 一次取消请求的上下文，交给 {@link RequestHandler#cancel(CancelRequest)} 判断能否取消。
+	 */
+	public static final class CancelRequest {
+		/** 请求 ID。 */
+		public final String reqid;
+		/** 模型类型；未知时为 null。 */
+		public final ModelType type;
+		/** 模型类型名（小写）。 */
+		public final String typeName;
+		/** 当前是否仍在排队（还没有开始调用本地模型）。 */
+		public final boolean queued;
+		/** 最近一次上报的任务状态（{@code queued} / {@code running}）。 */
+		public final String status;
+		/** 服务器给出的取消原因，可为空串。 */
+		public final String reason;
+
+		/**
+		 * @param reqid    请求 ID
+		 * @param type     模型类型，可为 null
+		 * @param typeName 模型类型名
+		 * @param queued   是否仍在排队
+		 * @param status   最近一次上报的状态
+		 * @param reason   取消原因，可为 null
+		 */
+		public CancelRequest(String reqid, ModelType type, String typeName, boolean queued, String status,
+				String reason) {
+			this.reqid = reqid;
+			this.type = type;
+			this.typeName = typeName == null ? "" : typeName;
+			this.queued = queued;
+			this.status = status;
+			this.reason = reason == null ? "" : reason;
+		}
+
+		@Override
+		public String toString() {
+			return "CancelRequest[" + reqid + "," + typeName + "," + (queued ? "queued" : "running") + "]";
+		}
+	}
+
+	/**
+	 * 处理器对取消请求的答复。
+	 * <p>
+	 * {@link #cancel(double, String)} 表示任务已停止或可以立刻停止，并给出未消费部分的返还比例；
+	 * {@link #reject(String)} 表示任务会继续执行，服务端不能按已取消处理、也不能退款。
+	 * </p>
+	 */
+	public static final class CancelDecision {
+		/** 是否取消成功。 */
+		private final boolean cancelled;
+		/** 未消费部分的返还比例（0~1）。 */
+		private final double refund;
+		/** 说明。 */
+		private final String detail;
+
+		private CancelDecision(boolean cancelled, double refund, String detail) {
+			this.cancelled = cancelled;
+			this.refund = Double.isNaN(refund) ? 0d : Math.max(0d, Math.min(1d, refund));
+			this.detail = detail == null ? "" : detail.trim();
+		}
+
+		/**
+		 * 确认可以取消。
+		 *
+		 * @param refund 未消费部分的返还比例（0~1）；已经消耗但没产出的部分应包含在“已消费”里
+		 * @param detail 说明，可为 null
+		 * @return 决策
+		 */
+		public static CancelDecision cancel(double refund, String detail) {
+			return new CancelDecision(true, refund, detail);
+		}
+
+		/**
+		 * 拒绝取消：任务继续执行。
+		 *
+		 * @param detail 说明，可为 null
+		 * @return 决策
+		 */
+		public static CancelDecision reject(String detail) {
+			return new CancelDecision(false, 0d, detail);
+		}
+
+		/** 是否取消成功。 */
+		public boolean isCancelled() {
+			return cancelled;
+		}
+
+		/** 未消费部分的返还比例（0~1）。 */
+		public double getRefund() {
+			return refund;
+		}
+
+		/** 说明，没有时为空串。 */
+		public String getDetail() {
+			return detail;
+		}
 	}
 
 	/**
@@ -181,8 +381,9 @@ public class LocalModelClient {
 	 * 状态语义是固定的：
 	 * </p>
 	 * <ul>
-	 *   <li>{@link #queued(String)}：<b>排队</b>，即正在等待本地 {@link com.khjxiaogu.aiwuxia.tools.ResourceLock}；
-	 *       不占资源锁的任务（例如本机 TTS）不会上报这个状态；</li>
+	 *   <li>{@link #queued(String)}：<b>排队</b>，即正在等待本地 {@link com.khjxiaogu.aiwuxia.tools.ResourceLock}，
+	 *       或等待同一服务的上一任务结束/调用冷却（见 {@link ServiceBackoff}）；
+	 *       配置了退避时，不占资源锁的任务（例如本机 TTS）同样会先上报排队；</li>
 	 *   <li>{@link #running(String)}：<b>执行中</b>，即请求已经正式下发给对应的本地软件
 	 *       （SD WebUI / localemp / ComfyUI / TTS）；</li>
 	 *   <li>{@link #progress(double, String)}：执行中并附带可选进度。</li>
@@ -210,11 +411,27 @@ public class LocalModelClient {
 		};
 
 		/**
-		 * 汇报“排队中”：只表示正在等待本地资源锁，不包含生成时间。
+		 * 汇报“排队中”：只表示正在排队（等待资源或服务退避），不包含生成时间。
 		 *
 		 * @param detail 说明，可为 null
 		 */
 		void queued(String detail);
+
+		/**
+		 * 汇报“排队中”并附带两个预计时间。
+		 * <p>
+		 * 默认忽略预计时间、退回 {@link #queued(String)}；支持排队预计的实现（服务退避门）会覆盖
+		 * 本方法，把“还要等多久才开始”和“本任务预计耗时”一起上报，服务器据此显示
+		 * 排队 eta 与任务完成 eta。
+		 * </p>
+		 *
+		 * @param detail      说明，可为 null
+		 * @param queueEtaMs  排队预计时长（毫秒，按队列里前面所有任务的预计耗时累加），非正数表示不提供
+		 * @param taskEtaMs   本任务预计总耗时（毫秒），非正数表示不提供
+		 */
+		default void queued(String detail, long queueEtaMs, long taskEtaMs) {
+			queued(detail);
+		}
 
 		/**
 		 * 汇报“执行中”：请求已经正式下发给对应的本地软件（SD WebUI / localemp / ComfyUI / TTS）。
@@ -255,14 +472,99 @@ public class LocalModelClient {
 		default void progress(double ratio, String detail, long etaMs) {
 			progress(ratio, detail);
 		}
+
+		/**
+		 * 当前任务是否已被取消。
+		 * <p>
+		 * 支持取消的处理器在耗时的等待/轮询里检查本方法，尽快放弃当前任务；本类确认取消后也会
+		 * 打断处理线程，阻塞调用通常会以中断异常结束。默认返回 {@code false}，老处理器无需改动。
+		 * </p>
+		 *
+		 * @return 已取消时返回 true
+		 */
+		default boolean isCancelled() {
+			return false;
+		}
+
+		/**
+		 * 当前请求的调用者标识（服务器下发的随机值，用于同类任务按调用者轮转排队）。
+		 * <p>
+		 * 老版本服务器不会下发该标识，默认返回空串，此时所有请求按同一个调用者排队。
+		 * </p>
+		 *
+		 * @return 调用者标识，可能为空串
+		 */
+		default String callerId() {
+			return "";
+		}
+
+		/**
+		 * 请求到达本节点的时间（毫秒时间戳），用于跨处理器/资源锁按“先到达先执行”排序。
+		 * <p>
+		 * 老版本或非请求路径没有该信息时返回 0，调用方应按“当前时间”处理。
+		 * </p>
+		 *
+		 * @return 到达时间（毫秒时间戳），未知时为 0
+		 */
+		default long arrivalTimeMs() {
+			return 0L;
+		}
+
+		/**
+		 * 取某个上报器的任务到达时间；为 null 或未知时返回 0，调用方按“当前时间”处理。
+		 *
+		 * @param progress 进度上报器，可为 null
+		 * @return 到达时间（毫秒时间戳），未知时为 0
+		 */
+		static long arrivalTimeOf(ProgressReporter progress) {
+			return progress == null ? 0L : progress.arrivalTimeMs();
+		}
+	}
+
+	/**
+	 * 排队状态快照提供方：把整个节点各本地服务队列的当前顺序交给连接器定期上报。
+	 * <p>
+	 * 服务器会核对已下发的任务是否仍在连接器上：连续两次上报都找不到的任务直接判定失败，
+	 * 不必等到超时。实现方应返回“仍在排队、尚未开始执行”的请求 ID，并按节点计划执行顺序排列
+	 * （不按模型类型分组）。
+	 * </p>
+	 */
+	@FunctionalInterface
+	public interface QueueSnapshotProvider {
+		/**
+		 * 取排队状态快照。
+		 *
+		 * @return 该节点排队中的请求 ID（按计划执行顺序）；永不为 null
+		 */
+		List<String> snapshotQueuedRequests();
 	}
 
 	/**
 	 * 请求处理结果。
+	 * <p>
+	 * 默认带文件字节（{@link #data}）；也可以只带“对象存储 url + 文件 48 位 id”
+	 * （{@link #urlBacked}），由服务器登记重定向、按 id 访问时直接跳转对象存储。
+	 * </p>
 	 */
 	public static class Response {
 		public final byte[] data;
 		public final String format;
+		/** 对象存储地址；只有 URL 模式非空。 */
+		public final String url;
+		/** 文件 id（48 位 Base64，可带扩展名）；只有 URL 模式非空。 */
+		public final String fileId;
+		/** 内容类型，可为空。 */
+		public final String contentType;
+		/** 文件大小，未知时为 -1。 */
+		public final long size;
+		/**
+		 * 对象存储费（token）。
+		 * <p>
+		 * 只有客户端自行上传对象存储时才有值（按 {@code -DlocalModelStorageTokensPerMib}，默认
+		 * 500 token/MiB 计算）；处理器直接给出 url+id、由外部服务上传的结果不带费用。
+		 * </p>
+		 */
+		public final long storageTokens;
 		/**
 		 * true 表示结果由本地服务通过其它通道（例如 HTTP 回调）完成，本客户端不再回发响应。
 		 * SVS 的 localemp.py 就是这种模式：它把音频直接 POST 回服务器，而不是回给本客户端。
@@ -270,13 +572,58 @@ public class LocalModelClient {
 		public final boolean external;
 
 		public Response(byte[] data, String format) {
-			this(data, format, false);
+			this(data, format, null, null, null, -1L, 0L, false);
 		}
 
-		private Response(byte[] data, String format, boolean external) {
+		private Response(byte[] data, String format, String fileId, String url, String contentType, long size,
+				long storageTokens, boolean external) {
 			this.data = data;
 			this.format = format;
+			this.fileId = fileId;
+			this.url = url;
+			this.contentType = contentType;
+			this.size = size;
+			this.storageTokens = Math.max(0L, storageTokens);
 			this.external = external;
+		}
+
+		/**
+		 * 创建一个“对象存储 url + 文件 id”的响应：不向服务器传文件本身，也不带对象存储费。
+		 *
+		 * @param fileId      文件 id（48 位 Base64，可带扩展名）
+		 * @param url         对象存储地址（http(s)，可被服务器 HEAD 访问）
+		 * @param format      格式/扩展名，可为空
+		 * @param contentType 内容类型，可为空
+		 * @param size        文件大小，未知时为 -1
+		 * @return URL 模式响应
+		 */
+		public static Response urlBacked(String fileId, String url, String format, String contentType, long size) {
+			return urlBacked(fileId, url, format, contentType, size, 0L);
+		}
+
+		/**
+		 * 创建一个“对象存储 url + 文件 id”的响应，并附带对象存储费。
+		 *
+		 * @param fileId        文件 id
+		 * @param url           对象存储地址
+		 * @param format        格式/扩展名，可为空
+		 * @param contentType   内容类型，可为空
+		 * @param size          文件大小，未知时为 -1
+		 * @param storageTokens 对象存储费（token），0 表示不带
+		 * @return URL 模式响应
+		 */
+		public static Response urlBacked(String fileId, String url, String format, String contentType, long size,
+				long storageTokens) {
+			return new Response(null, format, fileId, url, contentType, size, storageTokens, false);
+		}
+
+		/**
+		 * 是否是“对象存储 url + 文件 id”的响应。
+		 *
+		 * @return url 与 fileId 都非空时返回 true
+		 */
+		public boolean isUrlBacked() {
+			return url != null && !url.isEmpty() && fileId != null && !fileId.isEmpty();
 		}
 
 		/**
@@ -285,7 +632,7 @@ public class LocalModelClient {
 		 * @return 外部完成响应
 		 */
 		public static Response external() {
-			return new Response(null, null, true);
+			return new Response(null, null, null, null, null, -1L, 0L, true);
 		}
 	}
 
@@ -301,6 +648,26 @@ public class LocalModelClient {
 	private final long reconnectIntervalMs;
 	/** 进度心跳间隔（毫秒）。 */
 	private final long progressIntervalMs = readProgressInterval();
+	/** 排队状态上报间隔（毫秒）。 */
+	private final long queueReportIntervalMs = readQueueReportInterval();
+	/**
+	 * 结果改用“对象存储 url + 文件 id”回传的大小阈值（字节）。
+	 * <p>
+	 * 超过该阈值且配置了结果对象存储时，连接器先把结果上传到对象存储，再回传 url+id，
+	 * 不再把整份文件走 WebSocket。阈值本身不包含文件传输，所以只影响大文件。
+	 * 配置见 {@link #readUrlResultThreshold()}，默认 128 KiB；负数表示关闭。
+	 * </p>
+	 */
+	private final long urlResultThresholdBytes = readUrlResultThreshold();
+	/**
+	 * 对象存储费费率（token/MiB）：只在客户端自行上传对象存储时按文件大小计费。
+	 * <p>
+	 * 配置见 {@link #readStorageTokensPerMib()}，默认 500 token/MiB；0 表示不收费。
+	 * </p>
+	 */
+	private final long storageTokensPerMib = readStorageTokensPerMib();
+	/** 排队状态快照提供方；为 null 时只上报本类已知的“已接收未开始”任务。 */
+	private volatile QueueSnapshotProvider queueSnapshotProvider;
 
 	/** 模型类型 → 请求处理器。 */
 	private final Map<ModelType, RequestHandler> handlers = new ConcurrentHashMap<>();
@@ -319,6 +686,21 @@ public class LocalModelClient {
 	 * </p>
 	 */
 	private final Set<String> flags = ConcurrentHashMap.newKeySet();
+
+	/**
+	 * 被管理页显式禁用的服务类型。
+	 * <p>
+	 * 与“本地服务暂时不可用”区分：这里代表运维在管理页上的明确选择，禁用后：
+	 * 不向服务器声明该能力、健康检查不会把它重新加回、收到的残留请求直接拒绝并记录。
+	 * </p>
+	 */
+	private final Set<ModelType> adminDisabled = ConcurrentHashMap.newKeySet();
+
+	/** 调用记录监听器；未启用记录时为 null。 */
+	private volatile InvocationListener invocationListener;
+
+	/** 各服务当前正在执行的请求数（用于管理页展示“执行中”）。 */
+	private final Map<ModelType, AtomicInteger> activeByType = new ConcurrentHashMap<>();
 
 	/** 当前网络传输；重连时会被替换。 */
 	private volatile LocalModelTransport transport;
@@ -370,6 +752,15 @@ public class LocalModelClient {
 	private final AtomicLong outboxBytes = new AtomicLong();
 	/** 正在接收的请求分块：reqid → 组装器。 */
 	private final Map<String, FileChunkAssembler> pendingRequests = new ConcurrentHashMap<>();
+	/**
+	 * 正在执行/排队中的任务：reqid → 任务状态。
+	 * <p>
+	 * 服务器发来 {@code cancel} 报文时按 reqid 找到任务，按“是否已经开始消费本地模型”
+	 * 决定返还比例（排队阶段固定为 1），已执行的任务再交给处理器的
+	 * {@link RequestHandler#cancel(CancelRequest)} 判断能不能停。
+	 * </p>
+	 */
+	private final Map<String, ActiveTask> activeTasks = new ConcurrentHashMap<>();
 	/** 请求分块超时清理只启动一次。 */
 	private final AtomicBoolean requestCleanupStarted = new AtomicBoolean(false);
 
@@ -415,8 +806,14 @@ public class LocalModelClient {
 		this.reconnectIntervalMs = reconnectIntervalMs;
 		// 本客户端实现分块收发：始终声明分块/大报文能力（flags=chunked）
 		this.flags.add(LocalModelProtocol.FLAG_CHUNKED);
+		// 本客户端支持取消：服务器因此才会下发 cancel 报文（未声明的连接不会被要求取消）
+		this.flags.add(LocalModelProtocol.FLAG_CANCEL);
 		// 附件按需从同一条 WebSocket 连接拉取（LMA1 分块），不走额外 HTTP 端口
 		this.attachmentFetcher = this::fetchAttachment;
+		// 定期把排队状态（当前队列顺序 + 执行中任务）上报服务器：服务器据此核对已下发但
+		// 在客户端队列里连续两次都找不到的任务，直接判定失败，不必等到超时。
+		progressTimer.scheduleWithFixedDelay(this::reportQueueState, queueReportIntervalMs,
+				queueReportIntervalMs, TimeUnit.MILLISECONDS);
 	}
 
 	/** 拉取附件的实现。 */
@@ -447,6 +844,15 @@ public class LocalModelClient {
 		return fileCache;
 	}
 
+	/**
+	 * 结果对象存储：结果超过阈值时上传到这里，只回传 url 与文件 id。
+	 * <p>
+	 * 由 {@link com.khjxiaogu.aiwuxia.LocalModelConnectionService} 按配置注入；null 表示不启用，
+	 * 所有结果仍按字节回传。
+	 * </p>
+	 */
+	private volatile ObjectStorageProvider resultStorage;
+
 	/** 读取进度心跳间隔，非法值回退到默认值。 */
 	private static long readProgressInterval() {
 		String raw = System.getProperty("localModelProgressIntervalMs", "").trim();
@@ -459,6 +865,88 @@ public class LocalModelClient {
 		} catch (NumberFormatException ex) {
 			return DEFAULT_PROGRESS_INTERVAL_MS;
 		}
+	}
+
+	/** 读取排队状态上报间隔，非法值回退到默认值。 */
+	private static long readQueueReportInterval() {
+		String raw = System.getProperty("localModelQueueReportMs", "").trim();
+		if (raw.isEmpty()) {
+			return DEFAULT_QUEUE_REPORT_INTERVAL_MS;
+		}
+		try {
+			long value = Long.parseLong(raw);
+			return value >= 1000L ? value : DEFAULT_QUEUE_REPORT_INTERVAL_MS;
+		} catch (NumberFormatException ex) {
+			return DEFAULT_QUEUE_REPORT_INTERVAL_MS;
+		}
+	}
+
+	/**
+	 * 读取“结果改用对象存储 url+id 回传”的大小阈值。
+	 * <p>
+	 * 配置：{@code -DlocalModelUrlResultKib}（KiB），默认 {@value #DEFAULT_URL_RESULT_KIB} KiB；
+	 * 0 或负数表示关闭（结果始终按字节回传）。没有配置结果对象存储时该阈值不生效。
+	 * </p>
+	 *
+	 * @return 阈值字节数；关闭时返回 -1
+	 */
+	private static long readUrlResultThreshold() {
+		String raw = System.getProperty("localModelUrlResultKib", "").trim();
+		long kib = DEFAULT_URL_RESULT_KIB;
+		if (!raw.isEmpty()) {
+			try {
+				kib = Long.parseLong(raw);
+			} catch (NumberFormatException ex) {
+				kib = DEFAULT_URL_RESULT_KIB;
+			}
+		}
+		return kib <= 0L ? -1L : kib * 1024L;
+	}
+
+	/**
+	 * 读取对象存储费费率（token/MiB）。
+	 * <p>
+	 * 配置：{@code -DlocalModelStorageTokensPerMib}，默认
+	 * {@value com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageFeeUsage#DEFAULT_TOKENS_PER_MIB}；
+	 * 0 或负数表示不收费（仍然可以走 url/id 回传，只是不带费用）。
+	 * </p>
+	 *
+	 * @return 每 MiB 的 token 数；不收费时返回 0
+	 */
+	private static long readStorageTokensPerMib() {
+		String raw = System.getProperty("localModelStorageTokensPerMib", "").trim();
+		long rate = ObjectStorageFeeUsage.DEFAULT_TOKENS_PER_MIB;
+		if (!raw.isEmpty()) {
+			try {
+				rate = Long.parseLong(raw);
+			} catch (NumberFormatException ex) {
+				rate = ObjectStorageFeeUsage.DEFAULT_TOKENS_PER_MIB;
+			}
+		}
+		return Math.max(0L, rate);
+	}
+
+	/**
+	 * 注入结果对象存储：结果超过 {@code localModelUrlResultKib} 阈值时上传到这里，
+	 * 只回传 url 与文件 id。
+	 *
+	 * @param storage 对象存储，null 表示不上传（结果始终按字节回传）
+	 * @return 本对象，便于链式调用
+	 */
+	public LocalModelClient setResultStorage(ObjectStorageProvider storage) {
+		this.resultStorage = storage;
+		return this;
+	}
+
+	/**
+	 * 注入排队状态快照提供方。
+	 *
+	 * @param provider 快照提供方，null 表示只上报本类已知的排队任务
+	 * @return 本对象，便于链式调用
+	 */
+	public LocalModelClient setQueueSnapshotProvider(QueueSnapshotProvider provider) {
+		this.queueSnapshotProvider = provider;
+		return this;
 	}
 
 	// ==================== 能力集合 / 处理器 ====================
@@ -495,8 +983,83 @@ public class LocalModelClient {
 			healthChecks.put(type, healthCheck);
 			healthFailures.put(type, new AtomicInteger());
 		}
-		modelTypes.add(type);
+		// 已被管理页禁用时不声明能力：注册只影响“能不能处理”，最终能力集合由开关决定
+		if (!adminDisabled.contains(type)) {
+			modelTypes.add(type);
+		}
 		return this;
+	}
+
+	/**
+	 * 注入调用记录监听器。
+	 *
+	 * @param listener 监听器，null 表示不记录
+	 * @return 本对象，便于链式调用
+	 */
+	public LocalModelClient setInvocationListener(InvocationListener listener) {
+		this.invocationListener = listener;
+		return this;
+	}
+
+	/**
+	 * 运行期在管理页启用或禁用一个服务。
+	 * <p>
+	 * 禁用会立即把该类型移出能力集合（发送 {@code capabilities} 报文），并让健康检查不再把它加回；
+	 * 启用则重新加入能力集合。无论是否已连接都生效，重连时新的能力集会写进 {@code model_type} 参数。
+	 * </p>
+	 *
+	 * @param type    服务类型
+	 * @param enabled true 启用，false 禁用
+	 */
+	public void setAdminEnabled(ModelType type, boolean enabled) {
+		if (type == null) {
+			return;
+		}
+		boolean changed = enabled ? adminDisabled.remove(type) : adminDisabled.add(type);
+		if (!changed) {
+			return;
+		}
+		if (!enabled) {
+			boolean removed = modelTypes.remove(type);
+			System.out.println("[LocalModelClient] 管理页禁用服务：" + type
+					+ (removed ? "，已从能力集合移除" : "（本地服务本来就没有声明该能力）")
+					+ "，当前能力集合=" + getModelTypeNames());
+			sendCapabilitiesIfOpen();
+			return;
+		}
+		if (!handlers.containsKey(type)) {
+			System.out.println("[LocalModelClient] 管理页启用服务：" + type + "（尚无处理器，注册后生效）");
+			return;
+		}
+		// 健康检查仍以本地服务真实状态为准：本机服务不可用时，下一轮检查会再次移出
+		boolean added = modelTypes.add(type);
+		System.out.println("[LocalModelClient] 管理页启用服务：" + type
+				+ (added ? "，已加入能力集合" : "（能力集合里已存在）") + "，当前能力集合=" + getModelTypeNames());
+		sendCapabilitiesIfOpen();
+	}
+
+	/**
+	 * 该服务是否被管理页显式启用（默认启用）。
+	 *
+	 * @param type 服务类型
+	 * @return 未被管理页禁用时返回 true
+	 */
+	public boolean isAdminEnabled(ModelType type) {
+		return type != null && !adminDisabled.contains(type);
+	}
+
+	/**
+	 * 某个服务当前正在执行的请求数。
+	 *
+	 * @param type 服务类型
+	 * @return 执行中的请求数
+	 */
+	public int getActiveCount(ModelType type) {
+		if (type == null) {
+			return 0;
+		}
+		AtomicInteger counter = activeByType.get(type);
+		return counter == null ? 0 : counter.get();
 	}
 
 	/** 当前能力集合（只读快照，保持注册顺序）。 */
@@ -531,7 +1094,7 @@ public class LocalModelClient {
 		Set<ModelType> updated = new LinkedHashSet<>();
 		if (types != null) {
 			for (ModelType type : types) {
-				if (type != null && handlers.containsKey(type)) {
+				if (type != null && handlers.containsKey(type) && !adminDisabled.contains(type)) {
 					updated.add(type);
 				}
 			}
@@ -570,6 +1133,10 @@ public class LocalModelClient {
 	 */
 	public void setTypeEnabled(ModelType type, boolean enabled) {
 		if (type == null || !handlers.containsKey(type)) {
+			return;
+		}
+		// 管理页禁用是更高优先级的选择：内部逻辑（例如 audio 的初始判断）不能把它重新打开
+		if (enabled && adminDisabled.contains(type)) {
 			return;
 		}
 		boolean changed = enabled ? modelTypes.add(type) : modelTypes.remove(type);
@@ -724,6 +1291,15 @@ public class LocalModelClient {
 	}
 
 	/**
+	 * 客户端标识：同一进程内稳定，重连后保持不变，用于在管理页区分不同的部署通道。
+	 *
+	 * @return 客户端标识
+	 */
+	public String getClientId() {
+		return clientId;
+	}
+
+	/**
 	 * 安排一次重连。
 	 * <p>
 	 * 使用去重标志保证同一时刻只有一个重连任务；重连失败会在任务内再次安排，
@@ -808,6 +1384,7 @@ public class LocalModelClient {
 		handlerExecutor.shutdownNow();
 		clearOutbox();
 		pendingRequests.clear();
+		activeTasks.clear();
 		LocalModelTransport current = transport;
 		if (current != null) {
 			try {
@@ -846,6 +1423,10 @@ public class LocalModelClient {
 		}
 		for (Map.Entry<ModelType, HealthCheck> entry : healthChecks.entrySet()) {
 			ModelType type = entry.getKey();
+			// 管理页显式禁用时不探测、也不自动补报，避免用户的选择被健康检查覆盖
+			if (adminDisabled.contains(type)) {
+				continue;
+			}
 			boolean healthy;
 			String failureReason = null;
 			try {
@@ -1065,11 +1646,16 @@ public class LocalModelClient {
 			}
 			// 下载失败：继续走 attachment.get，服务端可能登记了兜底字节来源
 		}
-		// 4. 向服务端拉取
+		// 4. 向服务端拉取；同一个 reqid+附件 id 的并发请求共用一次拉取
 		String key = reqid + "|" + ref.id;
 		CompletableFuture<byte[]> future = new CompletableFuture<>();
-		pendingAttachments.put(key, future);
-		sendReply(LocalModelProtocol.attachmentGet(reqid, ref.id));
+		CompletableFuture<byte[]> existing = pendingAttachments.putIfAbsent(key, future);
+		boolean owner = existing == null;
+		if (!owner) {
+			future = existing;
+		} else {
+			sendReply(LocalModelProtocol.attachmentGet(reqid, ref.id));
+		}
 		byte[] data;
 		try {
 			data = future.get(ATTACHMENT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
@@ -1083,8 +1669,11 @@ public class LocalModelClient {
 			throw new IOException(LocalModelProtocol.attachmentErrorMessage("拉取附件失败："
 					+ (cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage())), cause);
 		} finally {
-			pendingAttachments.remove(key);
-			attachmentAssemblers.remove(key);
+			// 拉取状态归发起请求的一方管理；共享同一 future 的等待方超时不能清掉发起方的状态
+			if (owner) {
+				pendingAttachments.remove(key, future);
+				attachmentAssemblers.remove(key);
+			}
 		}
 		if (cache != null && data != null && data.length > 0) {
 			// 输入附件也落盘：同一份文件再次出现时（哪怕换了附件 id）可以直接命中
@@ -1221,22 +1810,45 @@ public class LocalModelClient {
 			completeAttachmentWithError(request);
 			return;
 		}
+		if (LocalModelProtocol.isCancel(request)) {
+			// 服务器请求取消任务：按任务实际状态与处理器的实现决定能否取消，并回执返还比例
+			handleCancelRequest(request);
+			return;
+		}
+		if (LocalModelProtocol.isCancelResult(request)) {
+			// 取消回执只由连接器发给服务器；这里收到说明对端行为异常，忽略即可
+			return;
+		}
 		String reqid = LocalModelProtocol.reqid(request);
 		if (reqid.isEmpty()) {
 			return;
 		}
 		String typeName = LocalModelProtocol.requestModelType(request);
 		ModelType modelType = ModelType.fromString(typeName);
+		int requestChars = message == null ? 0 : message.length();
 		RequestHandler handler = modelType == null ? null : handlers.get(modelType);
 		// 报文长度、path、来源服务器一并打印：连接器可能同时接入多个服务器，
 		// 排查“结果投错接收端”时必须能看出这条任务是从哪来的
 		System.out.println("[LocalModelClient] received request: " + reqid + " type=" + typeName
-				+ " 报文=" + (message == null ? 0 : message.length()) + "B 来源=" + serverUri
+				+ " 报文=" + requestChars + "字 来源=" + serverUri
 				+ (request.has("path") && !request.get("path").isJsonNull()
 						? " path=" + request.get("path").getAsString() : ""));
+		// 管理页显式禁用的服务：即使服务器还按旧能力集合发来请求，也直接拒绝并记录
+		if (modelType != null && adminDisabled.contains(modelType)) {
+			System.out.println("[LocalModelClient] 服务已在管理页禁用，拒绝请求：reqid=" + reqid + " type="
+					+ typeName);
+			record(modelType, reqid, LocalModelInvocation.STATUS_REJECTED, System.currentTimeMillis(), requestChars,
+					0L, null, "服务已被管理页禁用");
+			sendReply(LocalModelProtocol.error(reqid, "service disabled: " + typeName));
+			return;
+		}
 		if (handler == null) {
 			System.err.println("[LocalModelClient] 没有该模型类型的处理器，回错误：reqid=" + reqid + " type="
 					+ typeName + " 已注册=" + getModelTypeNames());
+			if (modelType != null) {
+				record(modelType, reqid, LocalModelInvocation.STATUS_ERROR, System.currentTimeMillis(), requestChars,
+						0L, null, "no handler for model type: " + typeName);
+			}
 			sendReply(LocalModelProtocol.error(reqid, "no handler for model type: " + typeName));
 			return;
 		}
@@ -1245,40 +1857,173 @@ public class LocalModelClient {
 		// 同时记住请求来自哪条连接：结果、进度、错误都必须回给同一个接收端，
 		// 不能因为期间发生了重连就发到新连接上。
 		final LocalModelTransport source = transport;
+		// 先登记任务再提交线程：取消报文可能在任务开始执行前就到达，必须先找得到它
+		ActiveTask task = new ActiveTask(reqid, modelType, typeName, source,
+				LocalModelProtocol.caller(request));
+		ActiveTask previous = activeTasks.put(reqid, task);
+		if (previous != null) {
+			System.err.println("[LocalModelClient] 同一个 reqid 有任务正在执行，取消将按最新任务处理：reqid=" + reqid);
+		}
 		try {
-			handlerExecutor.execute(() -> handleRequest(handler, reqid, typeName, request, source));
+			handlerExecutor.execute(() -> handleRequest(handler, task, request, requestChars));
 		} catch (RejectedExecutionException ex) {
 			// 客户端已关闭：把失败回传给服务器，避免它白等到超时
+			activeTasks.remove(reqid, task);
 			System.err.println("[LocalModelClient] 处理线程已关闭，拒绝任务：reqid=" + reqid + " type=" + typeName);
+			if (modelType != null) {
+				record(modelType, reqid, LocalModelInvocation.STATUS_ERROR, System.currentTimeMillis(), requestChars,
+						0L, null, "client is closing");
+			}
 			sendReply(source, LocalModelProtocol.error(reqid, "client is closing"));
 		}
 	}
 
 	/**
-	 * 在处理器线程上执行一条模型请求，并回传结果或错误。
+	 * 处理服务器的取消请求。
+	 * <p>
+	 * 规则与协议一致：
+	 * </p>
+	 * <ol>
+	 *   <li>任务不存在或已经结束：回执 {@code success=false}，服务端不能退款；</li>
+	 *   <li>任务还在排队、没有开始调用本地模型：直接取消，返还比例<b>固定为 1</b>；</li>
+	 *   <li>任务已经执行：交给处理器的 {@link RequestHandler#cancel(CancelRequest)} 判断
+	 *       （例如本地软件支持中断就取消，不支持就拒绝），成功时使用处理器给出的返还比例。</li>
+	 * </ol>
+	 * <p>
+	 * 回执与任务结果都回给请求来源连接：连接器可能同时接入多个服务器，取消结果不能投错接收端。
+	 * </p>
 	 *
-	 * @param handler  模型类型的处理器
-	 * @param reqid    请求 ID
-	 * @param typeName 模型类型名（日志用）
-	 * @param request  完整请求
-	 * @param source   收到该请求的连接；结果只回传给这条连接
+	 * @param request 取消报文
 	 */
-	private void handleRequest(RequestHandler handler, String reqid, String typeName, JsonObject request,
-			LocalModelTransport source) {
+	private void handleCancelRequest(JsonObject request) {
+		String reqid = LocalModelProtocol.reqid(request);
+		if (reqid.isEmpty()) {
+			System.err.println("[LocalModelClient] 收到缺少 reqid 的取消报文，已忽略");
+			return;
+		}
+		String reason = LocalModelProtocol.cancelReason(request);
+		ActiveTask task = activeTasks.get(reqid);
+		if (task == null) {
+			System.out.println("[LocalModelClient] 取消请求找不到任务（可能已完成或已超时）：reqid=" + reqid
+					+ " 来源=" + serverUri);
+			sendReply(transport, LocalModelProtocol.cancelResult(reqid, false, 0d, "任务不存在或已经结束"));
+			return;
+		}
+		// 幂等：重复取消直接回同一个结果，避免服务器重复等待
+		if (task.cancelled.get()) {
+			sendReply(task.source, LocalModelProtocol.cancelResult(reqid, true, task.refund, task.cancelDetail));
+			return;
+		}
+		LocalModelTransport target = task.source == null ? transport : task.source;
+		// 还没有开始调用本地模型（排队中，或被资源锁挡住）：没有产生消费，全额返还
+		if (!task.consuming) {
+			acceptCancel(task, 1d, reason.isEmpty() ? "排队中取消，未开始调用本地模型" : reason);
+			return;
+		}
+		RequestHandler handler = task.type == null ? null : handlers.get(task.type);
+		if (handler == null) {
+			sendReply(target, LocalModelProtocol.cancelResult(reqid, false, 0d, "没有该模型类型的处理器，无法取消"));
+			return;
+		}
+		CancelDecision decision;
+		try {
+			decision = handler.cancel(new CancelRequest(reqid, task.type, task.typeName, false, task.state.status,
+					reason));
+		} catch (Throwable t) {
+			System.err.println("[LocalModelClient] 处理器取消回调出错，按不可取消处理：reqid=" + reqid + " 错误=" + t);
+			decision = CancelDecision.reject("取消回调出错：" + rootMessage(t));
+		}
+		if (decision == null || !decision.isCancelled()) {
+			String detail = decision == null || decision.getDetail().isEmpty() ? "执行方无法取消该任务"
+					: decision.getDetail();
+			System.out.println("[LocalModelClient] 任务无法取消：reqid=" + reqid + " type=" + task.typeName + "（"
+					+ detail + "）");
+			sendReply(target, LocalModelProtocol.cancelResult(reqid, false, 0d, detail));
+			return;
+		}
+		acceptCancel(task, decision.getRefund(), decision.getDetail());
+	}
+
+	/**
+	 * 接受一次取消：标记任务已取消、回执服务端并打断处理线程。
+	 * <p>
+	 * 处理线程被中断后，阻塞的本地调用通常会以中断异常结束；处理器返回的结果不会再回传
+	 * （服务器已经按“已取消”结束等待），调用记录标记为 {@code cancelled}。
+	 * </p>
+	 *
+	 * @param task   任务
+	 * @param refund 未消费部分返还比例
+	 * @param detail 说明，可为 null
+	 */
+	private void acceptCancel(ActiveTask task, double refund, String detail) {
+		double ratio = Double.isNaN(refund) ? 0d : Math.max(0d, Math.min(1d, refund));
+		task.refund = ratio;
+		task.cancelDetail = detail == null ? "" : detail;
+		task.cancelled.set(true);
+		System.out.println("[LocalModelClient] 任务已取消：reqid=" + task.reqid + " type=" + task.typeName
+				+ " 返还比例=" + Math.round(ratio * 100d) + "%" + (detail == null || detail.isEmpty() ? "" : "（" + detail + "）"));
+		sendReply(task.source == null ? transport : task.source,
+				LocalModelProtocol.cancelResult(task.reqid, true, ratio, detail));
+		Thread thread = task.thread;
+		if (thread != null && thread != Thread.currentThread()) {
+			// 打断只是为了尽快放弃等待/轮询：处理器自己决定是否响应中断
+			thread.interrupt();
+		}
+	}
+
+	/**
+	 * 在处理器线程上执行一条模型请求，并回传结果或错误。
+	 * <p>
+	 * 每次处理都会通过 {@link InvocationListener} 记录调用：开始时先落一条 {@code running} 记录
+	 * （进程中途崩溃也能留下痕迹），结束时把同一条更新为最终状态（成功、外部回传、失败、取消）。
+	 * 记录本身不参与结果回传；开始记录的写入是同步的，保证任务真正开始前已经落库。
+	 * </p>
+	 * <p>
+	 * 任务执行期间可能被服务端取消（{@link #handleCancelRequest(JsonObject)}）：取消成功后
+	 * 处理器产出的结果不再回传（服务端已经按“已取消”结束等待），避免一次已取消的任务又补上
+	 * 一个结果、把服务端状态弄乱。
+	 * </p>
+	 *
+	 * @param handler      模型类型的处理器
+	 * @param task         任务状态（含 reqid、模型类型、来源连接）
+	 * @param request      完整请求
+	 * @param requestChars 请求文本长度（字符数）
+	 */
+	private void handleRequest(RequestHandler handler, ActiveTask task, JsonObject request, int requestChars) {
+		final String reqid = task.reqid;
+		final ModelType modelType = task.type;
+		final String typeName = task.typeName;
+		final LocalModelTransport source = task.source;
+		task.thread = Thread.currentThread();
+		long startedAt = System.currentTimeMillis();
+		// 先落一条 running 记录：即使进程在任务中途崩溃，管理页也能看到这个任务开始过
+		long recordId = startRecord(modelType, reqid, startedAt, requestChars);
+		if (modelType != null) {
+			activeByType.computeIfAbsent(modelType, k -> new AtomicInteger()).incrementAndGet();
+		}
+		String status = LocalModelInvocation.STATUS_ERROR;
+		long resultBytes = 0L;
+		String format = null;
+		String error = null;
 		try {
 			activeRequests.incrementAndGet();
-			ProgressState state = new ProgressState();
-			final String taskTypeName = typeName;
+			if (task.cancelled.get()) {
+				// 还没开始处理就已经被取消（例如排队期间取消）：不调用本地模型，直接结束
+				System.out.println("[LocalModelClient] 任务在开始执行前已取消，跳过：reqid=" + reqid + " type=" + typeName);
+				status = LocalModelInvocation.STATUS_CANCELLED;
+				error = cancelRecordText(task);
+				return;
+			}
 			// 同一个 Reporter 既负责处理器的即时上报，也负责空闲时的心跳，避免两边状态各自为政
-			Reporter reporter = new Reporter(source, reqid, state);
+			Reporter reporter = new Reporter(task);
 			ScheduledFuture<?> heartbeat = progressTimer.scheduleWithFixedDelay(
 					reporter::heartbeat, progressIntervalMs, progressIntervalMs, TimeUnit.MILLISECONDS);
 			// 长任务提示：请求已经离开读线程，这里只用于说明本地软件仍在生成
 			ScheduledFuture<?> longTaskWarning = progressTimer.schedule(
 					() -> System.out.println("[LocalModelClient] 任务已执行 " + (LONG_TASK_WARN_MS / 1000)
-							+ "s 仍未返回，本地软件仍在生成：reqid=" + reqid + " type=" + taskTypeName),
+							+ "s 仍未返回，本地软件仍在生成：reqid=" + reqid + " type=" + typeName),
 					LONG_TASK_WARN_MS, TimeUnit.MILLISECONDS);
-			long startedAt = System.currentTimeMillis();
+			long executeStart = System.currentTimeMillis();
 			// 统一解码：新协议得到类型化参数与附件引用，旧报文由编解码器兜底解析
 			LocalModelCall<?> call;
 			try {
@@ -1288,8 +2033,8 @@ public class LocalModelClient {
 						+ " 错误=" + ex);
 				longTaskWarning.cancel(false);
 				heartbeat.cancel(false);
-				activeRequests.decrementAndGet();
-				sendReply(source, LocalModelProtocol.error(reqid, "bad request: " + rootMessage(ex)));
+				error = "bad request: " + rootMessage(ex);
+				sendReply(source, LocalModelProtocol.error(reqid, error));
 				return;
 			}
 			Response response;
@@ -1298,33 +2043,235 @@ public class LocalModelClient {
 			} finally {
 				longTaskWarning.cancel(false);
 				heartbeat.cancel(false);
-				activeRequests.decrementAndGet();
 			}
-			long elapsed = System.currentTimeMillis() - startedAt;
+			long elapsed = System.currentTimeMillis() - executeStart;
+			if (task.cancelled.get()) {
+				// 已取消：结果丢弃，服务端已按取消结束等待
+				System.out.println("[LocalModelClient] 任务已取消，丢弃处理结果：reqid=" + reqid + " type=" + typeName
+						+ " 用时=" + elapsed + "ms");
+				status = LocalModelInvocation.STATUS_CANCELLED;
+				error = cancelRecordText(task);
+				return;
+			}
 			System.out.println("[LocalModelClient] 处理完成：reqid=" + reqid + " type=" + typeName + " 用时="
 					+ elapsed + "ms 结果=" + (response == null ? "null"
 							: (response.external ? "external"
-									: (response.data == null ? "null" : response.data.length + "B/" + response.format))));
+									: (response.isUrlBacked() ? "url+id/" + response.size + "B"
+											: (response.data == null ? "null"
+													: response.data.length + "B/" + response.format)))));
 			if (response != null && response.external) {
 				// 结果由本地服务经其它通道回传（例如 localemp.py 的 HTTP 回调），这里不能回复
+				status = LocalModelInvocation.STATUS_EXTERNAL;
 				return;
 			}
-			if (response != null && response.data != null) {
-				// 先落盘再回传：即使回传途中断开/重连，下一次用同一份内容做输入时也能直接命中
-				cacheOutput(reqid, response.data, response.format);
-				// 文件按二进制分块发送，每块内容体最大 5 MiB，不再塞进文本 JSON 的 Base64
-				sendFileChunks(source, reqid, response.format, response.data);
+			if (response != null && response.isUrlBacked()) {
+				// 处理器直接给出对象存储 url + 文件 id：不回传文件本身（也不是本客户端上传的，不带对象存储费）
+				status = LocalModelInvocation.STATUS_OK;
+				format = response.format;
+				resultBytes = response.size > 0L ? response.size : 0L;
+				System.out.println("[LocalModelClient] 结果按对象存储 url+id 回传：reqid=" + reqid + " id="
+						+ response.fileId + " 大小=" + response.size + "B url=" + RemoteUrl.shortUrl(response.url));
+				sendReply(source, LocalModelProtocol.resultUrl(reqid, response.fileId, response.url, response.format,
+						response.contentType, response.size, response.storageTokens));
+			} else if (response != null && response.data != null) {
+				// 超过阈值且配置了结果对象存储时，改用 url+id 回传（大文件不再走 WebSocket）
+				Response uploaded = uploadAsUrlResult(response);
+				if (uploaded != null) {
+					status = LocalModelInvocation.STATUS_OK;
+					format = uploaded.format;
+					resultBytes = uploaded.size > 0L ? uploaded.size : 0L;
+					// 本地也留一份内容缓存：这个 id 以后作为附件复用时可以直接命中，不再下载 url
+					cacheOutput(reqid, response.data, response.format);
+					sendReply(source, LocalModelProtocol.resultUrl(reqid, uploaded.fileId, uploaded.url,
+							uploaded.format, uploaded.contentType, uploaded.size, uploaded.storageTokens));
+				} else {
+					status = LocalModelInvocation.STATUS_OK;
+					format = response.format;
+					resultBytes = response.data.length;
+					// 先落盘再回传：即使回传途中断开/重连，下一次用同一份内容做输入时也能直接命中
+					cacheOutput(reqid, response.data, response.format);
+					// 文件按二进制分块发送，每块内容体最大 5 MiB，不再塞进文本 JSON 的 Base64
+					sendFileChunks(source, reqid, response.format, response.data);
+				}
 			} else {
+				error = "handler returned null";
 				System.err.println("[LocalModelClient] 处理器没有返回结果，回错误：reqid=" + reqid);
-				sendReply(source, LocalModelProtocol.error(reqid, "handler returned null"));
+				sendReply(source, LocalModelProtocol.error(reqid, error));
 			}
 		} catch (Exception e) {
+			if (task.cancelled.get()) {
+				// 取消时本类会打断处理线程：阻塞中的本地调用以中断异常结束属于预期结果
+				System.out.println("[LocalModelClient] 任务已取消（处理线程结束）：reqid=" + reqid + " type=" + typeName);
+				status = LocalModelInvocation.STATUS_CANCELLED;
+				error = cancelRecordText(task);
+				return;
+			}
+			error = errorMessage(e);
 			System.err.println("[LocalModelClient] 处理请求出错：reqid=" + reqid + " 错误=" + e);
 			e.printStackTrace();
 			if (!reqid.isEmpty()) {
 				// 把真实原因回传给服务端，避免只看到笼统的 "handler error"；错误同样回到请求来源连接
-				sendReply(source, LocalModelProtocol.error(reqid, errorMessage(e)));
+				sendReply(source, LocalModelProtocol.error(reqid, error));
 			}
+		} finally {
+			activeRequests.decrementAndGet();
+			if (modelType != null) {
+				AtomicInteger counter = activeByType.get(modelType);
+				if (counter != null) {
+					counter.decrementAndGet();
+				}
+			}
+			activeTasks.remove(reqid, task);
+			finishRecord(recordId, modelType, reqid, status, startedAt, requestChars, resultBytes, format, error);
+		}
+	}
+
+	/**
+	 * 结果超过阈值时上传到对象存储，改成“url + 文件 id”回传。
+	 * <p>
+	 * 只在上传成功且对象存储能给出 http(s) 地址时才返回结果；任何一步失败都返回 null，
+	 * 调用方退回原来的分块字节回传，保证功能不会因为对象存储不可用而失败。
+	 * </p>
+	 *
+	 * @param response 处理器的字节结果
+	 * @return URL 模式响应；不满足条件或上传失败时返回 null
+	 */
+	private Response uploadAsUrlResult(Response response) {
+		long threshold = urlResultThresholdBytes;
+		ObjectStorageProvider storage = resultStorage;
+		if (threshold < 0L || storage == null || response == null || response.data == null) {
+			return null;
+		}
+		if (response.data.length <= threshold) {
+			return null;
+		}
+		String extension = response.format == null ? "" : response.format.trim();
+		try {
+			String id = storage.uploadIfNotExists(response.data, extension, null);
+			if (id == null || id.isEmpty()) {
+				return null;
+			}
+			String url = storage.getHttpUrl(id, null);
+			if (url == null || url.trim().isEmpty()) {
+				System.err.println("[LocalModelClient] 对象存储没有可访问的 http 地址，结果仍按字节回传：id=" + id);
+				return null;
+			}
+			String contentType = "";
+			try {
+				contentType = storage.contentType(id, null);
+			} catch (Exception ignored) {
+				// 类型探测失败不影响回传，服务器会用 HEAD 再校验一次
+			}
+			// 对象存储费：只对“客户端自行上传”的 url/id 结果计费，按 MiB 向上取整
+			long tokens = 0L;
+			if (storageTokensPerMib > 0L) {
+				tokens = (response.data.length * storageTokensPerMib + (1024L * 1024L - 1L)) / (1024L * 1024L);
+			}
+			System.out.println("[LocalModelClient] 结果超过阈值（" + response.data.length + "B > " + threshold
+					+ "B），已上传对象存储，改用 url+id 回传：id=" + id + " url="
+					+ RemoteUrl.shortUrl(url) + (tokens > 0L ? " 对象存储费=" + tokens + "token" : ""));
+			return Response.urlBacked(id, url, response.format, contentType, response.data.length, tokens);
+		} catch (Exception ex) {
+			System.err.println("[LocalModelClient] 结果上传对象存储失败，退回字节回传：" + ex);
+			return null;
+		}
+	}
+
+	/**
+	 * 取消任务的调用记录说明：带上执行方给出的返还比例，便于在管理页核对退款。
+	 *
+	 * @param task 被取消的任务
+	 * @return 记录用说明
+	 */
+	private static String cancelRecordText(ActiveTask task) {
+		String detail = task == null ? "" : task.cancelDetail;
+		double ratio = task == null ? 0d : task.refund;
+		return "任务已取消（返还比例 " + Math.round(ratio * 100d) + "%）"
+				+ (detail == null || detail.isEmpty() ? "" : "：" + detail);
+	}
+
+	/**
+	 * 任务开始：写入一条 {@code running} 记录，返回行主键（0 表示未落库）。
+	 * <p>
+	 * 同步调用：任务真正开始前记录已经落库，进程中途崩溃也不会完全查不到这个任务。
+	 * 监听器未启用或写入失败时返回 0，结束时退回插入一条完整记录。
+	 * </p>
+	 *
+	 * @param type         服务类型
+	 * @param reqid        请求 ID
+	 * @param startedAt    开始时间（毫秒时间戳）
+	 * @param requestChars 请求文本长度（字符数）
+	 * @return 记录行主键；0 表示没有开始记录
+	 */
+	private long startRecord(ModelType type, String reqid, long startedAt, int requestChars) {
+		InvocationListener listener = invocationListener;
+		if (listener == null) {
+			return 0L;
+		}
+		try {
+			return listener.onStart(new LocalModelInvocation(reqid, type, clientId, serverUri.toString(),
+					LocalModelInvocation.STATUS_RUNNING, startedAt, startedAt, requestChars, 0L, null, null));
+		} catch (Throwable t) {
+			System.err.println("[LocalModelClient] 开始记录失败：" + t);
+			return 0L;
+		}
+	}
+
+	/**
+	 * 任务结束：把开始记录更新为最终状态。
+	 * <p>
+	 * 开始没有落库（{@code recordId<=0}，例如记录在任务开始后才启用）时，监听器会退回插入一条
+	 * 完整记录，保证每次调用仍有一条明细。
+	 * </p>
+	 *
+	 * @param recordId     开始记录的行主键，可为 0
+	 * @param type         服务类型
+	 * @param reqid        请求 ID
+	 * @param status       最终状态
+	 * @param startedAt    开始时间（毫秒时间戳）
+	 * @param requestChars 请求文本长度（字符数）
+	 * @param resultBytes  结果大小（字节）
+	 * @param format       结果格式
+	 * @param error        失败原因
+	 */
+	private void finishRecord(long recordId, ModelType type, String reqid, String status, long startedAt,
+			int requestChars, long resultBytes, String format, String error) {
+		InvocationListener listener = invocationListener;
+		if (listener == null) {
+			return;
+		}
+		try {
+			listener.onFinish(recordId, new LocalModelInvocation(reqid, type, clientId, serverUri.toString(), status,
+					startedAt, System.currentTimeMillis(), requestChars, resultBytes, format, error));
+		} catch (Throwable t) {
+			System.err.println("[LocalModelClient] 结束记录失败：" + t);
+		}
+	}
+
+	/**
+	 * 直接写入一条完整调用记录（用于没有走开始/结束两段式的路径，例如被管理页禁用、
+	 * 没有处理器等请求级拒绝）；未启用记录或监听器异常时静默忽略。
+	 *
+	 * @param type         服务类型
+	 * @param reqid        请求 ID
+	 * @param status       状态
+	 * @param startedAt    开始时间（毫秒时间戳）
+	 * @param requestChars 请求文本长度（字符数）
+	 * @param resultBytes  结果大小（字节）
+	 * @param format       结果格式
+	 * @param error        失败原因
+	 */
+	private void record(ModelType type, String reqid, String status, long startedAt, int requestChars,
+			long resultBytes, String format, String error) {
+		InvocationListener listener = invocationListener;
+		if (listener == null) {
+			return;
+		}
+		try {
+			listener.onInvocation(new LocalModelInvocation(reqid, type, clientId, serverUri.toString(), status,
+					startedAt, System.currentTimeMillis(), requestChars, resultBytes, format, error));
+		} catch (Throwable t) {
+			System.err.println("[LocalModelClient] 调用记录失败：" + t);
 		}
 	}
 
@@ -1520,6 +2467,15 @@ public class LocalModelClient {
 		}
 	}
 
+	/**
+	 * 正在补发的暂存结果 reqid。
+	 * <p>
+	 * 补发时这一条已经从暂存区取出，排队上报仍要把它算作“在本客户端”，
+	 * 避免服务端在这几秒里把它误判成任务丢失。
+	 * </p>
+	 */
+	private volatile String flushingReqid;
+
 	/** 把缓冲区里的结果按顺序补发到当前连接；中途再次断开就停下，剩下的等下次重连。 */
 	private void flushOutbox() {
 		LocalModelTransport current = transport;
@@ -1536,6 +2492,7 @@ public class LocalModelClient {
 				}
 				outboxBytes.addAndGet(-pending.size());
 			}
+			flushingReqid = pending.reqid;
 			boolean ok;
 			try {
 				if (pending.reply != null) {
@@ -1546,6 +2503,8 @@ public class LocalModelClient {
 				}
 			} catch (Throwable t) {
 				ok = false;
+			} finally {
+				flushingReqid = null;
 			}
 			if (!ok) {
 				synchronized (outboxLock) {
@@ -1587,18 +2546,114 @@ public class LocalModelClient {
 	}
 
 	/**
+	 * 定期把当前排队状态（各服务队列顺序 + 执行中任务）上报服务器。
+	 * <p>
+	 * 服务器据此核对已下发到本连接器的任务是否还在本地：一个“排队中”任务连续两次上报都不在
+	 * 这里，即判定任务失败，不必等超时。任务刚收到、处理器线程尚未把它排进服务队列时也会出现在
+	 * 上报里（按接收顺序排在对应类型后面）；已经执行完、但结果还在断线暂存区（等重连补发）的
+	 * 任务同样会出现在 {@code running} 里，避免服务端把“结果正在补发”误判成任务丢失。
+	 * </p>
+	 */
+	private void reportQueueState() {
+		if (closed) {
+			return;
+		}
+		reportQueueStateSafely();
+	}
+
+	/** 执行一次排队状态上报；任何异常都只记录，保证定时任务不会被中断。 */
+	private void reportQueueStateSafely() {
+		try {
+			sendQueueState();
+		} catch (Throwable t) {
+			if (DEBUG) {
+				System.err.println("[LocalModelClient] 排队状态上报异常：" + t);
+			}
+		}
+	}
+
+	/** 组装并发送当前排队状态（整个节点一条队列，不按模型类型分组）。 */
+	private void sendQueueState() {
+		LocalModelTransport target = transport;
+		if (target == null || !target.isOpen()) {
+			return;
+		}
+		List<String> queued = new ArrayList<>();
+		Set<String> included = new HashSet<>();
+		QueueSnapshotProvider provider = queueSnapshotProvider;
+		if (provider != null) {
+			try {
+				List<String> snapshot = provider.snapshotQueuedRequests();
+				if (snapshot != null) {
+					for (String reqid : snapshot) {
+						if (reqid != null && !reqid.isEmpty() && included.add(reqid)) {
+							queued.add(reqid);
+						}
+					}
+				}
+			} catch (Throwable t) {
+				System.err.println("[LocalModelClient] 读取排队快照失败：" + t);
+			}
+		}
+		// 已经收到但还没进入服务队列（处理器线程尚未开始时）的任务同样算“排队中”
+		List<ActiveTask> pending = new ArrayList<>();
+		List<String> running = new ArrayList<>();
+		for (ActiveTask task : activeTasks.values()) {
+			if (task.cancelled.get()) {
+				continue;
+			}
+			if (task.consuming) {
+				running.add(task.reqid);
+				continue;
+			}
+			if (included.add(task.reqid)) {
+				pending.add(task);
+			}
+		}
+		pending.sort((a, b) -> Long.compare(a.receivedAt, b.receivedAt));
+		for (ActiveTask task : pending) {
+			queued.add(task.reqid);
+		}
+		// 结果还在暂存区（任务已完成、但接收端断开，等重连补发）的 reqid 也要报上去：
+		// 否则服务端重连后做排队核对时看不到它，会把还在补发路上的结果直接判成“任务丢失”。
+		synchronized (outboxLock) {
+			for (PendingResult buffered : outbox) {
+				if (buffered.reqid != null && !buffered.reqid.isEmpty() && included.add(buffered.reqid)) {
+					running.add(buffered.reqid);
+				}
+			}
+		}
+		// 正在补发的那一条已经从 outbox 取出，同样要算“在本客户端”
+		String flushing = flushingReqid;
+		if (flushing != null && !flushing.isEmpty() && included.add(flushing)) {
+			running.add(flushing);
+		}
+		try {
+			target.send(LocalModelProtocol.queueState(queued, running).toString());
+			if (DEBUG) {
+				System.out.println("[LocalModelClient] 排队状态上报：queued=" + queued + " running=" + running);
+			}
+		} catch (Throwable t) {
+			if (DEBUG) {
+				System.err.println("[LocalModelClient] 排队状态上报失败：" + t);
+			}
+		}
+	}
+
+	/**
 	 * 把进度上报到请求来源连接。
 	 *
-	 * @param target 请求来源连接
-	 * @param reqid  请求 ID
-	 * @param status 状态
+	 * @param target   请求来源连接
+	 * @param reqid    请求 ID
+	 * @param status   状态
 	 * @param progress 进度比例，可为 null
-	 * @param detail 说明，可为 null
-	 * @param etaMs  预计总耗时（毫秒），可为 null
+	 * @param detail   说明，可为 null
+	 * @param etaMs    本任务预计总耗时（毫秒），可为 null
+	 * @param queueEtaMs 排队预计时长（毫秒，仅排队状态），可为 null
 	 * @return 是否成功发出
 	 */
 	private boolean reportProgress(LocalModelTransport target, String reqid, String status, Double progress,
-			String detail, Long etaMs) {
+			String detail, Long etaMs, Long queueEtaMs) {
 		if (target == null) {
 			if (DEBUG) {
 				System.err.println("[LocalModelClient] 无连接，进度未上报：reqid=" + reqid + " status=" + status);
@@ -1612,11 +2667,12 @@ public class LocalModelClient {
 			return false;
 		}
 		try {
-			target.send(LocalModelProtocol.progress(reqid, status, progress, detail, etaMs).toString());
+			target.send(LocalModelProtocol.progress(reqid, status, progress, detail, etaMs, queueEtaMs).toString());
 			if (DEBUG) {
 				System.out.println("[LocalModelClient] 进度上报：reqid=" + reqid + " status=" + status
 						+ (progress == null ? "" : " " + Math.round(progress * 100) + "%")
 						+ (etaMs == null || etaMs <= 0 ? "" : " eta=" + etaMs + "ms")
+						+ (queueEtaMs == null || queueEtaMs <= 0 ? "" : " queueEta=" + queueEtaMs + "ms")
 						+ (detail == null ? "" : "（" + detail + "）"));
 			}
 			return true;
@@ -1632,11 +2688,61 @@ public class LocalModelClient {
 		private volatile String status = LocalModelProtocol.STATUS_RUNNING;
 		private volatile Double progress;
 		private volatile Long etaMs;
+		private volatile Long queueEtaMs;
 		private volatile String detail;
+	}
+
+	/**
+	 * 一个正在处理的任务的状态：取消报文按 reqid 找到它。
+	 * <p>
+	 * {@link #consuming} 区分“排队/还没开始调用本地模型”与“已经开始执行”：前者取消时返还比例
+	 * 固定为 1（没有产生任何消费），后者交给处理器的取消钩子决定。
+	 * </p>
+	 */
+	private static final class ActiveTask {
+		/** 请求 ID。 */
+		final String reqid;
+		/** 模型类型；未知时为 null。 */
+		final ModelType type;
+		/** 模型类型名（小写）。 */
+		final String typeName;
+		/** 收到请求的连接：取消结果与任务结果都只回这条连接。 */
+		final LocalModelTransport source;
+		/** 服务器下发的调用者标识（随机值，用于同类任务按调用者轮转排队）；没有时为空串。 */
+		final String caller;
+		/** 收到请求的时间（毫秒时间戳），用于排队状态按接收顺序补充未入队任务。 */
+		final long receivedAt = System.currentTimeMillis();
+		/** 进度状态：取消判断需要知道当前是 queued 还是 running。 */
+		final ProgressState state = new ProgressState();
+		/** 是否已经被取消。 */
+		final AtomicBoolean cancelled = new AtomicBoolean(false);
+		/** 是否已经开始调用本地模型（处理器上报过 running/进度）。 */
+		private volatile boolean consuming;
+		/** 处理线程：确认取消后打断它，让阻塞中的本地调用尽快结束。 */
+		private volatile Thread thread;
+		/** 取消成功时执行方给出的未消费部分返还比例。 */
+		private volatile double refund;
+		/** 取消说明。 */
+		private volatile String cancelDetail = "";
+
+		private ActiveTask(String reqid, ModelType type, String typeName, LocalModelTransport source,
+				String caller) {
+			this.reqid = reqid;
+			this.type = type;
+			this.typeName = typeName == null ? "" : typeName;
+			this.source = source;
+			this.caller = caller == null ? "" : caller;
+		}
+
+		/** 处理器开始真正执行（已经下发本地软件）：此后取消要按处理器实现判断。 */
+		private void markConsuming() {
+			this.consuming = true;
+		}
 	}
 
 	/** 绑定 reqid 与来源连接的进度上报器。 */
 	private final class Reporter implements ProgressReporter {
+		private final ActiveTask task;
 		private final LocalModelTransport target;
 		private final String reqid;
 		private final ProgressState state;
@@ -1644,14 +2750,16 @@ public class LocalModelClient {
 		private String lastStatus;
 		private Double lastProgress;
 		private Long lastEtaMs;
+		private Long lastQueueEtaMs;
 		private String lastDetail;
 		/** 上一次成功发出的时间（毫秒）。 */
 		private long lastSentAt;
 
-		private Reporter(LocalModelTransport target, String reqid, ProgressState state) {
-			this.target = target;
-			this.reqid = reqid;
-			this.state = state;
+		private Reporter(ActiveTask task) {
+			this.task = task;
+			this.target = task.source;
+			this.reqid = task.reqid;
+			this.state = task.state;
 		}
 
 		/**
@@ -1669,6 +2777,7 @@ public class LocalModelClient {
 			boolean changed = !Objects.equals(state.status, lastStatus)
 					|| !Objects.equals(state.progress, lastProgress)
 					|| !Objects.equals(state.etaMs, lastEtaMs)
+					|| !Objects.equals(state.queueEtaMs, lastQueueEtaMs)
 					|| !Objects.equals(state.detail, lastDetail);
 			if (heartbeat) {
 				// 心跳只是为了续期：刚发过就不用再发
@@ -1683,10 +2792,12 @@ public class LocalModelClient {
 				// 本地服务没有更新进度：不重复发
 				return;
 			}
-			if (reportProgress(target, reqid, state.status, state.progress, state.detail, state.etaMs)) {
+			if (reportProgress(target, reqid, state.status, state.progress, state.detail, state.etaMs,
+					state.queueEtaMs)) {
 				lastStatus = state.status;
 				lastProgress = state.progress;
 				lastEtaMs = state.etaMs;
+				lastQueueEtaMs = state.queueEtaMs;
 				lastDetail = state.detail;
 				lastSentAt = now;
 			}
@@ -1697,6 +2808,17 @@ public class LocalModelClient {
 			state.status = LocalModelProtocol.STATUS_QUEUED;
 			state.progress = null;
 			state.etaMs = null;
+			state.queueEtaMs = null;
+			state.detail = detail;
+			publish(false);
+		}
+
+		@Override
+		public synchronized void queued(String detail, long queueEtaMs, long taskEtaMs) {
+			state.status = LocalModelProtocol.STATUS_QUEUED;
+			state.progress = null;
+			state.queueEtaMs = queueEtaMs > 0L ? Long.valueOf(queueEtaMs) : null;
+			state.etaMs = taskEtaMs > 0L ? Long.valueOf(taskEtaMs) : null;
 			state.detail = detail;
 			publish(false);
 		}
@@ -1708,8 +2830,10 @@ public class LocalModelClient {
 
 		@Override
 		public synchronized void running(String detail, long etaMs) {
+			task.markConsuming();
 			state.status = LocalModelProtocol.STATUS_RUNNING;
 			state.progress = null;
+			state.queueEtaMs = null;
 			state.etaMs = etaMs > 0 ? Long.valueOf(etaMs) : null;
 			state.detail = detail;
 			publish(false);
@@ -1722,13 +2846,30 @@ public class LocalModelClient {
 
 		@Override
 		public synchronized void progress(double ratio, String detail, long etaMs) {
+			task.markConsuming();
 			state.status = LocalModelProtocol.STATUS_RUNNING;
 			state.progress = ratio;
+			state.queueEtaMs = null;
 			if (etaMs > 0) {
 				state.etaMs = Long.valueOf(etaMs);
 			}
 			state.detail = detail;
 			publish(false);
+		}
+
+		@Override
+		public boolean isCancelled() {
+			return task.cancelled.get();
+		}
+
+		@Override
+		public String callerId() {
+			return task.caller;
+		}
+
+		@Override
+		public long arrivalTimeMs() {
+			return task.receivedAt;
 		}
 
 		/** 定时心跳：长时间没有上报时补一条，避免服务端判超时。 */

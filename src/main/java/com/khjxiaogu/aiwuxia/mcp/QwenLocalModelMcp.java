@@ -37,9 +37,11 @@ import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
+import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallPresenter;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModelReferences;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelServiceMessages;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
 import com.khjxiaogu.aiwuxia.modelproxy.api.AttachmentRef;
 import com.khjxiaogu.aiwuxia.modelproxy.api.LocalModelCall;
@@ -60,7 +62,7 @@ import com.khjxiaogu.aiwuxia.vision.QwenImageApi;
  * <ul>
  *   <li>工具进程不需要直接访问 ComfyUI，也不需要本机显卡；</li>
  *   <li>Qwen 与 SDXL / SVS 共用模型服务里的资源锁，不会同时抢显存；</li>
- *   <li>模型服务没启动时工具会直接提示“本地模型服务未连接”，而不是卡住。</li>
+ *   <li>模型服务没启动时工具会直接提示“Qwen 生图服务无可用节点”，而不是卡住。</li>
  * </ul>
  * <p>
  * 工具名与 {@link QwenImageMcp} 保持一致（{@value #TOOL_GENERATE} / {@value #TOOL_EDIT}），
@@ -134,12 +136,13 @@ public class QwenLocalModelMcp implements ToolProvider {
 						JsonConfig.getNonBlankString(jo, "negative", ""), size[0], size[1],
 						fast ? QwenImageApi.FAST_STEPS : QwenImageApi.DEFAULT_STEPS, QwenImageApi.DEFAULT_CFG,
 						QwenImageApi.randomSeed(), fast, List.of());
-				List<QwenImageApi.ImageResult> images = generate(LocalModelCall.qwen(reqid, params, null), job);
+				List<QwenImageApi.ImageResult> images = generate(LocalModelCall.qwen(reqid, params, null), job,
+						output == null ? null : output::addUsage);
 				return QwenImageMcp.uploadResults(tos, images, "图片生成成功", output);
 			} catch (IllegalArgumentException ex) {
 				return ToolResult.text("参数错误：" + ex.getMessage());
 			} catch (Throwable ex) {
-				return ToolResult.failure("Qwen Image 生成失败：" + failureMessage(ex));
+				return failure(ex);
 			}
 		})).build();
 	}
@@ -195,12 +198,13 @@ public class QwenLocalModelMcp implements ToolProvider {
 								fast ? QwenImageApi.FAST_STEPS : QwenImageApi.DEFAULT_STEPS,
 								QwenImageApi.DEFAULT_CFG, QwenImageApi.randomSeed(), fast, imageIds);
 						List<QwenImageApi.ImageResult> results = generate(
-								LocalModelCall.qwen(reqid, params, attachments), job);
+								LocalModelCall.qwen(reqid, params, attachments), job,
+								output == null ? null : output::addUsage);
 						return QwenImageMcp.uploadResults(tos, results, "图片生成成功", output);
 					} catch (IllegalArgumentException ex) {
 						return ToolResult.text("参数错误：" + ex.getMessage());
 					} catch (Throwable ex) {
-						return ToolResult.failure("Qwen Image 生成失败：" + failureMessage(ex));
+						return failure(ex);
 					}
 				}))
 				.build();
@@ -214,18 +218,23 @@ public class QwenLocalModelMcp implements ToolProvider {
 	 * @throws Exception 本地模型离线、超时或生成失败
 	 */
 	static List<QwenImageApi.ImageResult> generate(LocalModelCall<QwenParams> call,
-			Consumer<ToolProgress> sink) throws Exception {
+			Consumer<ToolProgress> sink, Consumer<UsageIntf<?>> usage) throws Exception {
 		long timeoutMillis = TimeUnit.MINUTES.toMillis(GENERATE_TIMEOUT_MINUTES);
 		ModelGenerationResult result = LocalModel.lhs.send(null, call, timeoutMillis, sink)
 				.get(timeoutMillis, TimeUnit.MILLISECONDS);
-		if (result == null || result.bodyData == null || result.bodyData.length == 0) {
+		if (result != null) {
+			// 对象存储费：只有客户端自行上传对象存储、按 url/id 返回的结果才带这笔费用
+			result.addStorageFee(usage);
+		}
+		byte[] data = result == null ? null : result.data();
+		if (data == null || data.length == 0) {
 			throw new IllegalStateException("本地 Qwen 模型没有返回图片");
 		}
 		String format = result.format == null ? "" : result.format.trim().toLowerCase();
 		if (!isImageFormat(format)) {
 			throw new IllegalStateException("本地 Qwen 模型返回了非图片结果：" + format);
 		}
-		return List.of(new QwenImageApi.ImageResult("qwen." + extensionOf(format), "", "output", result.bodyData));
+		return List.of(new QwenImageApi.ImageResult("qwen." + extensionOf(format), "", "output", data));
 	}
 
 	/** 是否是图片格式名（png/jpeg/... 或 image/*）。 */
@@ -269,9 +278,24 @@ public class QwenLocalModelMcp implements ToolProvider {
 	/** 把底层异常转成便于模型理解的提示。 */
 	private static String failureMessage(Throwable ex) {
 		String message = QwenImageMcp.rootMessage(ex);
-		if (message != null && message.contains("no local model found")) {
-			return "本地模型服务未连接（Qwen 通道），请先启动 LocalModelConnectionService。";
+		if (message != null
+				&& (message.contains("no local model found") || message.contains("service disabled"))) {
+			return LocalModelServiceMessages.QWEN_UNAVAILABLE;
 		}
 		return message;
+	}
+
+	/**
+	 * 构造失败结果：服务无可用节点时直接使用统一文案，其它失败保留原前缀便于定位。
+	 *
+	 * @param ex 失败异常
+	 * @return 工具结果
+	 */
+	private static ToolResult failure(Throwable ex) {
+		String message = failureMessage(ex);
+		if (LocalModelServiceMessages.QWEN_UNAVAILABLE.equals(message)) {
+			return ToolResult.failure(message);
+		}
+		return ToolResult.failure("Qwen Image 生成失败：" + message);
 	}
 }

@@ -239,7 +239,7 @@ public final class LocalModelFileCache {
 	 * </p>
 	 *
 	 * @param url 下载地址
-	 * @param key 内容键（72 位十六进制，可带扩展名）
+	 * @param key 内容键（内容哈希，可带扩展名）
 	 */
 	public void rememberUrl(String url, String key) {
 		String normalized = ContentHash.normalize(key);
@@ -259,7 +259,7 @@ public final class LocalModelFileCache {
 		}
 	}
 
-	/** URL 的索引键：SHA-256(URL) + 长度，与内容键同样的 72 位十六进制。 */
+	/** URL 的索引键：SHA-256(URL) + 长度，与内容键同样的内容哈希。 */
 	private static String urlHash(String url) {
 		return ContentHash.keyOf(url.getBytes(StandardCharsets.UTF_8));
 	}

@@ -35,7 +35,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -45,6 +46,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 
 /**
  * Codex 服务：管理一个常驻的 {@code codex app-server} 进程，并把它包装成「线程 + 轮次 + 事件流」。
@@ -535,12 +537,17 @@ public final class CodexService implements Closeable {
         if (value.startsWith("http://") || value.startsWith("https://") || value.startsWith("data:")) {
             return value;
         }
+        // 图片 id 接受任意对象存储 id 写法，统一归一化成存储键
+        String storageId = ObjectId.toHexResolved(value);
+        if (storageId == null) {
+            return null;
+        }
         ObjectStorageProvider current = storage;
         if (current == null) {
             return null;
         }
         try {
-            String url = current.getPreferredUrl(value, null);
+            String url = current.getPreferredUrl(storageId, null);
             return normalizeImageUrl(url);
         } catch (Throwable t) {
             log("解析图片地址失败：" + value + "：" + t.getMessage());
@@ -2110,9 +2117,6 @@ public final class CodexService implements Closeable {
 
     /** 单次文件传输的字节上限：对象存储接口按整块读写，避免误传超大文件撑爆内存。 */
     private static final long MAX_TRANSFER_BYTES = 64L * 1024 * 1024;
-    /** 对象存储 id 允许的字符：内容哈希、UUID 或带扩展名的键；不允许路径分隔符，防止越出存储目录。 */
-    private static final java.util.regex.Pattern STORAGE_FILE_ID = java.util.regex.Pattern
-            .compile("[A-Za-z0-9._-]{1,200}");
     /**
      * 文件传输的固定目录（相对线程工作目录）。
      * <p>
@@ -2143,12 +2147,14 @@ public final class CodexService implements Closeable {
      */
     public JsonObject pullFile(String owner, String threadId, String fileId, String fileName, boolean overwrite) {
         try {
-            String id = fileId == null ? "" : fileId.trim();
-            if (id.isEmpty()) {
+            String raw = fileId == null ? "" : fileId.trim();
+            if (raw.isEmpty()) {
                 return error("缺少 file_id（对象存储文件 id）");
             }
-            if (!STORAGE_FILE_ID.matcher(id).matches()) {
-                return error("file_id 只能是对象存储 id（字母、数字、点、下划线、短横线），"
+            // 任意对象存储 id 写法都接受，统一成存储键
+            String id = ObjectId.toHexResolved(raw);
+            if (id == null) {
+                return error("file_id 必须是对象存储 id（可带扩展名），"
                         + "不要传链接、本地路径或带目录的键");
             }
             String name = checkFileName(fileName);
@@ -2167,10 +2173,10 @@ public final class CodexService implements Closeable {
                 data = store.download(id, null);
             } catch (Throwable t) {
                 return error("对象存储下载失败：" + describe(t)
-                        + "（确认 file_id 正确、文件仍然存在；图片/视频 id 通常是 72 位哈希）");
+                        + "（确认 file_id 正确、文件仍然存在；图片/视频 id 是对象存储的内容哈希）");
             }
             if (data == null || data.length == 0) {
-                return error("对象存储返回了空文件：" + id);
+                return error("对象存储返回了空文件：" + raw);
             }
             if (data.length > MAX_TRANSFER_BYTES) {
                 return error("文件过大：" + data.length + " 字节，单次上限 " + MAX_TRANSFER_BYTES + " 字节");
@@ -2178,14 +2184,14 @@ public final class CodexService implements Closeable {
             FileUtil.transfer(data, target);
             JsonObject json = new JsonObject();
             json.addProperty("ok", true);
-            json.addProperty("file_id", id);
+            json.addProperty("file_id", ObjectId.shortId(id));
             json.addProperty("path", target.getAbsolutePath());
             json.addProperty("relative", TRANSFER_DIR + "/" + name);
             json.addProperty("bytes", data.length);
             json.addProperty("overwritten", existed);
             json.addProperty("next", "文件已就位；如需让 Codex 使用，请在 codex_send 的任务里写相对路径 "
                     + TRANSFER_DIR + "/" + name);
-            log("已从对象存储取文件 " + shorten(id, 80) + " → " + target.getPath());
+            log("已从对象存储取文件 " + shorten(raw, 80) + " → " + target.getPath());
             return json;
         } catch (Throwable t) {
             return failure(t);
@@ -2196,7 +2202,7 @@ public final class CodexService implements Closeable {
      * 把固定接收目录 {@value #TRANSFER_DIR} 里的文件上传到对象存储，返回可供其它工具使用的文件 id。
      * <p>
      * 目录由代码固定，AI 只能给纯文件名；项目其它位置的文件不能通过本工具外传。
-     * 上传不带扩展名，键与现有图片/媒体 id 约定一致（72 位内容哈希）。
+     * 上传不带扩展名，键与现有图片/媒体 id 约定一致（内容哈希；对外返回短 id）。
      * </p>
      *
      * @param owner    归属键
@@ -2224,14 +2230,14 @@ public final class CodexService implements Closeable {
                 return error("文件过大：" + length + " 字节，单次上限 " + MAX_TRANSFER_BYTES + " 字节");
             }
             byte[] data = java.nio.file.Files.readAllBytes(source.toPath());
-            // 不带扩展名：与其它工具一致，id 就是 72 位内容哈希
+            // 不带扩展名：与其它工具一致，键是内容哈希，对外 id 是短 id
             String id = store.uploadIfNotExists(data, null, null);
             if (id == null || id.isEmpty()) {
                 return error("上传对象存储后没有返回文件 id");
             }
             JsonObject json = new JsonObject();
             json.addProperty("ok", true);
-            json.addProperty("file_id", id);
+            json.addProperty("file_id", ObjectId.shortId(id));
             json.addProperty("path", source.getAbsolutePath());
             json.addProperty("relative", TRANSFER_DIR + "/" + name);
             json.addProperty("bytes", data.length);

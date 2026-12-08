@@ -47,6 +47,7 @@ import com.khjxiaogu.aiwuxia.utils.FileUtil;
  *   "botId": "123456",
  *   "app": "frostedheartirc",
  *   "promptDir": "multi-prompts",
+ *   "injectPromptFile": "inject.txt",
  *   "defaultTools": ["fetch", "multimodal", "qq", "knowledge"],
  *   "defaultCodex": { "sandbox": "workspace-write" },
  *   "publicSessions": [
@@ -56,6 +57,7 @@ import com.khjxiaogu.aiwuxia.utils.FileUtil;
  *       "adminId": ["345678"],
  *       "extraTools": ["codex"],
  *       "codex": { "cwd": "D:\\projects\\project" },
+ *       "injectPromptFile": "inject-agent2.txt",
  *       "docLibrary": { "id": "default", "write": true, "listen": ["*"], "wakeOnNotify": true },
  *       "ticket": { "libraryId": "tickets", "wakeOnNotify": true }
  *     }
@@ -99,11 +101,16 @@ public final class MultiAgentConfig {
         public final String promptFile;
         /** promptFile 的内容；没配置时为空串。 */
         public final String prompt;
+        /** 会话专属的每轮注入提示词文件（相对 promptDir）；null 表示沿用全局，空串表示明确不注入。 */
+        public final String injectPromptFile;
+        /** 会话专属的每轮注入内容；null 表示沿用全局 {@link MultiAgentConfig#injectPrompt}，空串表示不注入。 */
+        public final String injectPrompt;
 
         Session(String id, boolean publicSession, boolean enabled, String name, String save,
                 List<String> extraTools, JsonObject codex, JsonObject docLibrary, JsonObject ticket,
                 List<String> adminIds, List<String> contextGroups, List<String> handoverTargets,
-                boolean mentionOnly, String promptFile, String prompt) {
+                boolean mentionOnly, String promptFile, String prompt,
+                String injectPromptFile, String injectPrompt) {
             this.id = id;
             this.publicSession = publicSession;
             this.enabled = enabled;
@@ -119,6 +126,8 @@ public final class MultiAgentConfig {
             this.mentionOnly = mentionOnly;
             this.promptFile = promptFile;
             this.prompt = prompt;
+            this.injectPromptFile = injectPromptFile;
+            this.injectPrompt = injectPrompt;
         }
     }
 
@@ -144,6 +153,10 @@ public final class MultiAgentConfig {
     public final String publicPrompt;
     /** default.txt 内容（私聊会话没配专属文件时用）。 */
     public final String defaultPrivatePrompt;
+    /** 每轮注入的提示词文件（相对 {@code promptDir}），默认 {@code inject.txt}；空串表示不注入。 */
+    public final String injectPromptFile;
+    /** 每轮注入的全局提示词内容；没有文件时为空串。 */
+    public final String injectPrompt;
     /** NapCat WebSocket 地址；为空时用 -Dnapcat_url。 */
     public final String napcatUrl;
     /** NapCat token；为空时用 -Dnapcat_token。 */
@@ -160,6 +173,8 @@ public final class MultiAgentConfig {
     public final String mcpPath;
     /** 对外公开的 MCP 地址；为空时按 {@code site.json} + 端口推导。 */
     public final String mcpPublicUrl;
+    /** MCP 工具名前缀；null 表示未配置（用默认值），空串表示不加前缀。 */
+    public final String mcpToolPrefix;
 
     private MultiAgentConfig(JsonObject json, File dataFolder) {
         this.botId = JsonConfig.getNonBlankString(json, "botId", "");
@@ -175,6 +190,9 @@ public final class MultiAgentConfig {
         this.publicPrompt = firstNonEmpty(readPrompt("public.txt"), "");
         this.defaultPrivatePrompt = firstNonEmpty(readPrompt("default.txt"),
                 readPrompt("default_private.txt"), "");
+        String injectFile = JsonConfig.getString(json, "injectPromptFile");
+        this.injectPromptFile = injectFile == null ? "inject.txt" : injectFile.trim();
+        this.injectPrompt = firstNonEmpty(readPrompt(this.injectPromptFile), "");
         this.publicSessions = readSessions(json, "publicSessions", true);
         this.privateSessions = readSessions(json, "privateSessions", false);
         this.napcatUrl = JsonConfig.getNonBlankString(json, "napcatUrl", System.getProperty("napcat_url", ""));
@@ -188,6 +206,8 @@ public final class MultiAgentConfig {
         this.mcpPort = port <= 0 || port > 65535 ? 8996 : port;
         this.mcpPath = normalizeMcpPath(JsonConfig.getNonBlankString(mcp, "path", "/mcp"));
         this.mcpPublicUrl = JsonConfig.getNonBlankString(mcp, "publicUrl", "");
+        this.mcpToolPrefix = mcp.has("toolPrefix") && !mcp.get("toolPrefix").isJsonNull()
+                ? mcp.get("toolPrefix").getAsString() : null;
     }
 
     /** 规范化 MCP 路径：补前导斜杠、去掉末尾斜杠。 */
@@ -251,6 +271,14 @@ public final class MultiAgentConfig {
         return defaultPrivatePrompt;
     }
 
+    /** 每轮注入的提示词：会话显式配置优先，其次全局文件。 */
+    public String injectPromptFor(Session session) {
+        if (session != null && session.injectPrompt != null) {
+            return session.injectPrompt;
+        }
+        return injectPrompt;
+    }
+
     /** 配置是否可用。 */
     public boolean isUsable() {
         return !botId.isEmpty() && (!publicSessions.isEmpty() || !privateSessions.isEmpty());
@@ -305,13 +333,22 @@ public final class MultiAgentConfig {
             }
             String promptFile = JsonConfig.getNonBlankString(item, "promptFile", "");
             String prompt = promptFile.isEmpty() ? "" : firstNonEmpty(readPrompt(promptFile), "");
+            // 会话级每轮注入：没有这个键就沿用全局；显式写空串表示本会话不注入
+            String injectPromptFile = null;
+            String injectPrompt = null;
+            if (item.has("injectPromptFile") && !item.get("injectPromptFile").isJsonNull()
+                    && item.get("injectPromptFile").isJsonPrimitive()) {
+                injectPromptFile = JsonConfig.getStringOrEmpty(item, "injectPromptFile").trim();
+                injectPrompt = firstNonEmpty(readPrompt(injectPromptFile), "");
+            }
             List<String> contextGroups = JsonConfig.getStringList(item, "contextGroups");
             List<String> handoverTargets = JsonConfig.getStringList(item, "handoverTargets");
             boolean mentionOnly = item.has("mentionOnly") && !item.get("mentionOnly").isJsonNull()
                     && item.get("mentionOnly").isJsonPrimitive() && item.get("mentionOnly").getAsBoolean();
             sessions.add(new Session(id, publicSession, enabled, name, save, extraTools, codex,
                     object(item, "docLibrary"), object(item, "ticket"), admins, contextGroups,
-                    handoverTargets, mentionOnly, promptFile, prompt));
+                    handoverTargets, mentionOnly, promptFile, prompt,
+                    injectPromptFile, injectPrompt));
         }
         return Collections.unmodifiableList(sessions);
     }

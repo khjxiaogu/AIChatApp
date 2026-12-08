@@ -13,6 +13,8 @@
     <script src="ai-protocol.js"></script>
     <link rel="stylesheet" href="chat-common.css">
     <link rel="stylesheet" href="ai-ui.css">
+    <!-- 公共主题变量与返回主页按钮（page-common.css） -->
+    <link rel="stylesheet" href="page-common.css">
     <style>
         .front-layer {
             position: absolute;
@@ -42,6 +44,29 @@
 		        gap: 8px;
 		    }
 		}
+		/* 白天模式：对话框与输入区改为淡粉色（与世界模型页一致） */
+		html.day-mode .dialog-layer {
+			background-color: rgba(255, 223, 235, 0.92);
+			color: #4a2b38;
+			box-shadow: 0 -2px 12px rgba(120, 60, 90, 0.14);
+		}
+		html.day-mode .bottom-input-bar {
+			background-color: rgba(255, 238, 245, 0.96);
+			border-top-color: rgba(214, 150, 175, 0.4);
+			box-shadow: 0 -4px 12px rgba(120, 60, 90, 0.1);
+		}
+		html.day-mode .auto-textarea {
+			background: #fff7fa;
+			border-color: #f0c6d5;
+			color: #4a2b38;
+		}
+		html.day-mode .auto-textarea:focus {
+			background: #fff;
+			border-color: #e9a3bd;
+		}
+		html.day-mode .auto-textarea::placeholder {
+			color: rgba(120, 60, 90, 0.45);
+		}
     </style>
 </head>
 <body>
@@ -67,7 +92,8 @@
 					<div v-for="msg2 in aiRevealedLines(msg)">
 						<template v-if="msg2.length>0">【{{ msg.title }}】「<span v-html="msg2"></span>」</template>
 					</div>
-					<!-- 撤回/重说/朗读跟随最新一条消息，避免占用手边的工具栏；生成过程中不显示 -->
+					<!-- 撤回/重说/朗读跟随最新一条消息，避免占用手边的工具栏；生成过程中不显示。
+					     历史记录里的消息可在历史面板单独朗读/重新生成音频。 -->
 					<div class="msg-actions" v-if="idx === recentMessages.length - 1 && aiConnected && !aiGenerating">
 						<button class="btn msg-action-btn" v-if="!lastMessageIsUser" @click="aiSendRegen" title="重新生成这条回复"><svg class="msg-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><polyline points="23 20 23 14 17 14"></polyline><path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"></path></svg>重说</button>
 						<button class="btn msg-action-btn" @click="aiSendRevert" title="撤回最后一轮对话"><svg class="msg-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>撤回</button>
@@ -99,7 +125,14 @@
                <div v-else-if="historyTopReached && !hasMoreHistory" class="history-tip">没有更早的记录啦</div>
                <table>
                 <tr v-for="(msg, idx) in messages" :key="'hist-'+idx">
-					<td><a v-show="msg.audioId" style="float:right" @click="playSoundWithWebAudio(msg.audioId)"><i data-feather="play-circle"></i></a></td>
+					<td style="white-space:nowrap">
+						<a v-show="msg.audioId" style="float:right" title="播放语音" @click="playSoundWithWebAudio(msg.audioId)"><i data-feather="play-circle"></i></a>
+						<!-- 历史消息的朗读入口：没有音频时生成，已有音频时重新生成；合成期间显示生成中 -->
+						<a v-if="aiVoiceSupported && msg.role!=='user' && msg.role!=='system'" class="voice-btn" style="float:right;margin-right:6px"
+							:class="{ 'is-busy': aiVoicePendingFor(msg.id) }"
+							:title="aiVoicePendingFor(msg.id) ? '正在生成朗读音频' : (msg.audioId ? '重新生成朗读音频' : '朗读这条消息')"
+							@click.stop="!aiVoicePendingFor(msg.id) && aiSendGenVoice(msg.id, !!msg.audioId)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg></a>
+					</td>
 					<td><div v-for="msg2 in aiRevealedLines(msg)">
 						<template v-if="msg2.length>0">【{{ msg.title }}】「<span v-html="msg2"></span>」</template>
 					</div></td>
@@ -113,7 +146,10 @@
 			<div class="setting-container">
 				<div class="setting-header">
 					<h3><i data-feather="settings"></i> 设置</h3>
-					<button class="close-setting" @click="closeSettings"><i data-feather="x"></i></button>
+					<div class="setting-header-actions" style="display:flex;align-items:center;gap:10px;">
+						<a class="ui-back" href="index" title="返回主页"><span class="ui-back-icon" aria-hidden="true">←</span>主页</a>
+						<button class="close-setting" @click="closeSettings"><i data-feather="x"></i></button>
+					</div>
 				</div>
 				<div class="setting-content">
 					<!-- 白天/黑夜模式 -->
@@ -129,6 +165,14 @@
 						<button class="setting-switch" :class="{ 'is-on': aiVoiceEnabled }" @click.stop="setVoiceEnabled(!aiVoiceEnabled)" :aria-pressed="aiVoiceEnabled ? 'true' : 'false'" :disabled="!aiConnected">
 							<span class="setting-switch-knob"></span>
 						</button>
+					</div>
+					<!-- 语音模型：切换朗读使用的 TTS 后端（自动 / 本地 / mimo / 豆包） -->
+					<div class="setting-row" v-show="aiVoiceSupported && aiVoiceModels.length > 0">
+						<span class="setting-row-label">语音模型</span>
+						<select class="setting-select" :value="aiVoiceModel" @change="aiSetVoiceModel($event.target.value)" :disabled="!aiConnected">
+							<option value="">自动</option>
+							<option v-for="m in aiVoiceModels" :key="m.id" :value="m.id" :disabled="m.available === false">{{ m.name }}{{ m.available === false ? '（离线）' : '' }}</option>
+						</select>
 					</div>
 					<!-- 模型选择区域：按 "/" 分层的目录树，默认全部展开；连接断开时整块置灰 -->
 					<div class="model-selector" :class="{ 'is-disabled': !aiConnected }">

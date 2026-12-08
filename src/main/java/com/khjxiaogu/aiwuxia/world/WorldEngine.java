@@ -28,7 +28,7 @@ public class WorldEngine {
     /** 单次推进上限，避免一次推进把进程卡死。 */
     private static final int MAX_ADVANCE = 100000;
 
-    private final WorldModel model;
+    private WorldModel model;
     private final Object mutex = new Object();
 
     public WorldEngine(WorldModel model) {
@@ -40,6 +40,20 @@ public class WorldEngine {
 
     public WorldModel model() {
         return model;
+    }
+
+    /**
+     * 用另一份模型整体替换当前世界状态，用于撤回/重说时恢复回合快照。
+     *
+     * @param next 要替换成的世界模型，不能为空
+     */
+    public void replaceModel(WorldModel next) {
+        if (next == null) {
+            throw new IllegalArgumentException("model 不能为空");
+        }
+        synchronized (mutex) {
+            this.model = next;
+        }
     }
 
     // ==================== 时间 ====================
@@ -76,7 +90,7 @@ public class WorldEngine {
     // ==================== 玩家发言 ====================
 
     /**
-     * 记录玩家（主角）的一句发言，并执行“连续 3 次玩家发言未推进时间就自动推进 1 AP”规则。
+     * 处理玩家（主角）的一句发言，并执行“连续 3 次玩家发言未推进时间就自动推进 1 AP”规则。
      * <p>
      * 计数由任何真实的时间推进清零（普通移动、{@link #advanceTime}、本方法的自动推进）。
      * 第 3 次连续发言成功后推进 1 AP，并在结果里返回自动推进前后的时钟。
@@ -250,12 +264,74 @@ public class WorldEngine {
         }
     }
 
+    // ==================== 角色场景 ====================
+
+    /**
+     * 设置单个角色的舞台表情/服装/站位。不改变世界时间、POI 或显隐。
+     * 空参数表示不修改该项；三个参数全空时返回错误。
+     */
+    public Result setCharacterScene(String characterId, String expression, String outfit, String position) {
+        synchronized (mutex) {
+            WorldModel.CharacterState c = model.character(characterId);
+            if (c == null) {
+                return Result.fail("CHARACTER_NOT_FOUND", "角色不存在：" + characterId, null);
+            }
+            String exp = trim(expression);
+            String out = trim(outfit);
+            String rawPosition = trim(position);
+            String pos = rawPosition.isEmpty() ? "" : normalizeStagePosition(rawPosition);
+            if (!rawPosition.isEmpty() && pos == null) {
+                return Result.fail("INVALID_ARGUMENT", "position 只能是 前/侧/后：" + position, null);
+            }
+            if (exp.isEmpty() && out.isEmpty() && pos.isEmpty()) {
+                return Result.fail("INVALID_ARGUMENT", "expression/outfit/position 至少提供一个", null);
+            }
+            if (!exp.isEmpty()) {
+                c.expression = exp;
+            }
+            if (!out.isEmpty()) {
+                c.outfit = out;
+            }
+            if (!pos.isEmpty()) {
+                c.stagePosition = pos;
+            }
+            model.revision++;
+            JsonObject data = new JsonObject();
+            data.addProperty("characterId", c.id);
+            data.addProperty("name", c.name);
+            data.addProperty("expression", c.expression);
+            data.addProperty("outfit", c.outfit);
+            data.addProperty("position", c.stagePosition);
+            return Result.ok("场景已更新：" + c.name, data);
+        }
+    }
+
+    private static String normalizeStagePosition(String value) {
+        if (value == null) {
+            return null;
+        }
+        switch (value.trim()) {
+        case "前":
+        case "front":
+            return "前";
+        case "侧":
+        case "side":
+            return "侧";
+        case "后":
+        case "back":
+            return "后";
+        default:
+            return null;
+        }
+    }
+
     // ==================== 台词 ====================
 
     /**
-     * 记录一句台词。只校验“角色存在、PRESENT、在当前舞台 POI、文本非空”。
+     * 校验并返回一句公开台词，不再写入世界记录。
      * <p>
-     * cue/回合限制在 MCP 编排层：演员 LLM 调 say，cue 聚合结果给导演。
+     * 实际投递由应用层完成：同 POI 的在场角色都会收到（后台角色之间也能互相说话）；
+     * 只有玩家所在舞台上的台词会显示给玩家。
      * 玩家发言请走 {@link #playerSpeak(String, String)}，以便触发自动推进规则。
      * </p>
      */
@@ -268,32 +344,23 @@ public class WorldEngine {
             if (c.presence != WorldModel.Presence.PRESENT) {
                 return Result.fail("NOT_PRESENT", "角色当前是隐藏状态，不能发言：" + characterId, null);
             }
-            String stage = model.stagePoiId();
-            if (stage == null || !stage.equals(c.poiId)) {
-                JsonObject details = new JsonObject();
-                details.addProperty("characterId", characterId);
-                details.addProperty("poiId", c.poiId);
-                details.addProperty("stagePoi", stage);
-                return Result.fail("NOT_AT_STAGE_POI", "角色不在当前舞台 POI，不能发言", details);
-            }
             String body = trim(text);
             if (body.isEmpty()) {
                 return Result.fail("INVALID_ARGUMENT", "台词不能为空", null);
             }
-            WorldModel.Line line = model.addLine(c, body, trim(action));
+            String act = trim(action);
             model.revision++;
 
             JsonObject data = new JsonObject();
-            data.addProperty("seq", line.seq);
             data.addProperty("characterId", c.id);
             data.addProperty("speakerName", c.name);
-            data.addProperty("text", line.text);
-            data.addProperty("action", line.action);
+            data.addProperty("text", body);
+            data.addProperty("action", act);
             data.addProperty("poiId", c.poiId);
             data.add("clock", clockJson());
             data.addProperty("stagePoi", model.stagePoiId());
             data.addProperty("revision", model.revision());
-            return Result.ok(c.name + "：" + line.text, data);
+            return Result.ok(c.name + "：" + body, data);
         }
     }
 
@@ -303,7 +370,7 @@ public class WorldEngine {
      * 发送短信/私信。无视距离与位置：发送者可以在任何 POI、任何显隐状态。
      * <ul>
      *   <li>发给 PC/玩家：channel = SMS；</li>
-     *   <li>发给其他角色：channel = PRIVATE，接收者下次构建上下文时注入。</li>
+     *   <li>发给其他角色：channel = PRIVATE，由应用层直接投递到接收者上下文。</li>
      * </ul>
      * 发送本身不推进时间、不重置玩家发言计数。
      */
@@ -324,40 +391,19 @@ public class WorldEngine {
             if (body.isEmpty()) {
                 return Result.fail("INVALID_ARGUMENT", "消息内容不能为空", null);
             }
-            WorldModel.Message message = model.addMessage(from, to, body);
+            String channel = to.id.equals(model.pcId()) ? "SMS" : "PRIVATE";
             model.revision++;
 
             JsonObject data = new JsonObject();
-            data.addProperty("seq", message.seq);
-            data.addProperty("fromId", message.fromId);
-            data.addProperty("fromName", message.fromName);
-            data.addProperty("toId", message.toId);
-            data.addProperty("toName", message.toName);
-            data.addProperty("channel", message.channel);
-            data.addProperty("text", message.text);
+            data.addProperty("fromId", from.id);
+            data.addProperty("fromName", from.name);
+            data.addProperty("toId", to.id);
+            data.addProperty("toName", to.name);
+            data.addProperty("channel", channel);
+            data.addProperty("text", body);
             data.add("clock", clockJson());
             data.addProperty("revision", model.revision());
-            return Result.ok((message.channel.equals("SMS") ? "短信已发送给玩家：" : "私信已发送：") + to.name, data);
-        }
-    }
-
-    /**
-     * 标记某角色的未读消息为已读。MCP 层在把消息注入上下文之后调用。
-     */
-    public Result markMessagesRead(String characterId) {
-        synchronized (mutex) {
-            if (model.character(characterId) == null) {
-                return Result.fail("CHARACTER_NOT_FOUND", "角色不存在：" + characterId, null);
-            }
-            int count = model.markMessagesRead(characterId);
-            if (count > 0) {
-                model.revision++;
-            }
-            JsonObject data = new JsonObject();
-            data.addProperty("characterId", characterId);
-            data.addProperty("count", count);
-            data.addProperty("revision", model.revision());
-            return Result.ok("标记 " + count + " 条消息已读", data);
+            return Result.ok((channel.equals("SMS") ? "短信已发送给玩家：" : "私信已发送：") + to.name, data);
         }
     }
 

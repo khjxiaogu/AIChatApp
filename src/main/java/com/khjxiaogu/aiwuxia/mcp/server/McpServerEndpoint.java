@@ -6,6 +6,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -15,8 +18,10 @@ import com.khjxiaogu.aiwuxia.llm.toolcall.UrlFileResolver;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpException;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpJson;
 import com.khjxiaogu.aiwuxia.mcp.protocol.McpProtocol;
+import com.khjxiaogu.aiwuxia.objectstorage.ObjectRedirects;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.webserver.loging.SimpleLogger;
 import com.khjxiaogu.webserver.web.CallBack;
 import com.khjxiaogu.webserver.web.lowlayer.Request;
@@ -34,7 +39,10 @@ import io.netty.buffer.ByteBuf;
  *   <li>{@code /aichat/mcp}：MCP JSON-RPC 端点。POST 处理请求，GET/DELETE 按协议返回 405/200；</li>
  *   <li>{@code /aichat/mcp/token}、{@code /aichat/mcp/token/revoke}、{@code /aichat/mcp/token/delete}：令牌创建/列表/吊销/删除；</li>
  *   <li>{@code /aichat/mcp/usage}：消费记录查询；{@code /aichat/mcp/usage/charts}：按工具类型与按日的图表聚合；</li>
- *   <li>{@code /aichat/mcp/media?file_id=...}：MCP 生成内容的统一访问入口（图片、语音等）；</li>
+ *   <li>{@code /aichat/mcp/upload}：用 MCP 工具签发的临时令牌上传文件到 MCP 存储（原始字节，
+ *       保留期默认 6 小时）；</li>
+ *   <li>{@code /aichat/mcp/media?file_id=...}：MCP 生成内容的统一访问入口（图片、语音等）；
+ *       id 由服务端生成，客户端拿到后原样回传即可；过期文件拒绝访问；</li>
  *   <li>{@code /aichat/mcp/status}、{@code /aichat/mcp/tools}：统计与工具列表；</li>
  *   <li>{@code /aichat/mcp/whoami}：用令牌自检（需要 Authorization）。</li>
  * </ul>
@@ -63,6 +71,23 @@ public class McpServerEndpoint implements CallBack {
     private final String serverName;
     /** MCP 生成内容的统一本地存储，供 {@code /media} 入口下载。 */
     private final ObjectStorageProvider mediaStorage;
+    /** 文件登记表（上传/生成产出的归属、保留期）；为 null 时不开放上传与文件列表。 */
+    private final McpFileRegistry fileRegistry;
+    /** 临时上传令牌表（只存内存）。 */
+    private final McpUploadTokenStore uploadTokens;
+    /** MCP 服务对外的真实基址（不含末尾斜杠），用于工具描述与返回里的地址规则。 */
+    private final String baseUrl;
+    /** 过期文件清理线程：daemon，不阻止进程退出。 */
+    private static final ScheduledExecutorService FILE_CLEANER = Executors
+            .newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "mcp-file-cleaner");
+                t.setDaemon(true);
+                return t;
+            });
+    /** 上传大小上限系统属性名。 */
+    public static final String UPLOAD_MAX_MB_PROPERTY = "mcpUploadMaxMb";
+    /** 默认上传大小上限：64 MiB。 */
+    private static final long DEFAULT_UPLOAD_MAX_BYTES = 64L * 1024L * 1024L;
     /**
      * 是否开放令牌/用量等管理接口。
      * <p>
@@ -136,13 +161,83 @@ public class McpServerEndpoint implements CallBack {
     public McpServerEndpoint(McpToolRegistry registry, McpAccessTokenStore store, String serverName,
             String serverVersion, McpServer.MediaUrlResolver mediaUrlResolver,
             ObjectStorageProvider mediaStorage, boolean adminEnabled) {
+        this(registry, store, serverName, serverVersion, mediaUrlResolver, mediaStorage, adminEnabled, null);
+    }
+
+    /**
+     * 创建 HTTP 端点，并指定文件登记表（开放上传与文件列表）。
+     * <p>
+     * {@code fileRegistry} 为 null 时不注册 {@code mcp_files}、{@code /upload} 返回未启用。
+     * </p>
+     *
+     * @param registry        工具注册表
+     * @param store           令牌与计费存储
+     * @param serverName      服务名称
+     * @param serverVersion   服务版本
+     * @param mediaUrlResolver 多媒体 id → 链接解析器，可为 null
+     * @param mediaStorage    统一媒体存储，可为 null
+     * @param adminEnabled    是否开放令牌/用量等管理接口
+     * @param fileRegistry    文件登记表，可为 null
+     */
+    public McpServerEndpoint(McpToolRegistry registry, McpAccessTokenStore store, String serverName,
+            String serverVersion, McpServer.MediaUrlResolver mediaUrlResolver,
+            ObjectStorageProvider mediaStorage, boolean adminEnabled, McpFileRegistry fileRegistry) {
+        this(registry, store, serverName, serverVersion, mediaUrlResolver, mediaStorage, adminEnabled, fileRegistry,
+                null);
+    }
+
+    /**
+     * 创建 HTTP 端点，并指定文件登记表与 MCP 对外真实基址。
+     *
+     * @param registry        工具注册表
+     * @param store           令牌与计费存储
+     * @param serverName      服务名称
+     * @param serverVersion   服务版本
+     * @param mediaUrlResolver 多媒体 id → 链接解析器，可为 null
+     * @param mediaStorage    统一媒体存储，可为 null
+     * @param adminEnabled    是否开放令牌/用量等管理接口
+     * @param fileRegistry    文件登记表，可为 null
+     * @param baseUrl         MCP 服务对外的真实基址（例如 {@code http://host:8999/aichat/mcp}），可为 null
+     */
+    public McpServerEndpoint(McpToolRegistry registry, McpAccessTokenStore store, String serverName,
+            String serverVersion, McpServer.MediaUrlResolver mediaUrlResolver,
+            ObjectStorageProvider mediaStorage, boolean adminEnabled, McpFileRegistry fileRegistry, String baseUrl) {
+        this(registry, store, serverName, serverVersion, mediaUrlResolver, mediaStorage, adminEnabled, fileRegistry,
+                baseUrl, null);
+    }
+
+    /**
+     * 创建 HTTP 端点，并指定文件登记表、对外基址与工具名前缀。
+     *
+     * @param registry        工具注册表
+     * @param store           令牌与计费存储
+     * @param serverName      服务名称
+     * @param serverVersion   服务版本
+     * @param mediaUrlResolver 多媒体 id → 链接解析器，可为 null
+     * @param mediaStorage    统一媒体存储，可为 null
+     * @param adminEnabled    是否开放令牌/用量等管理接口
+     * @param fileRegistry    文件登记表，可为 null
+     * @param baseUrl         MCP 服务对外的真实基址，可为 null
+     * @param toolPrefix      发送给客户端的工具名前缀；null 时取系统属性/默认 {@code k_mm_}，空串表示不加
+     */
+    public McpServerEndpoint(McpToolRegistry registry, McpAccessTokenStore store, String serverName,
+            String serverVersion, McpServer.MediaUrlResolver mediaUrlResolver,
+            ObjectStorageProvider mediaStorage, boolean adminEnabled, McpFileRegistry fileRegistry, String baseUrl,
+            String toolPrefix) {
         this.registry = registry;
         this.store = store;
         this.serverName = serverName == null ? "MCP" : serverName;
         this.mediaStorage = mediaStorage;
         this.adminEnabled = adminEnabled;
+        this.fileRegistry = fileRegistry;
+        this.baseUrl = normalizeBaseUrl(baseUrl);
+        this.uploadTokens = fileRegistry == null || mediaStorage == null ? null : new McpUploadTokenStore();
+        McpServer.FileRegistrar registrar = fileRegistry == null || mediaStorage == null ? null
+                : this::registerGeneratedFile;
         this.server = new McpServer(registry, store, this.serverName, serverVersion, mediaUrlResolver,
-                mediaStorage == null ? null : new UrlFileResolver(mediaStorage, true));
+                mediaStorage == null ? null : new UrlFileResolver(mediaStorage, true), fileRegistry, registrar,
+                uploadTokens, this.baseUrl, toolPrefix);
+        startFileCleaner();
     }
 
     /**
@@ -371,6 +466,10 @@ public class McpServerEndpoint implements CallBack {
                 media(request, response);
                 return;
             }
+            if ("/upload".equals(path)) {
+                upload(request, response);
+                return;
+            }
             if (!adminEnabled) {
                 writeJson(response, 404, failure("此 MCP 服务端未开放管理接口"));
                 return;
@@ -428,7 +527,8 @@ public class McpServerEndpoint implements CallBack {
      * MCP 生成内容的统一访问入口。
      * <p>
      * 所有 MCP 工具生成的图片、语音等都会写入同一个本地存储，对外只暴露
-     * {@code GET /aichat/mcp/media?file_id=...}。文件 id 由工具写入存储时生成，
+     * {@code GET /aichat/mcp/media?file_id=...}。文件 id 由工具写入存储时生成，默认是
+     * 入口接受服务端发出的 id 与历史遗留写法（会先统一归一化）。
      * 入口按扩展名或文件魔数返回正确的 Content-Type。
      * </p>
      */
@@ -452,22 +552,302 @@ public class McpServerEndpoint implements CallBack {
             writeJson(response, 400, failure("非法的文件 id"));
             return;
         }
+        // 任意写法都接受：短 id 走索引解析、完整 id 直接解码，旧 hex id 原样通过
+        String storageId = ObjectId.toHexResolved(id);
+        if (storageId == null) {
+            storageId = id;
+        }
+        // 本地模型只回传了“对象存储 url + 文件 id”：按 id 访问时先做 HEAD 形式校验，通过则直接跳转
+        ObjectRedirects.Redirect redirect = ObjectRedirects.get().redirectOf(storageId);
+        if (redirect != null) {
+            response.setHeader("Cache-Control", "no-store");
+            response.redirect(redirect.url);
+            return;
+        }
         if (mediaStorage == null) {
             writeJson(response, 404, failure("MCP 媒体存储未启用"));
             return;
         }
+        // 保留期校验：登记过且全部过期的文件拒绝访问（未登记的历史文件仍可访问）
+        if (fileRegistry != null) {
+            long now = System.currentTimeMillis();
+            boolean accessible = fileRegistry.isAccessible(storageId, now);
+            if (!accessible) {
+                writeJson(response, 404, failure("文件已过期或已清理"));
+                return;
+            }
+            // 同一个文件可能被带扩展名请求（例如 xxx.png）：扩展名不影响保留期判断
+            int dot = storageId.indexOf('.');
+            if (dot > 0 && !fileRegistry.isAccessible(storageId.substring(0, dot), now)) {
+                writeJson(response, 404, failure("文件已过期或已清理"));
+                return;
+            }
+        }
         try {
-            byte[] data = mediaStorage.download(id, null);
+            byte[] data = mediaStorage.download(storageId, null);
             if (data == null || data.length == 0) {
                 writeJson(response, 404, failure("文件不存在或已清理"));
                 return;
             }
-            response.setHeader("Content-Type", mediaContentType(id, data));
+            response.setHeader("Content-Type", mediaContentType(storageId, data));
             response.setHeader("Cache-Control", "public, max-age=86400");
             response.setHeader("Access-Control-Allow-Origin", "*");
             response.write(200, data);
         } catch (Throwable ex) {
             writeJson(response, 404, failure("文件不存在或已清理：" + id));
+        }
+    }
+
+    /**
+     * 上传文件到 MCP 存储。
+     * <p>
+     * 只接受通过 {@code mcp_upload_token} 签发的临时令牌；请求体为文件原始字节。
+     * 上传成功后登记到用户名下，返回 {@code file_id} 与 {@code url_template}。
+     * </p>
+     */
+    private void upload(Request request, Response response) {
+        if (!"POST".equalsIgnoreCase(request.getMethod())) {
+            response.setHeader("Allow", "POST");
+            writeJson(response, 405, failure("仅支持 POST"));
+            return;
+        }
+        if (mediaStorage == null || fileRegistry == null || uploadTokens == null) {
+            writeJson(response, 503, failure("MCP 文件上传未启用"));
+            return;
+        }
+        String plaintext = plaintextToken(request);
+        McpUploadTokenStore.Entry entry = plaintext == null ? null : uploadTokens.find(plaintext);
+        if (entry == null) {
+            writeJson(response, 401, failure("上传令牌无效或已过期：请先调用 " + McpServer.UPLOAD_TOKEN_TOOL
+                    + " 获取临时令牌"));
+            return;
+        }
+        ByteBuf body = request.getBody();
+        int size = body == null ? 0 : body.readableBytes();
+        if (size <= 0) {
+            writeJson(response, 400, failure("请求体为空：请直接上传文件原始字节"));
+            return;
+        }
+        long maxBytes = maxUploadBytes();
+        if (size > maxBytes) {
+            writeJson(response, 413, failure("文件过大：上限 " + (maxBytes / (1024L * 1024L)) + " MiB"));
+            return;
+        }
+        byte[] data = new byte[size];
+        body.getBytes(body.readerIndex(), data);
+        long now = System.currentTimeMillis();
+        int cost = uploadCost(size);
+        McpAccessTokenStore.Token token = entry.token;
+        String uid = entry.uid;
+        boolean billing = store != null && store.isBillingEnabled();
+        McpAccessTokenStore.Charge charge = null;
+        if (billing) {
+            if (store.getPaidBalance(uid) < cost) {
+                writeJson(response, 402, failure("额外配额不足，无法上传"));
+                return;
+            }
+            try {
+                charge = store.charge(token, "upload", cost, remoteIp(request), null);
+            } catch (McpException ex) {
+                writeJson(response, ex.getCode() == McpProtocol.ERROR_UNAUTHORIZED ? 401 : 402,
+                        failure(ex.getMessage()));
+                return;
+            }
+        }
+        String filename = trimToNull(query(request, "filename"));
+        String requestType = trimToNull(request.getHeaders().get("Content-Type"));
+        try {
+            String id = mediaStorage.uploadIfNotExists(data, uploadExtension(filename, requestType), null);
+            String storageKey = ObjectId.toHexResolved(id);
+            if (storageKey == null) {
+                storageKey = id;
+            }
+            String fullId = ObjectId.toBase64(storageKey);
+            String contentType = requestType;
+            try {
+                String detected = mediaStorage.contentType(storageKey, null);
+                if (detected != null && !detected.isEmpty()
+                        && !"application/octet-stream".equalsIgnoreCase(detected)) {
+                    contentType = detected;
+                }
+            } catch (Throwable ignored) {
+                // 类型识别失败时退回请求头里的 Content-Type
+            }
+            long expiresAt = now + fileRegistry.getRetentionMs();
+            fileRegistry.registerUpload(uid, fullId, storageKey, size, contentType, filename, now, expiresAt);
+            if (charge != null) {
+                store.commit(charge, 0, System.currentTimeMillis() - now, fullId.length(), true, true);
+            }
+            JsonObject dataJson = new JsonObject();
+            dataJson.addProperty("success", true);
+            dataJson.addProperty("short_id", ObjectId.shortId(fullId));
+            dataJson.addProperty("created_at", now);
+            dataJson.addProperty("expires_at", expiresAt);
+            dataJson.addProperty("note", "返回的 short_id 可直接作为工具参数（url 类参数也接受该 id）。");
+            writeJson(response, 200, dataJson);
+        } catch (Throwable ex) {
+            ex.printStackTrace();
+            if (charge != null) {
+                try {
+                    store.refund(charge, "上传失败：" + ex);
+                } catch (Throwable ignored) {
+                    // 退款失败只影响账单，不影响响应
+                }
+            }
+            writeJson(response, 500, failure("文件上传失败：" + (ex.getMessage() == null ? "未知错误" : ex.getMessage())));
+        }
+    }
+
+    /** 归一化服务基址：去空白与末尾斜杠；null 返回空串。 */
+    private static String normalizeBaseUrl(String value) {
+        if (value == null) {
+            return "";
+        }
+        String text = value.trim();
+        while (text.endsWith("/")) {
+            text = text.substring(0, text.length() - 1);
+        }
+        return text;
+    }
+
+    /** 上传费用：每 MiB 100 token（向上取整），最少 100。 */
+    private static int uploadCost(long bytes) {
+        long mib = (Math.max(0L, bytes) + 1024L * 1024L - 1L) / (1024L * 1024L);
+        long cost = Math.max(1L, mib) * 100L;
+        return (int) Math.min(cost, Integer.MAX_VALUE);
+    }
+
+    /** 读取上传大小上限（字节）：{@code -DmcpUploadMaxMb}，默认 64 MiB，最大 1 GiB。 */
+    private static long maxUploadBytes() {
+        String raw = System.getProperty(UPLOAD_MAX_MB_PROPERTY, "").trim();
+        if (raw.isEmpty()) {
+            return DEFAULT_UPLOAD_MAX_BYTES;
+        }
+        try {
+            long mb = Long.parseLong(raw);
+            if (mb <= 0) {
+                return DEFAULT_UPLOAD_MAX_BYTES;
+            }
+            return Math.min(mb, 1024L) * 1024L * 1024L;
+        } catch (NumberFormatException ex) {
+            return DEFAULT_UPLOAD_MAX_BYTES;
+        }
+    }
+
+    /** 上传文件的后缀：优先文件名，其次 Content-Type，猜不到返回空串。 */
+    private static String uploadExtension(String filename, String contentType) {
+        if (filename != null) {
+            int dot = filename.lastIndexOf('.');
+            if (dot >= 0 && dot < filename.length() - 1) {
+                String suffix = filename.substring(dot + 1);
+                if (suffix.matches("[0-9A-Za-z]{1,16}")) {
+                    return "." + suffix.toLowerCase(Locale.ROOT);
+                }
+            }
+        }
+        String type = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+        int semicolon = type.indexOf(';');
+        if (semicolon >= 0) {
+            type = type.substring(0, semicolon).trim();
+        }
+        switch (type) {
+            case "image/png":
+                return ".png";
+            case "image/jpeg":
+            case "image/jpg":
+                return ".jpg";
+            case "image/webp":
+                return ".webp";
+            case "image/gif":
+                return ".gif";
+            case "image/svg+xml":
+                return ".svg";
+            case "audio/mpeg":
+            case "audio/mp3":
+                return ".mp3";
+            case "audio/wav":
+            case "audio/x-wav":
+                return ".wav";
+            case "audio/ogg":
+                return ".ogg";
+            case "video/mp4":
+                return ".mp4";
+            case "video/webm":
+                return ".webm";
+            case "application/json":
+                return ".json";
+            case "text/plain":
+                return ".txt";
+            default:
+                return "";
+        }
+    }
+
+    /** 去空白；空串返回 null。 */
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String text = value.trim();
+        return text.isEmpty() ? null : text;
+    }
+
+    /**
+     * 登记 MCP 工具产出的文件：只登记本 MCP 存储里确实存在的媒体 id，保留期从产出时开始算。
+     *
+     * @param uid     归属用户
+     * @param mediaId 工具结果里的媒体 id（任意写法）
+     */
+    private void registerGeneratedFile(String uid, String mediaId) {
+        if (fileRegistry == null || mediaStorage == null || uid == null || mediaId == null || mediaId.isEmpty()) {
+            return;
+        }
+        String storageKey = ObjectId.toHexResolved(mediaId);
+        if (storageKey == null) {
+            return;
+        }
+        try {
+            if (!mediaStorage.exists(storageKey, null)) {
+                return;
+            }
+        } catch (Throwable ex) {
+            return;
+        }
+        String contentType = null;
+        try {
+            contentType = mediaStorage.contentType(storageKey, null);
+        } catch (Throwable ignored) {
+            // 类型识别失败不影响登记
+        }
+        long now = System.currentTimeMillis();
+        String fullId = ObjectId.toBase64(storageKey);
+        fileRegistry.registerGenerated(uid, fullId, storageKey, 0L, contentType, null, now,
+                now + fileRegistry.getRetentionMs());
+    }
+
+    /** 启动过期文件清理：每 5 分钟清理一次过期登记，并尝试物理删除已无引用的对象。 */
+    private void startFileCleaner() {
+        if (fileRegistry == null || mediaStorage == null) {
+            return;
+        }
+        try {
+            FILE_CLEANER.scheduleWithFixedDelay(this::cleanupExpiredFiles, 120L, 300L, TimeUnit.SECONDS);
+        } catch (Throwable ex) {
+            System.err.println("[MCP] 过期文件清理启动失败：" + ex);
+        }
+    }
+
+    private void cleanupExpiredFiles() {
+        try {
+            for (String key : fileRegistry.cleanupExpired(System.currentTimeMillis())) {
+                try {
+                    mediaStorage.delete(key);
+                } catch (Throwable ignored) {
+                    // 删除失败只影响磁盘占用
+                }
+            }
+        } catch (Throwable ex) {
+            ex.printStackTrace();
         }
     }
 
@@ -645,7 +1025,7 @@ public class McpServerEndpoint implements CallBack {
         data.addProperty("serverName", serverName);
         JsonArray tools = new JsonArray();
         for (ToolData tool : registry.getStaticTools()) {
-            tools.add(tool.name);
+            tools.add(server.getToolPrefix() + tool.name);
         }
         data.add("staticTools", tools);
         writeJson(response, 200, success(data));
@@ -659,7 +1039,7 @@ public class McpServerEndpoint implements CallBack {
             // 管理页与 tools/list 保持一致：有媒体存储时展示 URL 上下文的参数说明。
             ToolData exposed = mediaStorage == null ? tool : tool.forUrlContext();
             JsonObject item = new JsonObject();
-            item.addProperty("name", exposed.name);
+            item.addProperty("name", server.getToolPrefix() + exposed.name);
             item.addProperty("description", exposed.description);
             item.addProperty("price", server.getCallCost());
             item.addProperty("callPrice", server.getCallCost());
@@ -690,8 +1070,13 @@ public class McpServerEndpoint implements CallBack {
 
     // ==================== 工具方法 ====================
 
-    /** 取 Bearer 或 X-MCP-Token 令牌并校验。 */
-    private McpAccessTokenStore.Token authenticate(Request request) throws McpException {
+    /**
+     * 读取请求里的明文令牌：支持 {@code Authorization: Bearer/Token xxx} 与 {@code X-MCP-Token}。
+     *
+     * @param request 请求
+     * @return 明文令牌；缺失时返回 null
+     */
+    private static String plaintextToken(Request request) {
         String plaintext = null;
         String authorization = request.getHeaders().get(McpProtocol.HEADER_AUTHORIZATION);
         if (authorization != null) {
@@ -707,10 +1092,16 @@ public class McpServerEndpoint implements CallBack {
         if (plaintext == null || plaintext.isEmpty()) {
             plaintext = request.getHeaders().get(McpProtocol.HEADER_MCP_TOKEN);
         }
-        if (plaintext == null || plaintext.trim().isEmpty()) {
+        return plaintext == null || plaintext.trim().isEmpty() ? null : plaintext.trim();
+    }
+
+    /** 取 Bearer 或 X-MCP-Token 令牌并校验。 */
+    private McpAccessTokenStore.Token authenticate(Request request) throws McpException {
+        String plaintext = plaintextToken(request);
+        if (plaintext == null) {
             throw McpException.unauthorized("缺少访问令牌，请在 Authorization 头中提供 Bearer mcp_xxx");
         }
-        McpAccessTokenStore.Token token = store.findByPlaintext(plaintext.trim());
+        McpAccessTokenStore.Token token = store.findByPlaintext(plaintext);
         if (token == null) {
             throw McpException.unauthorized("访问令牌无效");
         }

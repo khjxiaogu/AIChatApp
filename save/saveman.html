@@ -4,6 +4,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>游戏存档管理 - 档案馆</title>
+    <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
+    <script src="theme.js"></script>
+    <!-- 主题变量、返回主页、主题切换等公共样式 -->
+    <link rel="stylesheet" href="page-common.css">
     <!-- Feather Icons -->
     <script src="https://unpkg.com/feather-icons"></script>
     <!-- Vue2 CDN -->
@@ -572,17 +576,255 @@
             margin-top: 12px;
             color: #8c9bb0;
         }
+
+        /* ===== 与 page-common.css 统一：配色全部走主题变量 ===== */
+        .sidebar-head-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .sidebar-head-actions {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .sidebar-head-actions .ui-back,
+        .sidebar-head-actions .ui-theme-toggle {
+            min-height: 30px;
+            padding: 4px 10px;
+            font-size: 12px;
+        }
+
+        body {
+            height: 100vh;
+            height: 100dvh;
+        }
+
+        .app-container {
+            background: var(--ui-bg);
+        }
+
+        .game-sidebar {
+            background: var(--ui-surface);
+            border-right-color: var(--ui-border);
+            box-shadow: var(--ui-shadow-sm);
+        }
+
+        .sidebar-header {
+            border-bottom-color: var(--ui-border);
+        }
+
+        .sidebar-header h2 {
+            color: var(--ui-text);
+        }
+
+        .game-item {
+            background: var(--ui-surface);
+        }
+
+        .game-item:hover {
+            background: var(--ui-surface-2);
+            border-color: var(--ui-border);
+        }
+
+        .game-item.active {
+            background: var(--ui-accent-soft);
+            border-color: var(--ui-accent);
+        }
+
+        .game-item .game-icon {
+            color: var(--ui-muted);
+        }
+
+        .game-name {
+            color: var(--ui-text);
+        }
+
+        .game-item.active .game-name {
+            color: var(--ui-accent-strong);
+        }
+
+        .main-content {
+            background: var(--ui-bg);
+        }
+
+        .content-header {
+            background: var(--ui-bg);
+            border-bottom-color: var(--ui-border);
+        }
+
+        .game-info h1 {
+            color: var(--ui-text);
+            border-left: 4px solid var(--ui-accent);
+            padding-left: 12px;
+        }
+
+        .game-info .game-url-hint {
+            color: var(--ui-muted);
+        }
+
+        .archive-card {
+            background: var(--ui-surface);
+            border-color: var(--ui-border);
+            box-shadow: var(--ui-shadow-sm);
+        }
+
+        .archive-card:hover {
+            border-color: var(--ui-border-strong);
+            box-shadow: var(--ui-shadow-lg);
+        }
+
+        .info-label {
+            color: var(--ui-muted);
+        }
+
+        .info-value {
+            color: var(--ui-text);
+        }
+
+        .remark-input {
+            background: var(--ui-surface-2);
+            border-color: var(--ui-border);
+            color: var(--ui-text);
+        }
+
+        .remark-input:focus {
+            border-color: var(--ui-accent);
+            box-shadow: 0 0 0 2px var(--ui-accent-soft);
+        }
+
+        .char-count {
+            color: var(--ui-muted);
+        }
+
+        .screenshot-area {
+            background: var(--ui-surface-2);
+        }
+
+        .no-screenshot {
+            color: var(--ui-muted);
+        }
+
+        .refresh-btn {
+            background: var(--ui-surface);
+            border-color: var(--ui-border);
+            color: var(--ui-text-2);
+        }
+
+        .refresh-btn:hover {
+            background: var(--ui-surface-2);
+            border-color: var(--ui-border-strong);
+        }
+
+        .status-tabs {
+            background: var(--ui-surface-2);
+        }
+
+        .status-tab {
+            color: var(--ui-text-2);
+        }
+
+        .status-tab:hover {
+            color: var(--ui-text);
+        }
+
+        .status-tab.active {
+            background: var(--ui-surface);
+            color: var(--ui-accent-strong);
+        }
+
+        .status-tab .tab-count {
+            background: var(--ui-accent-soft);
+            color: var(--ui-accent-strong);
+        }
+
+        .status-tab.active .tab-count {
+            background: var(--ui-accent);
+            color: #fff;
+        }
+
+        .card-btn {
+            background: var(--ui-surface);
+            border-color: var(--ui-border);
+            color: var(--ui-text-2);
+        }
+
+        .card-btn:hover {
+            background: var(--ui-surface-2);
+            border-color: var(--ui-border-strong);
+        }
+
+        .archive-card.archived {
+            background: var(--ui-surface-2);
+        }
+
+        .archived-badge {
+            background: var(--ui-border);
+            color: var(--ui-text-2);
+        }
+
+        .empty-state {
+            color: var(--ui-muted);
+        }
+
+        input[type="radio"] {
+            accent-color: var(--ui-accent);
+        }
+
+        /* 黑夜模式下的暖色提示条与“新存档位” */
+        html:not(.day-mode) .archive-hint {
+            background: rgba(251, 191, 36, 0.12);
+            border-color: rgba(251, 191, 36, 0.4);
+            color: #fcd34d;
+        }
+
+        html:not(.day-mode) .new-archive-card {
+            background: rgba(251, 191, 36, 0.08);
+            border-color: rgba(251, 191, 36, 0.4);
+        }
+
+        html:not(.day-mode) .new-badge {
+            background: #a16207;
+            color: #fde68a;
+        }
+
+        html:not(.day-mode) .new-placeholder {
+            color: #fcd34d;
+        }
+
+        html:not(.day-mode) .spend {
+            color: #86efac;
+            background: rgba(22, 163, 74, 0.14);
+        }
+
+        @media (max-width: 780px) {
+            .game-sidebar {
+                border-bottom-color: var(--ui-border);
+            }
+        }
     </style>
 </head>
-<body>
+<body class="ui-body">
 <div id="app">
     <div class="app-container">
         <!-- 侧边栏：游戏列表 -->
         <aside class="game-sidebar">
             <div class="sidebar-header">
-                <h2>
-                    智能体列表
-                </h2>
+                <div class="sidebar-head-row">
+                    <h2>智能体列表</h2>
+                    <div class="sidebar-head-actions">
+                        <a class="ui-back" href="index" title="返回主页">
+                            <span class="ui-back-icon" aria-hidden="true">←</span>主页
+                        </a>
+                        <button class="ui-theme-toggle" type="button" @click="toggleTheme"
+                                :title="isDay ? '切换到黑夜模式' : '切换到白天模式'"
+                                :aria-pressed="isDay ? 'true' : 'false'">{{ isDay ? '☀️' : '🌙' }}</button>
+                    </div>
+                </div>
             </div>
             <div class="game-list">
                 <div v-for="game in games" :key="game.appid" 
@@ -591,7 +833,7 @@
                      @click="selectGame(game.appid)">
                     <span class="game-icon"><i data-feather="folder"></i></span>
                     <span class="game-name">{{ game.name }}</span>
-                    <span v-if="currentGame === game.appid" style="color:#3b82f6;"><i data-feather="check"></i></span>
+                    <span v-if="currentGame === game.appid" style="color: var(--ui-accent);"><i data-feather="check"></i></span>
                 </div>
                 <div v-if="games.length === 0" class="empty-state" style="padding: 20px;">暂无游戏</div>
             </div>
@@ -714,6 +956,15 @@
 			pageQueries[rq[0]]=rq[1];
 		}
 		feather.replace();
+    // 存档管理页暂不展示世界模型应用；后端返回应用类型前先按 appid 过滤（当前世界模型应用为 fengxiworld）
+    const HIDDEN_ARCHIVE_APP_IDS = ['fengxiworld'];
+    function isArchiveAppHidden(appid) {
+        return HIDDEN_ARCHIVE_APP_IDS.indexOf(appid) >= 0;
+    }
+    // 统一的存档管理应用过滤，列表与刷新都走这里，避免刷新后隐藏应用被重新带回来
+    function filterArchiveApps(list) {
+        return (list || []).filter(o => o && !isArchiveAppHidden(o.appid));
+    }
     // 初始游戏列表
 
 	let archivesDB= {}
@@ -800,6 +1051,8 @@
     var vue=new Vue({
         el: '#app',
         data: {
+            // 白天/黑夜：与主页等页面共用 aiwuxia_theme 偏好
+            isDay: window.AIWuxiaTheme ? AIWuxiaTheme.isDay() : true,
             games: [],               // 游戏列表
             gameMap: {},
             currentGame: null,       // 当前选中的游戏对象
@@ -845,20 +1098,25 @@
             }
         },
         methods: {
+            // 白天/黑夜切换：写入与主页/用量页共用的 aiwuxia_theme
+            toggleTheme() {
+                if (window.AIWuxiaTheme) this.isDay = AIWuxiaTheme.toggle();
+            },
             // 加载游戏列表
             loadGames() {
                 fetchGamesAPI().then(res=>{
-                	this.games=res;
-                	for(let o of res)
+                	const apps = filterArchiveApps(res);
+                	this.games=apps;
+                	for(let o of apps)
                 		this.gameMap[o.appid]={name:o.name,url:o.url||'',active:o.active,archived:o.archived};
-                	if(pageQueries["appid"])
+                	if(pageQueries["appid"] && !isArchiveAppHidden(pageQueries["appid"]))
                     	this.selectGame(pageQueries.appid)
                 });
                 
             },
             // 选择游戏
             selectGame(game) {
-                if (!game) return;
+                if (!game || isArchiveAppHidden(game)) return;
                 this.currentGame = game;
                 history.replaceState("","","?appid="+game);
                 // 重置选中存档id，等待加载存档后重置
@@ -911,7 +1169,7 @@
             refreshArchives() {
                 if (!this.currentGame) return;
                 fetchGamesAPI().then(res=>{
-                    for(let o of res)
+                    for(let o of filterArchiveApps(res))
                         this.gameMap[o.appid]={name:o.name,url:o.url||'',active:o.active,archived:o.archived};
                 });
                 this.loadArchivesForGame(this.currentGame);

@@ -44,6 +44,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.khjxiaogu.aiwuxia.objectstorage.Base64IdStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.DelegatingStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.objectstorage.TOStorage;
@@ -1575,7 +1576,9 @@ public class QqOfficialAdapter implements ChatAdapter {
 					return null;
 				}
 				JsonObject config = JsonParser.parseString(FileUtil.readString(configFile)).getAsJsonObject();
-				objectStorage = new DelegatingStorage(new File(dataFolder, "ircimages"), new TOStorage(config));
+				// 存储层 id 默认完整 Base64；磁盘/TOS 键仍是内容哈希（短 id 只在 LLM/URL 边界）
+				objectStorage = Base64IdStorage
+						.wrap(new DelegatingStorage(new File(dataFolder, "ircimages"), new TOStorage(config)));
 				System.out.println("[QQ官方] 媒体可转存远程对象存储");
 			} catch (Throwable t) {
 				System.err.println("[QQ官方] 对象存储初始化失败：" + t);

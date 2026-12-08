@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -21,11 +22,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import com.khjxiaogu.aiwuxia.llm.AIOutput.StreamedAIOutput;
+import com.khjxiaogu.aiwuxia.llm.HistoryRequestBuilder;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolJob;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.scheme.Choice.ToolCall;
 import com.khjxiaogu.aiwuxia.llm.scheme.ToolCallCollector;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
+import com.khjxiaogu.aiwuxia.modelproxy.LocalModelCancelledException;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ToolCallContent;
 import com.khjxiaogu.aiwuxia.state.history.message.ToolContent;
@@ -179,6 +183,16 @@ public class ToolCallContext {
 	private final ToolCallManager manager;
 	private final StreamedAIOutput output;
 	private final ToolCallHistory history;
+	/**
+	 * 本上下文正在执行的工具 job（工具返回 {@link ToolJob} 时登记）。
+	 * <p>
+	 * 模型请求被取消时逐个交给 {@link LocalModel#cancelTask} 尽力中止本地生成；
+	 * 工具完成/转后台任务后自动移除。
+	 * </p>
+	 */
+	private final Set<ToolJob<?>> runningJobs = ConcurrentHashMap.newKeySet();
+	/** 注册到输出上的中断回调；本轮结束时移除。 */
+	private final Runnable interruptCanceler;
 
 	/**
 	 * 本轮数据对象表：key → 工具自己放进去的本轮状态对象，与本次生成同生命周期。
@@ -306,6 +320,32 @@ public class ToolCallContext {
 		this.manager = manager;
 		this.output = output;
 		this.history = history == null ? ToolCallHistory.NONE : history;
+		this.interruptCanceler = this::cancelRunningWork;
+		if (output != null) {
+			// 模型请求被取消（用户停止生成等）时，立即尝试取消正在执行的工具/本地模型任务
+			output.addInterruptListener(interruptCanceler);
+		}
+	}
+
+	/**
+	 * 模型请求被取消：尝试取消所有正在执行的任务。
+	 * <p>
+	 * 先逐个取消本上下文里正在执行的 {@link ToolJob}（本地模型请求），再让管理器取消全部
+	 * 运行中的后台任务；两步都是尽力而为，失败只忽略，不影响取消本身。
+	 * </p>
+	 */
+	private void cancelRunningWork() {
+		String reason = INTERRUPTED_MESSAGE;
+		for (ToolJob<?> job : runningJobs) {
+			try {
+				LocalModel.cancelTask(job, reason);
+			} catch (Throwable ignored) {
+				// 取消是尽力而为：任务可能已经结束或没有定位到本地模型请求
+			}
+		}
+		if (manager != null) {
+			manager.cancelAllRunning(reason);
+		}
 	}
 
 	/**
@@ -414,6 +454,11 @@ public class ToolCallContext {
 			states = new ArrayList<>(roundStates.values());
 			roundStates.clear();
 		}
+		if (output != null) {
+			// 本轮结束：不再需要中断取消回调
+			output.removeInterruptListener(interruptCanceler);
+		}
+		runningJobs.clear();
 		for (Object state : states) {
 			if (!(state instanceof RoundState)) {
 				continue;
@@ -475,7 +520,7 @@ public class ToolCallContext {
 	 * @return 处理结果；本轮没有工具调用时返回 null
 	 */
 	public ProcessResult process(String reasonerText) {
-		List<ToolCall> toolCalls = collector.build();
+		List<ToolCall> toolCalls = HistoryRequestBuilder.repairedToolCalls(collector.build());
 		if (toolCalls.isEmpty()) {
 			return null;
 		}
@@ -693,7 +738,7 @@ public class ToolCallContext {
 	 * @return 处理结果；没有已收集的工具调用时返回 null
 	 */
 	public ProcessResult flushInterrupted(String reasonerText) {
-		List<ToolCall> toolCalls = collector.build();
+		List<ToolCall> toolCalls = HistoryRequestBuilder.repairedToolCalls(collector.build());
 		if (toolCalls.isEmpty()) {
 			return null;
 		}
@@ -840,10 +885,15 @@ public class ToolCallContext {
 					CompletableFuture<ToolResult> raw = data.tool.run(arguments, output, ToolCallContext.this);
 					if (raw instanceof ToolJob) {
 						ToolJob<?> job = (ToolJob<?>) raw;
+						// 统一注入本轮输出：本地模型协议层把结果里的附加用量（对象存储费等）记到这里，
+						// 各工具只负责把 job 当成进度接收方传给本地模型调用，不需要写任何计费代码
+						job.setUsageSink(output == null ? null : output::addUsage);
 						// 订阅前上报的事件由 job 缓存、这里回放；之后实时转发
 						job.listen(progress -> emitProgress(callId, call, callDisplay, round, index, count,
 								startedAt, finished, progress));
 						jobRef.set(job);
+						// 登记正在执行的本地模型任务：模型请求被取消时逐个尝试取消
+						runningJobs.add(job);
 					}
 					return raw;
 				} catch (Throwable ex) {
@@ -862,6 +912,10 @@ public class ToolCallContext {
 			return Execution.finished(notExecuted(call, manager.getToolErrorMessage(), callDisplay));
 		}
 		future.whenComplete((result, error) -> {
+			ToolJob<?> running = jobRef.get();
+			if (running != null) {
+				runningJobs.remove(running);
+			}
 			synchronized (finished) {
 				if (!finished.compareAndSet(false, true)) {
 					return;
@@ -917,9 +971,17 @@ public class ToolCallContext {
 	/** 发一次工具调用状态事件。 */
 	private void emitState(String callId, ToolCall call, ToolCallDisplay display, int round, int index, int count,
 			ToolCallState state, long time, long startedAt, Long etaMs, Double progress, String message) {
+		emitState(callId, call, display, round, index, count, state, time, startedAt, etaMs, progress, message,
+				null);
+	}
+
+	/** 发一次工具调用状态事件，并附带排队序号（只表示本任务排第几，不携带队列长度）。 */
+	private void emitState(String callId, ToolCall call, ToolCallDisplay display, int round, int index, int count,
+			ToolCallState state, long time, long startedAt, Long etaMs, Double progress, String message,
+			Integer queuePosition) {
 		manager.notifyToolCallEvent(new ToolCallEvent(callId, nameOf(call),
 				display == null ? "" : display.getBrief(), state, round, index, count, time, startedAt, etaMs,
-				progress, message));
+				progress, message, queuePosition));
 	}
 
 	/** 发一次“未执行”的终态（超限/无权限/工具不存在等），只用于让前端清掉状态。 */
@@ -944,7 +1006,7 @@ public class ToolCallContext {
 				// 排队期间不算执行时间；真正开始执行时再记 start
 				startedAt.set(0);
 				emitState(callId, call, display, round, index, count, ToolCallState.QUEUED, now, 0, null, null,
-						progress.getMessage());
+						progress.getMessage(), progress.getQueuePosition());
 			} else {
 				if (startedAt.get() == 0) {
 					startedAt.set(now);
@@ -982,6 +1044,10 @@ public class ToolCallContext {
 			Thread.currentThread().interrupt();
 			return notExecuted(call, manager.getToolErrorMessage(), callDisplay);
 		} catch (ExecutionException ex) {
+			// 生成被用户停止：正在执行的本地模型任务已被取消，结果按“用户已停止生成”回写
+			if (isInterrupted() && LocalModelCancelledException.find(ex.getCause()) != null) {
+				return notExecuted(call, INTERRUPTED_MESSAGE, callDisplay);
+			}
 			ex.printStackTrace();
 			return notExecuted(call, manager.getToolErrorMessage(), callDisplay);
 		} catch (Throwable ex) {

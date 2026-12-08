@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -54,7 +55,6 @@ import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
 import com.khjxiaogu.aiwuxia.state.status.AttributeSet;
 import com.khjxiaogu.aiwuxia.state.status.AttributeValidator;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
-import com.khjxiaogu.aiwuxia.utils.HistoryCompactor;
 import com.khjxiaogu.aiwuxia.utils.SequentialStateExecutor;
 
 public class AITRPGSceneMain extends AIApplication {
@@ -206,10 +206,7 @@ public class AITRPGSceneMain extends AIApplication {
 		builder.addHistoryItem(Role.SYSTEM,system+constructNameState(state.getUserName()));
 		HistoryHolder history = state.getHistory();
 		if (history != null && !history.isEmpty()) {
-			HistoryCompactor.compact(history, 60000, 10000, t->t==Role.USER?"用户：":"", s->{
-				state.setLastSummary(makeSummaryrequest(state,s));
-				state.setDialogRows((int) (history.getContextLimit()-5));
-			});
+			// 本轮请求只用“完整历史 + 上一版摘要”构建：压缩改到请求构建完之后触发，不再阻塞本轮
 			String lastSummary=state.getLastSummary();
 			if(lastSummary!=null) {
 				builder.addHistoryItem(Role.SYSTEM, lastSummary);
@@ -221,17 +218,29 @@ public class AITRPGSceneMain extends AIApplication {
 			}
 		}
 		builder.prefix("==场景==");
-		return builder.temperature(1.6f).maxTokens(8192).build();
+		AIRequest request=builder.temperature(1.6f).maxTokens(8192).build();
+		// 请求已构建、尚未发出：触发后台历史压缩（与主请求并行），压缩结果下一轮生效
+		Map<String,String> workState=new LinkedHashMap<>(state.getHistoryState());
+		triggerHistoryCompaction(state, history, 60000, 10000, t->t==Role.USER?"用户：":"", dialog -> {
+			// 后台只用触发时拍下的“上一版摘要”，不读会被本轮请求改写的会话状态
+			String summary=makeSummaryrequest(state, workState.get("lastSummary"), dialog);
+			return () -> {
+				state.setLastSummary(summary);
+				state.setDialogRows((int) (history.getContextLimit()-5));
+			};
+		});
+		return request;
 
 	}
-	public AIRequest constructSummaryrequest(AISession state,String summary) {
-		Builder b=AIRequest.builder(state).taskType(TaskType.STORY).strength(ReasoningStrength.STRONG);
+	public AIRequest constructSummaryrequest(AISession state,String previousSummary,String summary) {
+		// 摘要请求与主请求并行：不共用会话的可变工具管理器，摘要只要正文
+		Builder b=AIRequest.builder(state).taskType(TaskType.STORY).strength(ReasoningStrength.STRONG)
+				.toolCallManager(null);
 		b.addHistoryItem(Role.SYSTEM, this.summary);
 		StringBuilder sumerize=new StringBuilder();
-		String lastSummary=state.getLastSummary();
-		if(lastSummary!=null) {
+		if(previousSummary!=null) {
 			sumerize.append("=== 前情提要 ===\\n");
-			sumerize.append(lastSummary);
+			sumerize.append(previousSummary);
 		}
 		sumerize.append("=== 对话块 ===\n");
 		sumerize.append(summary.trim());
@@ -245,8 +254,11 @@ public class AITRPGSceneMain extends AIApplication {
 
 	}
 	public String makeSummaryrequest(AISession state,String summary) throws IOException {
+		return makeSummaryrequest(state, state.getLastSummary(), summary);
+	}
+	public String makeSummaryrequest(AISession state,String previousSummary,String summary) throws IOException {
 		
-			AIOutput resp=LLMConnector.call(constructSummaryrequest(state,summary));
+			AIOutput resp=LLMConnector.call(constructSummaryrequest(state,previousSummary,summary));
 			resp.addUsageListener(state::addUsage);
 			printReasonerContent(resp);
 			return FileUtil.readAll(resp.getContentReader());

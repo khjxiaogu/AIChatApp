@@ -75,6 +75,8 @@ public interface MessageContents extends Iterable<MessageContent> {
 		types.put("tool", ToolContent.class);
 		types.put("tool_call", ToolCallContent.class);
 		types.put("server_tool_use", ServerToolUseContent.class);
+		// 历史压缩标记：只存在于显示内容里，不进入上下文
+		types.put(CompactContent.TYPE, CompactContent.class);
 		return types;
 	});
 

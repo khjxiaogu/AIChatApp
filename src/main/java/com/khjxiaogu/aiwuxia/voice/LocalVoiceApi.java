@@ -37,6 +37,12 @@ public class LocalVoiceApi implements VoiceModel {
 		return generate(roleName, text, messageId, usageListener);
 	}
 
+	@Override
+	public CompletableFuture<ModelGenerationResult> getAudioData(String roleName, String uid, String text,
+			String messageId, String context, String guidance, Consumer<UsageIntf<?>> usageListener) {
+		return generate(roleName, text, context, guidance, messageId, usageListener);
+	}
+
 	/**
 	 * 用本地语音模型生成语音。
 	 * <p>
@@ -51,8 +57,24 @@ public class LocalVoiceApi implements VoiceModel {
 	 */
 	public CompletableFuture<ModelGenerationResult> generate(String roleName, String text, String messageId,
 			Consumer<UsageIntf<?>> usageListener) {
+		return generate(roleName, text, null, null, messageId, usageListener);
+	}
+
+	/**
+	 * 用本地语音模型生成语音，可携带上下文与朗读指导。
+	 *
+	 * @param roleName      说话人（角色）名称
+	 * @param text          要朗读的话语内容
+	 * @param context       上下文（前情、场景等），可为 null 或空白
+	 * @param guidance      朗读指导（语气、表演风格等），可为 null 或空白
+	 * @param messageId     请求唯一 ID
+	 * @param usageListener 用量接收方，可为 null
+	 * @return 生成的音频；说话人不存在时异常完成
+	 */
+	public CompletableFuture<ModelGenerationResult> generate(String roleName, String text, String context,
+			String guidance, String messageId, Consumer<UsageIntf<?>> usageListener) {
 		// 中间必须经过 VoiceTagger：分句 + 情感标注后再合成
-		return extractTalk(roleName, text, usageListener)
+		return extractTalk(roleName, text, context, guidance, usageListener)
 				.thenCompose(content -> synthesizeSegments(roleName, content, messageId, usageListener));
 	}
 
@@ -70,7 +92,7 @@ public class LocalVoiceApi implements VoiceModel {
 	 */
 	public CompletableFuture<JsonArray> extractTalk(String roleName, String text,
 			Consumer<UsageIntf<?>> usageListener) {
-		return extractTalk(roleName, text, null, usageListener);
+		return extractTalk(roleName, text, null, null, usageListener);
 	}
 
 	/**
@@ -78,18 +100,33 @@ public class LocalVoiceApi implements VoiceModel {
 	 *
 	 * @param roleName      说话人（角色）名称
 	 * @param text          要朗读的话语内容
-	 * @param styleHint     朗读风格提示，可为 null；只影响情感标注
+	 * @param styleHint     朗读指导，可为 null；只影响情感标注
 	 * @param usageListener 用量接收方，可为 null
 	 * @return 带情感标注的分段数组；说话人不存在时异常完成
 	 */
 	public CompletableFuture<JsonArray> extractTalk(String roleName, String text, String styleHint,
+			Consumer<UsageIntf<?>> usageListener) {
+		return extractTalk(roleName, text, null, styleHint, usageListener);
+	}
+
+	/**
+	 * 只执行朗读链路的第一阶段，可携带上下文与朗读指导。
+	 *
+	 * @param roleName      说话人（角色）名称
+	 * @param text          要朗读的话语内容
+	 * @param context       上下文（前情、场景等），可为 null 或空白；只影响情感标注
+	 * @param guidance      朗读指导（语气、表演风格等），可为 null 或空白；只影响情感标注
+	 * @param usageListener 用量接收方，可为 null
+	 * @return 带情感标注的分段数组；说话人不存在时异常完成
+	 */
+	public CompletableFuture<JsonArray> extractTalk(String roleName, String text, String context, String guidance,
 			Consumer<UsageIntf<?>> usageListener) {
 		if (botids.get(roleName) == null) {
 			return CompletableFuture.failedFuture(new IllegalArgumentException("未知的本地语音说话人：" + roleName));
 		}
 		Consumer<UsageIntf<?>> listener = usageListener == null ? usage -> {
 		} : usageListener;
-		return vt.extractTalkContent(roleName, text, styleHint, listener);
+		return vt.extractTalkContent(roleName, text, context, guidance, listener);
 	}
 
 	/**
@@ -140,6 +177,22 @@ public class LocalVoiceApi implements VoiceModel {
 	public boolean supportsVoice(String roleName) {
 		// 只判断音色映射是否存在：本地服务是否在线由 canProcessVoice 另行判断
 		return botids.containsKey(roleName);
+	}
+	@Override
+	public String getModelId() {
+		return "gptsovits";
+	}
+	@Override
+	public String getDisplayName() {
+		return "本地";
+	}
+	@Override
+	public List<String> getVoiceNames() {
+		return getSpeakerNames();
+	}
+	@Override
+	public boolean isAvailable() {
+		return LocalModel.hasOnlineService(ModelType.AUDIO);
 	}
 	@Override
 	public boolean isHinted(String modelName) {

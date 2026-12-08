@@ -61,14 +61,14 @@ public class SeedreamMcpVideoTest {
 		System.out.println("SeedreamMcpVideoTest: 全部用例通过");
 	}
 
-	/** 输入：想法必填，另外允许补充非内置的72位图片id和视频时长。 */
+	/** 输入：想法必填，另外允许补充非内置的对象存储图片 id 和视频时长。 */
 	private static void testInput() {
 		ToolData video = SeedreamMcp.createVideo(jimengConfig(), refImages(), new FakeStorage(), "测试提示词");
 		check("jimeng_video".equals(video.name), "工具名应为 jimeng_video，实际：" + video.name);
 		check(video.params.keySet().equals(Set.of("prompt", "reference", "duration")),
 				"输入参数应为 prompt、可选的 reference 和 duration，实际：" + video.params.keySet());
 		check(video.async, "视频工具应当声明为异步");
-		check(video.description.contains("72位图片id"), "工具描述应说明调用者只能补充72位图片id的外部参考图");
+		check(video.description.contains("对象存储图片id"), "工具描述应说明外部参考图用对象存储图片 id");
 		check(video.description.contains("4-15"), "工具描述应说明可指定4-15秒时长");
 	}
 
@@ -179,7 +179,7 @@ public class SeedreamMcpVideoTest {
 		check(full.size() == MAX_REFERENCE_IMAGES, "超过上限后参考图数量应保持不变");
 	}
 
-	/** 调用者可以额外附加非内置的72位图片id，编号从图1开始。 */
+	/** 调用者可以额外附加非内置的对象存储图片 id，编号从图1开始。 */
 	private static void testExternalReference() {
 		String id1 = repeat('a', 72);
 		String id2 = repeat('c', 72);
@@ -200,12 +200,12 @@ public class SeedreamMcpVideoTest {
 		ToolData attach = SeedreamMcp.createAttachReference(refImages(), tos, links);
 		check("已附加为图3。".equals(run(attach, referenceParam(BUILTIN_REF))), "内置参考图应接在外部参考图之后，编号为图3");
 
-		// 外部参考图只接受72位图片id
+		// 外部参考图只接受对象存储图片 id
 		List<String> invalid = new ArrayList<>();
-		check(SeedreamMcp.attachExternalReferences(BUILTIN_REF, tos, invalid, null).contains("72位"),
+		check(SeedreamMcp.attachExternalReferences(BUILTIN_REF, tos, invalid, null).contains("对象存储图片 id"),
 				"内置参考图名字不应通过外部参考图传入");
-		check(SeedreamMcp.attachExternalReferences(repeat('a', 71), tos, invalid, null).contains("72位"),
-				"非72位的内容应返回错误");
+		check(SeedreamMcp.attachExternalReferences(repeat('a', 71), tos, invalid, null).contains("对象存储图片 id"),
+				"非对象存储 id 的内容应返回错误");
 		check(SeedreamMcp.attachExternalReferences(repeat('b', 72), tos, invalid, null).contains("已清理或不存在"),
 				"不存在的图片id应返回错误");
 		check(invalid.isEmpty(), "出错不应改动参考图列表");

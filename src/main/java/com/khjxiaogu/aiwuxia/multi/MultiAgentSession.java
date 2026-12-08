@@ -55,6 +55,7 @@ import com.khjxiaogu.aiwuxia.state.session.AIGroupSession;
  *   <li>每条进入缓冲区的消息立即追加到 {@code save/multi/buffers/*.jsonl}，重启后回放，
  *       方便序列化/恢复；</li>
  *   <li>可以带一段每个用户不同的系统提示词，在 {@link #getPrompt()} 里前置；</li>
+ *   <li>可以按配置每轮注入一段提示词（{@code injectPromptFile}），拼进本轮用户提示词开头的注入头；</li>
  *   <li>私聊会话使用 {@code private:<user>} 作为 groupId，只注册私聊发送工具。</li>
  * </ul>
  */
@@ -68,6 +69,8 @@ public class MultiAgentSession extends AIGroupSession {
     private final String peer;
     /** 该会话专属的系统提示词，可为空。 */
     private final String systemPrompt;
+    /** 每轮注入的简短提示词（来自配置的 injectPromptFile），可为空。 */
+    private final String turnPrompt;
     /** 除自身群外还要接收的群。 */
     private final java.util.Set<String> contextGroups;
     /** 可移交/传递信息的 agent 名称集合（`*` 表示任意）。 */
@@ -80,11 +83,13 @@ public class MultiAgentSession extends AIGroupSession {
     private volatile boolean loading;
 
     public MultiAgentSession(String user, ISaveData data, File saveData, AIApplication aiapp,
-            JsonObject config, boolean publicAgent, String peer, String systemPrompt, File bufferFile) {
+            JsonObject config, boolean publicAgent, String peer, String systemPrompt,
+            String turnPrompt, File bufferFile) {
         super(user, data, saveData, aiapp, config);
         this.publicAgent = publicAgent;
         this.peer = peer == null ? "" : peer;
         this.systemPrompt = systemPrompt == null ? "" : systemPrompt.trim();
+        this.turnPrompt = turnPrompt == null ? "" : turnPrompt.trim();
         this.contextGroups = strings(config, "contextGroups");
         this.handoverTargets = strings(config, "handoverTargets");
         this.mentionOnly = config != null && config.has("mentionOnly")
@@ -173,10 +178,15 @@ public class MultiAgentSession extends AIGroupSession {
                         .append("，发公屏消息时必须用对应群号作为 group_id。");
             }
         }
-        // 只保留一小段本轮身份提醒
-        MutableMessageContents result = new MutableMessageContents(
-                "<system>先分清这条消息来自公屏还是私聊、是哪个用户，再按对应渠道和身份回复。"
-                        + where + "</system>\n");
+        // 本轮用户提示词开头的注入头：身份提醒 + 配置的每轮注入内容，合成同一个 <system> 块
+        StringBuilder head = new StringBuilder(
+                "<system>先分清这条消息来自公屏还是私聊、是哪个用户，再按对应渠道和身份回复。")
+                .append(where);
+        if (!turnPrompt.isEmpty()) {
+            head.append('\n').append(turnPrompt);
+        }
+        head.append("</system>\n");
+        MutableMessageContents result = new MutableMessageContents(head.toString());
         for (MessageContent content : base) {
             result.add(content);
         }

@@ -6,6 +6,8 @@
 <title>MCP 访问令牌</title>
 <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
 <script src="theme.js"></script>
+<!-- 主题变量、页头、返回主页、按钮等公共样式 -->
+<link rel="stylesheet" href="page-common.css">
 <script src="echarts.min.js"></script>
 <script>
   // 本机 echarts.min.js 不可用时退回 CDN（同步加载，保证后续脚本能用）
@@ -14,80 +16,31 @@
   }
 </script>
 <style>
+  /* 配色统一取自 page-common.css 的主题变量 */
   :root {
-    color-scheme: dark;
-    --bg: #f5f7fb;
-    --card: #ffffff;
-    --text: #1e2a3e;
-    --muted: #5b6e8c;
-    --line: #e9ecef;
-    --primary: #1e6fdf;
+    --bg: var(--ui-bg);
+    --card: var(--ui-surface);
+    --text: var(--ui-text);
+    --muted: var(--ui-muted);
+    --line: var(--ui-border);
+    --primary: var(--ui-accent);
     --danger: #dc2626;
     --ok: #059669;
   }
-  html.day-mode {
-    color-scheme: light;
-  }
   html:not(.day-mode) {
-    --bg: #10141a;
-    --card: #1b212a;
-    --text: #dfe6ef;
-    --muted: #93a3b8;
-    --line: #2b333e;
-    --primary: #60a5fa;
     --danger: #f87171;
     --ok: #34d399;
   }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    padding: 24px;
-    background: var(--bg);
-    color: var(--text);
-    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-  }
-  h1 { font-size: 20px; margin: 0 0 4px; }
+  body { font-size: 14px; line-height: 1.6; }
   h2 { font-size: 15px; margin: 0 0 12px; }
-  .page-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .head-actions {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .button-link {
-    display: inline-block;
-    padding: 7px 12px;
-    border: 1px solid var(--primary);
-    border-radius: 8px;
-    color: var(--primary);
-    text-decoration: none;
-    font-size: 13px;
-    white-space: nowrap;
-  }
-  .button-link:hover { background: color-mix(in srgb, var(--primary) 10%, transparent); }
-  .theme-toggle {
-    background: transparent;
-    border: 1px solid var(--primary);
-    border-radius: 8px;
-    color: var(--primary);
-    padding: 7px 12px;
-    font-size: 13px;
-    white-space: nowrap;
-  }
-  .theme-toggle:hover { background: color-mix(in srgb, var(--primary) 10%, transparent); }
-  .wrap { max-width: 980px; margin: 0 auto; }
-  .sub { color: var(--muted); margin-bottom: 20px; }
+  .card h2 { border-left: 3px solid var(--ui-accent); padding-left: 10px; }
+  /* 标题与下方卡片左边缘对齐 */
+  .ui-page > .ui-head { padding: 4px 0 12px; }
+  .sub { color: var(--muted); margin: 6px 0 20px; }
   .card {
     background: var(--card);
     border: 1px solid var(--line);
-    border-radius: 16px;
+    border-radius: var(--ui-radius-lg);
     padding: 16px;
     margin-bottom: 16px;
   }
@@ -202,7 +155,6 @@
   .chart-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   .chart-dom { width: 100%; height: 300px; }
   @media (max-width: 720px) {
-    body { padding: 14px; }
     .card { padding: 12px; }
     .stats { gap: 12px 18px; }
     .table-wrap table { min-width: 680px; }
@@ -217,13 +169,16 @@
   }
 </style>
 </head>
-<body>
-<div class="wrap">
-  <div class="page-head">
-    <h1>MCP 访问令牌</h1>
-    <div class="head-actions">
-      <button class="theme-toggle" id="themeToggle" type="button">🌙 黑夜</button>
-      <a class="button-link" id="quotaLink">查看配额</a>
+<body class="ui-body">
+<div class="ui-page ui-page--narrow">
+  <div class="ui-head">
+    <h1 class="ui-title">MCP 访问令牌</h1>
+    <div class="ui-head-actions">
+      <a class="ui-back" href="index" title="返回主页">
+        <span class="ui-back-icon" aria-hidden="true">←</span>返回主页
+      </a>
+      <button class="ui-theme-toggle" id="themeToggle" type="button">🌙 黑夜</button>
+      <a class="ui-theme-toggle" id="quotaLink">查看配额</a>
     </div>
   </div>
   <p class="sub">
@@ -349,9 +304,10 @@
     <h2>TTS 接口（OpenAI 兼容）</h2>
     <p class="muted">
       同一枚 MCP 令牌即可调用语音合成接口，客户端按 OpenAI 的写法填 <span class="mono">base_url</span>
-      就能直接使用。语音由本机语音模型生成，默认先做分句与情感标注再合成（会额外调用一次 LLM，
-      模型不可用时返回 503）；<span class="mono">voice</span> 必须填本地语音配置里的<strong>角色名</strong>，
-      不是 alloy 之类的预设名。调用按<strong>固定调用费 + 实际用量</strong>从额外配额扣除（与 MCP 工具一致），
+      就能直接使用。语音由已注册的语音后端生成（本地 / mimo / 豆包，用 <span class="mono">model</span> 切换，
+      默认本地）；本地后端会先做分句与情感标注再合成（会额外调用一次 LLM，模型不可用时返回 503）；
+      <span class="mono">voice</span> 必须填该后端配置里的<strong>角色名</strong>，不是 alloy 之类的预设名。
+      调用按<strong>固定调用费 + 实际用量</strong>从额外配额扣除（与 MCP 工具一致），
       余额或令牌额度不足时返回 429。
     </p>
     <p class="muted">
@@ -364,8 +320,9 @@
         <thead><tr><th>方法</th><th>路径</th><th>说明</th></tr></thead>
         <tbody>
           <tr><td class="mono">POST</td><td class="mono endpoint">/audio/speech</td><td>文本转语音，返回音频（默认 mp3）</td></tr>
-          <tr><td class="mono">GET</td><td class="mono endpoint">/audio/voices</td><td>可用音色（本地语音角色名）</td></tr>
-          <tr><td class="mono">GET</td><td class="mono endpoint">/models</td><td>模型列表（gptsovits / tts-1 等别名）</td></tr>
+          <tr><td class="mono">GET</td><td class="mono endpoint">/audio/voices</td><td>可用音色（各后端的角色名 + 支持的模型）</td></tr>
+          <tr><td class="mono">GET</td><td class="mono endpoint">/audio/voices/{人名}/models</td><td>按人名返回支持的语音模型</td></tr>
+          <tr><td class="mono">GET</td><td class="mono endpoint">/models</td><td>模型列表（gptsovits / mimo / volcano 等；支持 ?voice=人名）</td></tr>
         </tbody>
       </table>
     </div>
@@ -383,9 +340,9 @@
         <table>
           <thead><tr><th>字段</th><th>必填</th><th>说明</th></tr></thead>
           <tbody>
-            <tr><td class="mono">model</td><td>否</td><td>默认 <span class="mono">gptsovits</span>；也接受 tts-1 / tts-1-hd / gpt-4o-mini-tts</td></tr>
+            <tr><td class="mono">model</td><td>否</td><td>默认 <span class="mono">gptsovits</span>（本地）；也可传 <span class="mono">mimo</span>、<span class="mono">volcano</span>（豆包），或 tts-1 / tts-1-hd / gpt-4o-mini-tts（本地别名）。可用 <span class="mono">/audio/voices/{人名}/models</span> 查某人支持哪些模型</td></tr>
             <tr><td class="mono">input</td><td>是</td><td>要朗读的文本，默认上限 4096 字符</td></tr>
-            <tr><td class="mono">voice</td><td>是</td><td>本地语音配置里的角色名，否则返回 400</td></tr>
+            <tr><td class="mono">voice</td><td>是</td><td>所选模型配置里的角色名，否则返回 400</td></tr>
             <tr><td class="mono">response_format</td><td>否</td><td>mp3（默认）/ wav；不做转码</td></tr>
             <tr><td class="mono">speed</td><td>否</td><td>0.25–4.0，仅校验，不改变语速</td></tr>
             <tr><td class="mono">instructions</td><td>否</td><td>朗读风格提示，拼进情感标注的提示词，只影响情感/语气，不保证效果</td></tr>
@@ -408,6 +365,7 @@
         <button id="ttsLoadVoices">加载音色</button>
       </div>
       <div class="row">
+        <select id="ttsModel"><option value="">自动</option></select>
         <select id="ttsVoice"><option value="">先加载音色</option></select>
         <button id="ttsSpeak" class="primary">生成试听</button>
       </div>
@@ -548,6 +506,21 @@
     return json || {};
   }
 
+  /** 每个音色支持的语音模型（由 /audio/voices 的 models 字段提供） */
+  var ttsVoiceModels = {};
+  /** 模型 id → 显示名（与服务端保持一致的短名） */
+  var TTS_MODEL_NAMES = { gptsovits: '本地', mimo: 'mimo', volcano: '豆包' };
+
+  /** 按当前选中的音色刷新模型下拉；空值表示自动（服务端按默认顺序选后端） */
+  function refreshTtsModels() {
+    var voice = document.getElementById('ttsVoice').value;
+    var ids = ttsVoiceModels[voice] || [];
+    var select = document.getElementById('ttsModel');
+    select.innerHTML = '<option value="">自动</option>' + ids.map(function (id) {
+      return '<option value="' + esc(id) + '">' + esc(TTS_MODEL_NAMES[id] || id) + '</option>';
+    }).join('');
+  }
+
   async function loadTtsVoices(silent) {
     showError('');
     var token = ttsTokenValue();
@@ -560,15 +533,21 @@
         headers: { Authorization: 'Bearer ' + token }
       });
       var data = await readJson(response);
-      var voices = (data.data || []).map(function (item) { return item.id; });
+      var voices = data.data || [];
       var select = document.getElementById('ttsVoice');
       select.innerHTML = voices.length
-        ? voices.map(function (name) {
-          return '<option value="' + esc(name) + '">' + esc(name) + '</option>';
+        ? voices.map(function (item) {
+          return '<option value="' + esc(item.id) + '">' + esc(item.id) + '</option>';
         }).join('')
         : '<option value="">没有可用音色</option>';
+      // 记录每个音色支持的后端，用于模型下拉的过滤
+      ttsVoiceModels = {};
+      voices.forEach(function (item) {
+        ttsVoiceModels[item.id] = item.models || [];
+      });
+      refreshTtsModels();
       if (!voices.length) {
-        showError('没有可用音色：请确认已配置本地语音角色且服务在线。');
+        showError('没有可用音色：请确认已配置语音角色（本地 / mimo / 豆包）且服务在线。');
       }
     } catch (ex) {
       if (!silent) {
@@ -581,6 +560,7 @@
     showError('');
     var token = ttsTokenValue();
     var voice = document.getElementById('ttsVoice').value;
+    var model = document.getElementById('ttsModel').value;
     var text = document.getElementById('ttsText').value;
     if (!token) {
       showError('请先粘贴令牌。');
@@ -598,10 +578,15 @@
     button.disabled = true;
     button.textContent = '生成中…';
     try {
+      var body = { voice: voice, input: text };
+      // 空值表示自动：服务端用本地后端（缺省模型）
+      if (model) {
+        body.model = model;
+      }
       var response = await fetch(TTS_BASE + '/audio/speech', {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'gptsovits', voice: voice, input: text })
+        body: JSON.stringify(body)
       });
       if (!response.ok) {
         var message = 'HTTP ' + response.status;
@@ -1026,6 +1011,8 @@
     loadTtsVoices(false);
   });
   document.getElementById('ttsSpeak').addEventListener('click', speakTts);
+  // 切换音色时按该音色支持的后端刷新模型下拉
+  document.getElementById('ttsVoice').addEventListener('change', refreshTtsModels);
   document.getElementById('refreshUsage').addEventListener('click', function () {
     loadTokens().catch(function (ex) { showError(ex.message); });
   });
