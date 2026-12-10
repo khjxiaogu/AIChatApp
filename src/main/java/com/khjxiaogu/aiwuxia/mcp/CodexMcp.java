@@ -116,10 +116,12 @@ public class CodexMcp implements ToolProvider {
 
     @Override
     public Collection<ToolData> getTools() {
-        List<ToolData> tools = new ArrayList<>(11);
+        List<ToolData> tools = new ArrayList<>(13);
         tools.add(status());
         tools.add(threads());
+        tools.add(projects());
         tools.add(start());
+        tools.add(attach());
         tools.add(send());
         tools.add(latest());
         tools.add(pending());
@@ -134,8 +136,8 @@ public class CodexMcp implements ToolProvider {
     /** 运行状态。 */
     private ToolData status() {
         return new ToolData.Builder("codex_status",
-                "查看本机 Codex 是否可用：安装路径、版本、进程是否在跑、当前工作目录/沙箱/审批模式、已存在的会话数。"
-                        + "第一次使用或工具报错时先调用它。")
+                "查看本机 Codex 是否可用：安装路径、版本、进程是否在跑、当前工作目录/沙箱/审批模式、已存在的会话数、"
+                        + "是否接入了共享 app-server（app_server_mode）。第一次使用或工具报错时先调用它。")
                 .tool(arguments -> service.status().toString())
                 .build();
     }
@@ -144,8 +146,39 @@ public class CodexMcp implements ToolProvider {
     private ToolData threads() {
         return new ToolData.Builder("codex_threads",
                 "列出当前会话（QQ 群或 MCP 用户）下已存在的 Codex 线程：thread_id、工作目录、模型、是否正在执行、"
-                        + "待审批数量、最后错误。thread_id 用于 codex_send / codex_latest / codex_interrupt。")
-                .tool(arguments -> service.threads(owner).toString())
+                        + "待审批数量、最后错误。thread_id 用于 codex_send / codex_latest / codex_interrupt。"
+                        + "include_external=true 时还会列出用户自己在 Codex App/CLI 里创建的会话（只读元信息，不含正文；"
+                        + "需要服务端开启 codex_expose_user_sessions）。")
+                .putOptionalParam("include_external", "是否同时列出用户自己的会话，默认 false。", "含外部会话")
+                .tool(arguments -> {
+                    JsonObject json = json(arguments);
+                    return service.threads(owner, JsonConfig.getBool(json, "include_external", false)).toString();
+                })
+                .build();
+    }
+
+    /** 列出 Codex 桌面端里的项目。 */
+    private ToolData projects() {
+        return new ToolData.Builder("codex_projects",
+                "列出用户在本机 Codex 里创建的项目：project_id、名称、根目录、最近活动。"
+                        + "把 project_id 交给 codex_start 就能把新会话挂到该项目上。"
+                        + "需要服务端开启 codex_expose_user_sessions。")
+                .tool(arguments -> service.projects().toString())
+                .build();
+    }
+
+    /** 接管用户已有的会话。 */
+    private ToolData attach() {
+        return new ToolData.Builder("codex_attach",
+                "接管用户在 Codex App/CLI 里已有的会话：加载它、回放历史，并设为当前默认会话；"
+                        + "之后就能用 codex_send 在同一个会话里继续做，用 codex_latest 看完整过程。"
+                        + "用户说「接着我本机那个会话做」时用；thread_id 先用 codex_threads(include_external=true) 找。"
+                        + "需要服务端开启 codex_expose_user_sessions。")
+                .putParam("thread_id", "要接管的会话 id。", "线程")
+                .tool(arguments -> {
+                    JsonObject json = json(arguments);
+                    return service.attach(owner, JsonConfig.getNonBlankString(json, "thread_id")).toString();
+                })
                 .build();
     }
 
@@ -170,9 +203,11 @@ public class CodexMcp implements ToolProvider {
                         + "投递后本轮就结束，**不要用 codex_latest 轮询进度**；只有用户追问时才查一次。"
                         + "**task 直接放用户原话**（最多去掉 @/引用前缀），不要改写、不要补步骤或验收标准，Codex 会自己拆解。"
                         + "不传 thread_id 时用当前默认线程；同一线程上一轮没结束时返回 busy。"
+                        + "会话被其他 Codex 客户端（App/CLI）占用时会自动排队等一会儿（codex_busy_wait_ms）。"
                 : "把任务投给 Codex 线程；可用 wait_seconds 等一会儿，之后用 codex_latest 读输出。"
                         + "task 放用户原话，不要改写或拆解。"
-                        + "不传 thread_id 时用当前默认线程；同一线程上一轮没结束时返回 busy。";
+                        + "不传 thread_id 时用当前默认线程；同一线程上一轮没结束时返回 busy。"
+                        + "会话被其他 Codex 客户端（App/CLI）占用时会自动排队等一会儿（codex_busy_wait_ms）。";
         return new ToolData.Builder("codex_send", description)
                 .putParam("task", "用户原话（去掉 @/引用前缀），不要改写、不要拆成步骤；Codex 会自己理解和拆解。", "任务")
                 .putOptionalParam("thread_id", "目标线程 id；省略用当前默认线程。", "线程")
@@ -240,6 +275,20 @@ public class CodexMcp implements ToolProvider {
             if (meta.size() > 0) {
                 payload.add("images", meta);
                 payload.addProperty("images_sent", meta.size());
+            }
+            String status = JsonConfig.getNonBlankString(payload, "status");
+            boolean abnormal = status != null && !"completed".equals(status);
+            if (abnormal) {
+                // 超时/失败/中断/进程退出：这是系统自己的通知，不是 Codex 的答复。
+                // 明确要求汇报，避免 AI 把它当成“还在跑”而不说话。
+                payload.addProperty("abnormal", true);
+                payload.addProperty("notice", "后台任务异常结束（status=" + status + "）。本条是系统通知，"
+                        + "不是 Codex 的答复；必须把异常原因告诉用户，不要静默，也不要当成正常完成汇报。");
+                payload.addProperty("next", "先看 status/error/text/recent_tools；需要完整过程时调用 codex_latest"
+                        + "（thread_id 用 thread_id、since 用 cursor）读一次，再向用户说明异常原因与下一步"
+                        + "（例如稍后重试或换一种做法）；用户想继续时可以直接再 codex_send，该线程上一轮已经结束。");
+                return attachments.isEmpty() ? ToolResult.text(payload.toString())
+                        : ToolResult.of(payload.toString(), attachments);
             }
             payload.addProperty("notice", "后台任务已结束（系统通知）。不要重复提交同一任务。");
             payload.addProperty("next", "向用户汇报：先看 text/recent_tools/status；需要完整过程时调用 codex_latest，"

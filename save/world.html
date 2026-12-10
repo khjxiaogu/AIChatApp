@@ -928,7 +928,7 @@
 						<button class="model-pick-btn actor-model-pick" @click.stop="openModelTree(a.id)">
 							{{ a.model ? modelDisplayName('actor', a.model) : '默认（' + modelDisplayName('actor', aiWorldModels.actorDefault) + '）' }} <span class="model-pick-caret">▾</span>
 						</button>
-						<select class="setting-select" :value="a.voiceModel" @change="aiSetVoiceModel($event.target.value, a.name)" :disabled="!aiConnected || !voiceSpeakerFor(a)">
+						<select class="setting-select" :value="actorVoiceValue(a)" @change="aiSetVoiceModel($event.target.value, a.name)" :disabled="!aiConnected || !voiceSpeakerFor(a)">
 							<option value="">自动</option>
 							<template v-if="voiceSpeakerFor(a)">
 								<option v-for="vm in voiceSpeakerFor(a).models" :key="vm.id" :value="vm.id" :disabled="vm.available === false">{{ vm.name }}{{ vm.available === false ? '（离线）' : '' }}</option>
@@ -1591,6 +1591,13 @@
 							if(list[i].name===actor.name) return list[i];
 						}
 						return null;
+					},
+					// 语音下拉的当前值：只认服务端回发的按人设置（voiceSpeakers[].model）。
+					// 不能用 worldModels 里的 voiceModel：切换语音模型时服务端只回 voice 帧，
+					// 那份值不会刷新，重渲染时会把下拉重置回旧选项（表现为选择后闪回“自动”）。
+					actorVoiceValue(actor){
+						var speaker=this.voiceSpeakerFor(actor);
+						return speaker && speaker.model ? speaker.model : '';
 					},
 					// 模型 id → 下拉里的显示名
 					modelDisplayName(role, id){

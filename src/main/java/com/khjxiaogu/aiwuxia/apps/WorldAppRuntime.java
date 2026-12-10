@@ -30,11 +30,15 @@ import com.khjxiaogu.aiwuxia.world.WorldModel;
  *   "version": 1,
  *   "appName": "...", "userId": "...", "season": "...",
  *   "options": ["..."],
- *   "world": { ...WorldModel 原生 JSON... },
+ *   "world": { ...WorldModel 存档 JSON：省略内置地点/连接，只保留该存档的额外地点/连接... },
  *   "director": { ...导演自己的 WorldActorContext... },
  *   "actors": { "characterId": { ...WorldActorContext... } }
  * }
  * </pre>
+ * <p>
+ * 内置地图（种子里的地点与连接）不写进存档：读档时先由当前种子重建内置地图，再叠加存档里的
+ * 额外地点/连接与时钟、角色等运行状态；旧存档里残留的内置地点/连接在下次保存后自然消失。
+ * </p>
  * <p>
  * 回合快照环放在同目录的 {@code snapshots/} 目录里，<b>每份快照一个文件</b>
  * （{@code snapshot-<id>.json}，最近 5 份，新的覆盖最旧的），用于撤回/重说时恢复世界与各 AI 上下文；
@@ -66,6 +70,11 @@ public class WorldAppRuntime {
     /** 旧版单文件快照；导入后在下一次保存时删除。 */
     private final File legacySnapshotFile;
     private final WorldEngine engine;
+    /**
+     * 内置地图基底（种子的深拷贝）：只取它的地点/连接判断哪些内容内置，不随运行期状态变化。
+     * <p>保存/快照时据此过滤掉内置地图，读档/恢复快照时据此重建内置地图。</p>
+     */
+    private final WorldModel builtinBase;
     private final Map<String, WorldActorContext> actors = new LinkedHashMap<>();
     private WorldActorContext director = new WorldActorContext("director");
     /** 当前待选选项；随世界存档持久化。 */
@@ -97,7 +106,8 @@ public class WorldAppRuntime {
         }
     }
 
-    private WorldAppRuntime(File saveFile, String appName, String userId, String season, WorldEngine engine) {
+    private WorldAppRuntime(File saveFile, String appName, String userId, String season, WorldEngine engine,
+            WorldModel builtinBase) {
         this.saveFile = saveFile;
         this.snapshotDir = snapshotDirFor(saveFile);
         this.legacySnapshotFile = legacySnapshotFileFor(saveFile);
@@ -105,6 +115,7 @@ public class WorldAppRuntime {
         this.userId = userId;
         this.season = season == null ? "春" : season;
         this.engine = engine;
+        this.builtinBase = builtinBase == null ? new WorldModel("world") : builtinBase;
     }
 
     /** 快照目录：与存档同目录；存档没有父目录时返回 null。 */
@@ -258,12 +269,25 @@ public class WorldAppRuntime {
                 ex.printStackTrace();
             }
         }
-        WorldModel model = loaded != null ? loaded : seed;
+        // 内置地图来自种子（每次读档都由当前配置重建），存档只提供额外地点/连接与运行状态。
+        // 基底单独深拷贝一份，运行期再怎么增删地图也不会影响“内置地图”的判断。
+        WorldModel builtinBase = seed == null ? new WorldModel("world") : seed.copy();
+        WorldModel model;
+        if (loaded == null) {
+            // 新存档：直接用种子（内置地图全量）；没有种子时退化为空世界
+            model = seed == null ? builtinBase.copy() : seed;
+        } else if (seed == null) {
+            // 没有种子可对齐：把存档里的地图整体当作额外内容保留
+            model = loaded;
+        } else {
+            // 旧/新存档：内置地图以种子为准，叠加存档里的额外地点/连接与运行状态
+            model = WorldModel.mergeOver(builtinBase, loaded);
+        }
         if (model == null) {
             model = new WorldModel("world");
         }
         WorldEngine engine = new WorldEngine(model);
-        WorldAppRuntime runtime = new WorldAppRuntime(saveFile, appName, userId, season, engine);
+        WorldAppRuntime runtime = new WorldAppRuntime(saveFile, appName, userId, season, engine, builtinBase);
         runtime.restoredFromSave = loaded != null;
         if (loadedDirector != null) {
             runtime.director = loadedDirector;
@@ -351,7 +375,7 @@ public class WorldAppRuntime {
         long id = ++snapshotSeq;
         JsonObject snapshot = new JsonObject();
         snapshot.addProperty("id", id);
-        snapshot.add("world", JsonParser.parseString(world().toJson()));
+        snapshot.add("world", world().toSaveObject(builtinBase));
         snapshot.add("director", director.toJsonObject());
         JsonObject actorJson = new JsonObject();
         for (Map.Entry<String, WorldActorContext> entry : actors.entrySet()) {
@@ -389,9 +413,11 @@ public class WorldAppRuntime {
         JsonObject snapshot = restored.data;
         JsonElement worldJson = snapshot.get("world");
         if (worldJson != null && worldJson.isJsonObject()) {
-            WorldModel model = WorldModel.fromJson(worldJson.toString());
-            if (model != null) {
-                engine.replaceModel(model);
+            // 快照里的 world 同样只存额外地图；恢复时用内置地图基底重建再叠加，
+            // 旧版快照里带的内置地点/连接会在合并时被丢弃
+            WorldModel partial = WorldModel.fromJson(worldJson.toString());
+            if (partial != null) {
+                engine.replaceModel(WorldModel.mergeOver(builtinBase, partial));
             }
         }
         if (snapshot.has("director") && snapshot.get("director").isJsonObject()) {
@@ -488,6 +514,25 @@ public class WorldAppRuntime {
         }
     }
 
+    /**
+     * 把本轮玩家台词在已收到它的演员待投递里统一替换成新文本。
+     * <p>只改演员侧看到的内容，不动玩家会话历史，也不改世界状态。</p>
+     *
+     * @return 实际被改写的演员数量
+     */
+    public int rewritePlayerLine(String fromId, String newText) {
+        if (fromId == null || newText == null) {
+            return 0;
+        }
+        int changed = 0;
+        for (WorldActorContext context : actors.values()) {
+            if (context.replacePendingLine(fromId, newText)) {
+                changed++;
+            }
+        }
+        return changed;
+    }
+
     /** 把私信直接投递给接收者；发给 PC 的短信由调用方在本轮渲染。 */
     public void deliverPrivateMessage(WorldModel.CharacterState from, String toId, String text,
             String channel) {
@@ -520,7 +565,7 @@ public class WorldAppRuntime {
             optionsJson.add(option);
         }
         root.add("options", optionsJson);
-        root.add("world", JsonParser.parseString(world().toJson()));
+        root.add("world", world().toSaveObject(builtinBase));
         root.add("director", director.toJsonObject());
         JsonObject actorJson = new JsonObject();
         for (Map.Entry<String, WorldActorContext> entry : actors.entrySet()) {

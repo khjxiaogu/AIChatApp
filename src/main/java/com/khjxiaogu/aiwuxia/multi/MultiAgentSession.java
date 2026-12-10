@@ -81,6 +81,8 @@ public class MultiAgentSession extends AIGroupSession {
     private final File bufferFile;
     /** 回放缓冲区时避免再次追加落盘。 */
     private volatile boolean loading;
+    /** 人格层存在时每轮给原 agent 的提示；为空表示没有人格层。 */
+    private volatile String personaNote = "";
 
     public MultiAgentSession(String user, ISaveData data, File saveData, AIApplication aiapp,
             JsonObject config, boolean publicAgent, String peer, String systemPrompt,
@@ -131,6 +133,20 @@ public class MultiAgentSession extends AIGroupSession {
 
     public String getPeer() {
         return peer;
+    }
+
+    /**
+     * 设置人格层提示：告诉原 agent 用户消息会经人格转达、自己的发言也会经人格转达。
+     *
+     * @param note 提示文本；空串表示没有人格层
+     */
+    public void setPersonaNote(String note) {
+        this.personaNote = note == null ? "" : note.trim();
+    }
+
+    /** 人格层提示；没有人格层时为空串。 */
+    public String getPersonaNote() {
+        return personaNote;
     }
 
     @Override
@@ -184,6 +200,9 @@ public class MultiAgentSession extends AIGroupSession {
                 .append(where);
         if (!turnPrompt.isEmpty()) {
             head.append('\n').append(turnPrompt);
+        }
+        if (!personaNote.isEmpty()) {
+            head.append('\n').append(personaNote);
         }
         head.append("</system>\n");
         MutableMessageContents result = new MutableMessageContents(head.toString());

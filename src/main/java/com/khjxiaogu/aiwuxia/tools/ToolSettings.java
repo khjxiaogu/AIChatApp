@@ -165,12 +165,15 @@ public final class ToolSettings {
 
 	/**
 	 * 指定工具是否启用。
+	 * <p>
+	 * 配置里写 {@code "*"} 表示「全部开放」（个人 agent 模式默认值），此时任何技能都算启用。
+	 * </p>
 	 *
 	 * @param name 工具名
 	 * @return 是否启用
 	 */
 	public boolean isEnabled(String name) {
-		return name != null && enabled.contains(name);
+		return name != null && !name.isEmpty() && (enabled.contains("*") || enabled.contains(name));
 	}
 
 	/**

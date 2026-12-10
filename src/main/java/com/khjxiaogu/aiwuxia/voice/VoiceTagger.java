@@ -29,12 +29,33 @@ import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.TextCounter;
 
 public class VoiceTagger {
+	/** 默认标注模型：MiMo（支持 JSON 输出，标记结构更稳定）。 */
+	private static final String DEFAULT_MODEL_HINT = "mimo";
 	File curPath;
 	String sysprompt;
+	/** 标注模型标识（如 mimo / deepseek-flash）。 */
+	private final String modelHint;
+	/** 标注模型的预算倍率，供路由在多个候选间按成本选择。 */
+	private final double budget;
 	HashSet<String> emotions=new HashSet<>();
 	public VoiceTagger(File basePath) throws IOException {
+		this(basePath, ConfigPaths.voiceTags(basePath), DEFAULT_MODEL_HINT, ModelBudget.MIMO);
+	}
+
+	/**
+	 * 用指定的提示词与标注模型构造。
+	 *
+	 * @param basePath   数据目录
+	 * @param promptFile 标注提示词文件
+	 * @param modelHint  标注模型标识；空值回退 {@value #DEFAULT_MODEL_HINT}
+	 * @param budget    标注模型的预算倍率
+	 * @throws IOException 提示词文件读取失败
+	 */
+	public VoiceTagger(File basePath, File promptFile, String modelHint, double budget) throws IOException {
 		curPath=basePath;
-		sysprompt=FileUtil.readString(ConfigPaths.voiceTags(curPath));
+		sysprompt=FileUtil.readString(promptFile);
+		this.modelHint = modelHint == null || modelHint.trim().isEmpty() ? DEFAULT_MODEL_HINT : modelHint.trim();
+		this.budget = budget;
 		emotions.add("开心");
 		emotions.add("吃惊");
 		emotions.add("恐惧");
@@ -111,8 +132,9 @@ public class VoiceTagger {
 					.append("\n");
 		prompt.append("**待处理角色话语**\n");
 		prompt.append(lastText);
-		// 语音标注固定用 MiMo：它支持 JSON 输出，标记结构更稳定；MiMo 未配置时路由会按预算回退。
-		Builder b=AIRequest.builder("voiceTagger").modelHint("mimo").taskType(TaskType.STORY).format(ResponseFormat.JSON).strength(ReasoningStrength.WEAK).temperature(0.2f).maxTokens(8192).budget(ModelBudget.MIMO);
+		// 标注模型与提示词由构造参数决定：默认为 MiMo（支持 JSON 输出，标记结构更稳定）；
+		// 所选模型未配置时，路由会按预算倍率回退到其它可用模型。
+		Builder b=AIRequest.builder("voiceTagger").modelHint(modelHint).taskType(TaskType.STORY).format(ResponseFormat.JSON).strength(ReasoningStrength.WEAK).temperature(0.2f).maxTokens(8192).budget(budget);
 		b.addHistoryItem(Role.SYSTEM, sysprompt);
 
 		b.addHistoryItem(Role.USER, prompt.toString());

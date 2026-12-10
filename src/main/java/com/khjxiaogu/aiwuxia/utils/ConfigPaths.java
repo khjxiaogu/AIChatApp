@@ -79,6 +79,8 @@ public final class ConfigPaths {
 	public static final String JIMENG_VIDEO = "jimeng-video.txt";
 	/** 语音标签提示词（原 {@code save/voicetag.txt}） */
 	public static final String VOICE_TAGS = "voice-tags.txt";
+	/** 语音标签提示词文件（Flash 标注后端）；不存在时回退到 {@link #VOICE_TAGS}。 */
+	public static final String VOICE_TAGS_FLASH = "voice-tags-flash.txt";
 	/** 本地语音 bot 映射（原 {@code save/localvoice.json}） */
 	public static final String LOCAL_VOICE = "local-voice.json";
 	/** 火山语音 bot 映射（原 {@code save/volcanovoice.json}） */
@@ -211,6 +213,18 @@ public final class ConfigPaths {
 	 */
 	public static File voiceTags(File dataFolder) {
 		return locate(folder(dataFolder), VOICE_TAGS, dataFolder, LEGACY_VOICE_TAGS);
+	}
+
+	/**
+	 * 语音标签提示词文件（Flash 标注后端）。
+	 * <p>文件不存在时回退到 {@link #voiceTags(File)}，避免新增后端因为少一个提示词文件而无法启动。</p>
+	 *
+	 * @param dataFolder 数据目录
+	 * @return {@code config/voice-tags-flash.txt}；不存在时返回标准提示词文件
+	 */
+	public static File voiceTagsFlash(File dataFolder) {
+		File flash = new File(folder(dataFolder), VOICE_TAGS_FLASH);
+		return flash.isFile() ? flash : voiceTags(dataFolder);
 	}
 
 	/**

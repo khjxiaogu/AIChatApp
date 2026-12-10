@@ -99,6 +99,22 @@ public class WorldActorContext {
         enqueue(item);
     }
 
+    /** 把待投递里来自 fromId 的公开台词替换成新文本（导演改写玩家台词的演员侧版本）。 */
+    public boolean replacePendingLine(String fromId, String newText) {
+        if (fromId == null || newText == null) {
+            return false;
+        }
+        String body = newText.trim();
+        boolean replaced = false;
+        for (PendingItem item : pending) {
+            if ("LINE".equals(item.kind) && fromId.equals(item.fromId)) {
+                item.text = body;
+                replaced = true;
+            }
+        }
+        return replaced;
+    }
+
     /** 投递一条系统提示（例如被导演移动、被设置显隐），渲染成 {@code <note>} 元素。 */
     public void queueNote(String text) {
         PendingItem item = new PendingItem();

@@ -37,6 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -81,6 +82,8 @@ public final class CodexService implements Closeable {
     private final Map<String, CodexThreadState.Pending> pendingByTask = new LinkedHashMap<>();
     /** threadId -> 等待本轮结束的将来（异步工具用）。 */
     private final Map<String, CompletableFuture<JsonObject>> turnWaiters = new java.util.concurrent.ConcurrentHashMap<>();
+    /** threadId -> 单轮超时计时器（每个线程只保留一个，换轮即重置）。 */
+    private final Map<String, TurnTimer> turnTimers = new java.util.concurrent.ConcurrentHashMap<>();
     /** 归属键 -> 审批管理员。 */
     private final Map<String, List<String>> ownerAdmin = new LinkedHashMap<>();
     /** 已打印“对话开始”的轮次，避免 send / turn started 重复。 */
@@ -310,6 +313,10 @@ public final class CodexService implements Closeable {
         }
         json.addProperty("data_folder", config.dataFolder.getPath());
         json.addProperty("turn_timeout_seconds", config.turnTimeoutSeconds());
+        // 用户与机器人共用会话时的可见性：谁在跑、能不能排队等、是否接入了共享 app-server
+        json.addProperty("app_server_mode", process.isSharedTransport() ? "shared" : "standalone");
+        json.addProperty("share_app_server", config.shareAppServer);
+        json.addProperty("busy_wait_ms", config.busyWaitMs);
         synchronized (this) {
             json.addProperty("thread_count", threads.size());
             json.addProperty("pending_count", pendingByTask.size());
@@ -323,25 +330,263 @@ public final class CodexService implements Closeable {
     }
 
     /**
-     * 列出某个归属键下的线程。
+     * 列出某个归属键下的线程（只看本服务创建的）。
      *
      * @param owner 归属键
      * @return 线程列表
      */
-    public synchronized JsonObject threads(String owner) {
+    public JsonObject threads(String owner) {
+        return threads(owner, false);
+    }
+
+    /**
+     * 列出线程；开启 {@code includeExternal} 且允许访问用户会话时，合并 Codex 桌面端/CLI 里的会话。
+     * <p>
+     * 外部会话来自只读的 {@code thread/list}，只给 id / 标题 / 预览 / 目录 / 时间 / 来源，
+     * 不带任何正文内容；要看内容或继续执行需要显式 {@code codex_attach}。
+     * </p>
+     *
+     * @param owner           归属键
+     * @param includeExternal 是否同时列出用户自己的会话
+     * @return 线程列表
+     */
+    public JsonObject threads(String owner, boolean includeExternal) {
         JsonArray array = new JsonArray();
-        String current = ownerDefault.get(owner);
-        for (CodexThreadState state : threads.values()) {
-            if (owner != null && !owner.equals(state.owner)) {
-                continue;
+        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+        // 先在自己线程的快照上拼：不要在持有服务锁时做 RPC
+        java.util.List<JsonObject> own = new ArrayList<>();
+        String current;
+        synchronized (this) {
+            current = ownerDefault.get(owner);
+            for (CodexThreadState state : threads.values()) {
+                if (owner != null && !owner.equals(state.owner)) {
+                    continue;
+                }
+                seen.add(state.threadId);
+                JsonObject item = summary(state, state.threadId.equals(current));
+                item.addProperty("owned", true);
+                own.add(item);
             }
-            array.add(summary(state, state.threadId.equals(current)));
+        }
+        for (JsonObject item : own) {
+            array.add(item);
+        }
+        int externalCount = 0;
+        boolean externalEnabled = includeExternal && config.exposeUserSessions;
+        if (externalEnabled) {
+            try {
+                // 冷启动时进程可能还没起来：列会话不该顺手启动它，但要启动才能查到
+                ensureStarted();
+                JsonObject params = new JsonObject();
+                params.addProperty("limit", 50);
+                params.addProperty("sortKey", "updated_at");
+                params.addProperty("sortDirection", "desc");
+                // 不传 sourceKinds：交给服务端默认（交互式来源），与 Codex 自己的会话列表口径一致
+                JsonObject result = process.request("thread/list", params,
+                        Math.max(config.requestTimeoutMs, 20000L));
+                JsonArray data = result.has("data") && result.get("data").isJsonArray()
+                        ? result.getAsJsonArray("data") : new JsonArray();
+                for (JsonElement element : data) {
+                    if (element == null || !element.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject thread = element.getAsJsonObject();
+                    String id = JsonConfig.getString(thread, "id");
+                    if (id == null || id.isEmpty() || !seen.add(id)) {
+                        continue;
+                    }
+                    array.add(externalSummary(thread));
+                    externalCount++;
+                }
+            } catch (Throwable t) {
+                log("列出用户会话失败（不影响自己的线程）：" + t.getMessage());
+            }
         }
         JsonObject json = new JsonObject();
         json.addProperty("ok", true);
         json.addProperty("count", array.size());
         json.add("threads", array);
+        json.addProperty("external_listed", externalCount);
+        if (includeExternal && !config.exposeUserSessions) {
+            json.addProperty("external_hint", "没有开启用户会话访问：用 -Dcodex_expose_user_sessions=true"
+                    + "（或 codex 段 exposeUserSessions=true）后重启，才会列出用户在 App/CLI 里的会话。");
+        }
         return json;
+    }
+
+    /** 把 {@code thread/list} 返回的一条外部会话转成精简摘要（不含正文）。 */
+    private JsonObject externalSummary(JsonObject thread) {
+        JsonObject json = new JsonObject();
+        json.addProperty("thread_id", JsonConfig.getString(thread, "id"));
+        json.addProperty("name", JsonConfig.getString(thread, "name") == null
+                ? "" : JsonConfig.getString(thread, "name"));
+        json.addProperty("preview", shorten(JsonConfig.getString(thread, "preview"), 120));
+        json.addProperty("cwd", JsonConfig.getString(thread, "cwd"));
+        json.addProperty("created_at", JsonConfig.getLong(thread, "createdAt"));
+        json.addProperty("updated_at", JsonConfig.getLong(thread, "updatedAt"));
+        json.addProperty("source", sourceOf(thread));
+        String projectId = JsonConfig.getString(thread, "projectId");
+        if (projectId != null && !projectId.isEmpty()) {
+            json.addProperty("project_id", projectId);
+        }
+        json.addProperty("owned", false);
+        json.addProperty("hint", "要看内容或继续执行，先用 codex_attach 接管这个 thread_id。");
+        return json;
+    }
+
+    /** 读外部会话的来源（字符串枚举或 {@code {custom:...}} / {@code {subAgent:...}} 对象）。 */
+    private static String sourceOf(JsonObject thread) {
+        if (!thread.has("source") || thread.get("source").isJsonNull()) {
+            return "";
+        }
+        JsonElement source = thread.get("source");
+        return source.isJsonPrimitive() ? source.getAsString() : source.toString();
+    }
+
+    /**
+     * 列出 Codex 桌面端里的项目（只读）。
+     *
+     * @return 项目列表：{@code project_id / name / roots / created_at / updated_at / recency_at}
+     */
+    public JsonObject projects() {
+        if (!config.exposeUserSessions) {
+            return error("没有开启用户会话访问：用 -Dcodex_expose_user_sessions=true 后重启才能列项目");
+        }
+        try {
+            ensureStarted();
+            JsonObject params = new JsonObject();
+            params.addProperty("limit", 100);
+            params.addProperty("sortKey", "recencyAt");
+            params.addProperty("sortDirection", "desc");
+            JsonObject result = process.request("project/list", params,
+                    Math.max(config.requestTimeoutMs, 20000L));
+            JsonArray data = result.has("data") && result.get("data").isJsonArray()
+                    ? result.getAsJsonArray("data") : new JsonArray();
+            JsonArray items = new JsonArray();
+            for (JsonElement element : data) {
+                if (element == null || !element.isJsonObject()) {
+                    continue;
+                }
+                JsonObject project = element.getAsJsonObject();
+                JsonObject item = new JsonObject();
+                item.addProperty("project_id", JsonConfig.getString(project, "id"));
+                item.addProperty("name", JsonConfig.getString(project, "name"));
+                JsonArray roots = new JsonArray();
+                if (project.has("roots") && project.get("roots").isJsonArray()) {
+                    for (JsonElement root : project.getAsJsonArray("roots")) {
+                        if (root != null && root.isJsonObject()) {
+                            String path = JsonConfig.getString(root.getAsJsonObject(), "path");
+                            if (path != null) {
+                                roots.add(path);
+                            }
+                        }
+                    }
+                }
+                item.add("roots", roots);
+                item.addProperty("created_at", JsonConfig.getLong(project, "createdAt"));
+                item.addProperty("updated_at", JsonConfig.getLong(project, "updatedAt"));
+                JsonElement recency = project.get("recencyAt");
+                if (recency != null && !recency.isJsonNull()) {
+                    item.addProperty("recency_at", recency.getAsLong());
+                }
+                items.add(item);
+            }
+            JsonObject json = new JsonObject();
+            json.addProperty("ok", true);
+            json.addProperty("count", items.size());
+            json.add("projects", items);
+            json.addProperty("hint", "把 project_id 传给 codex_start 的 project_id（或用 -Dcodex_project_id）就能挂这个项目。");
+            return json;
+        } catch (Throwable t) {
+            return failure(t);
+        }
+    }
+
+    /**
+     * 接管用户在 Codex App/CLI 里已有的会话：加载线程、回放历史，并设为该归属键的默认会话。
+     * <p>
+     * 需要 {@code codex_expose_user_sessions=true}。接管只影响本服务的内存映射，
+     * 不会替用户在桌面端打开任何界面。
+     * </p>
+     *
+     * @param owner    归属键
+     * @param threadId 会话 id
+     * @return 线程摘要；失败返回 {@code {"ok":false,"error":...}}
+     */
+    public JsonObject attach(String owner, String threadId) {
+        if (!config.exposeUserSessions) {
+            return error("没有开启用户会话访问：用 -Dcodex_expose_user_sessions=true 后重启才能接管用户在 App/CLI 里的会话");
+        }
+        String id = threadId == null ? "" : threadId.trim();
+        if (id.isEmpty()) {
+            return error("缺少 thread_id（可用 codex_threads include_external=true 查）");
+        }
+        try {
+            ensureStarted();
+            CodexThreadState existing = threadOf(id);
+            if (existing != null) {
+                synchronized (this) {
+                    ownerDefault.put(owner, id);
+                }
+                saveState();
+                JsonObject json = summary(existing, true);
+                json.addProperty("ok", true);
+                json.addProperty("attached", true);
+                json.addProperty("already_known", true);
+                return json;
+            }
+            // 先读元信息：拿到真实 cwd / 标题 / 项目，避免用错目录 resume
+            JsonObject readParams = new JsonObject();
+            readParams.addProperty("threadId", id);
+            readParams.addProperty("includeTurns", false);
+            JsonObject read = process.request("thread/read", readParams, Math.max(config.requestTimeoutMs, 20000L));
+            JsonObject thread = read.has("thread") && read.get("thread").isJsonObject()
+                    ? read.getAsJsonObject("thread") : new JsonObject();
+            String cwd = JsonConfig.getString(thread, "cwd");
+            if (cwd == null || cwd.trim().isEmpty()) {
+                cwd = config.cwd.getAbsolutePath();
+            }
+            String previous;
+            synchronized (this) {
+                previous = ownerDefault.get(owner);
+            }
+            CodexThreadState state = new CodexThreadState(id, owner, cwd);
+            state.name = JsonConfig.getString(thread, "name") == null ? "" : JsonConfig.getString(thread, "name");
+            state.model = JsonConfig.getString(thread, "model");
+            String projectId = JsonConfig.getString(thread, "projectId");
+            state.projectId = projectId == null ? "" : projectId;
+            synchronized (this) {
+                threads.put(id, state);
+                ownerDefault.put(owner, id);
+            }
+            state.loaded = false;
+            state.historyLoaded = false;
+            try {
+                resumeThread(state);
+            } catch (Throwable t) {
+                // 接管失败要把映射还原，避免留下一个不可用的线程
+                synchronized (this) {
+                    threads.remove(id, state);
+                    if (previous == null) {
+                        ownerDefault.remove(owner);
+                    } else {
+                        ownerDefault.put(owner, previous);
+                    }
+                }
+                return failure(t);
+            }
+            saveState();
+            log("已接管用户会话 " + id + "（归属 " + owner + "，cwd " + cwd + "）");
+            JsonObject json = summary(state, true);
+            json.addProperty("ok", true);
+            json.addProperty("attached", true);
+            json.addProperty("default_switched", true);
+            json.addProperty("hint", "会话已接管：后续 codex_send / codex_latest 用这个 thread_id（现在是默认会话）；"
+                    + "如果用户在 App 里还在用它，投递会排队等写锁。");
+            return json;
+        } catch (Throwable t) {
+            return failure(t);
+        }
     }
 
     /**
@@ -398,9 +643,11 @@ public final class CodexService implements Closeable {
                 threads.put(id, state);
                 ownerDefault.put(owner, id);
             }
-            if (title != null && !title.trim().isEmpty()) {
-                nameThread(id, title.trim());
-            }
+            // 给会话一个可辨识的名字：用户在 Codex App/CLI 的会话列表里靠它认出「机器人开的会话」，
+            // 也能用 `codex resume <id>` 接着聊（会话本身默认落盘）。前缀可配置，默认「机器人 · 」。
+            nameThread(id, title == null || title.trim().isEmpty()
+                    ? config.threadNamePrefix + target.getName()
+                    : title.trim());
             state.addEvent("notice").addProperty("text",
                     "已创建 Codex 会话 " + id + "（工作目录 " + target.getPath() + "）");
             saveState();
@@ -453,6 +700,8 @@ public final class CodexService implements Closeable {
                     return busy;
                 }
             }
+            // 用户可能刚在 Codex App/CLI 里接着聊过：先检查上下文是否分叉，再投递（空闲时才会做）
+            boolean externalUpdate = detectExternalTurn(state);
             long before = state.getCursor();
             JsonObject params = new JsonObject();
             params.addProperty("threadId", state.threadId);
@@ -486,8 +735,7 @@ public final class CodexService implements Closeable {
             if (!config.effort.isEmpty()) {
                 params.addProperty("effort", config.effort);
             }
-            JsonObject result = process.request("turn/start", params,
-                    Math.max(config.requestTimeoutMs, 120000L));
+            JsonObject result = startTurnWithBusyWait(state, params);
             JsonObject turn = result.has("turn") && result.get("turn").isJsonObject()
                     ? result.getAsJsonObject("turn") : new JsonObject();
             String turnId = JsonConfig.getString(turn, "id");
@@ -498,7 +746,7 @@ public final class CodexService implements Closeable {
             state.beginTurn(turnId);
             logTurnStart(state, turnId);
             if (!turnId.isEmpty()) {
-                scheduleTurnTimeout(state, turnId);
+                armTurnTimeout(state, turnId);
             }
             JsonObject json = new JsonObject();
             json.addProperty("ok", true);
@@ -516,9 +764,25 @@ public final class CodexService implements Closeable {
                 awaitChange(state, before, wait * 1000L);
                 json.add("latest", latestOf(state, before, true, config.maxItems));
             }
+            if (externalUpdate) {
+                json.addProperty("external_update", true);
+                json.addProperty("external_update_hint", "该会话在你投递前被 Codex 客户端（App/CLI）更新过，"
+                        + "已尝试重新加载；如果上下文仍不一致，建议 codex_start 开新会话再继续。");
+            }
             return json;
         } catch (Throwable t) {
-            return failure(t);
+            JsonObject failed = failure(t);
+            String message = JsonConfig.getString(failed, "error");
+            if (isBusyError(message)) {
+                // 用户和机器人共用同一个会话时，写锁可能被对方的 Codex 客户端占着
+                failed.addProperty("busy", true);
+                failed.addProperty("waited_ms", config.busyWaitMs);
+                failed.addProperty("error", "该会话正被另一个 Codex 客户端使用（App/CLI 正在跑或持有写锁），"
+                        + "已排队等待 " + (config.busyWaitMs / 1000L) + " 秒仍未释放："
+                        + "等它结束，或用 codex_latest 看结果、换一个 thread、把 -Dcodex_busy_wait_ms 调大。原始错误："
+                        + message);
+            }
+            return failed;
         }
     }
 
@@ -815,9 +1079,16 @@ public final class CodexService implements Closeable {
             JsonObject params = new JsonObject();
             params.addProperty("threadId", state.threadId);
             params.addProperty("turnId", turnId);
-            process.request("turn/interrupt", params, config.requestTimeoutMs);
-            state.endTurn();
             state.addEvent("notice").addProperty("text", "已请求中断当前轮次。");
+            try {
+                process.request("turn/interrupt", params, config.requestTimeoutMs);
+            } finally {
+                // 不管中断请求成功、超时还是报错都要收尾：Codex 卡住时不会补 turn/completed，
+                // 等着这一轮的异步工具必须能拿到结束通知，否则 agent 永远收不到提醒。
+                String reason = "已被 codex_interrupt 中止，本轮没有返回最终结果";
+                state.lastError = reason;
+                settleRunningTurn(state, turnId, "interrupted", reason);
+            }
             JsonObject json = new JsonObject();
             json.addProperty("ok", true);
             json.addProperty("interrupted", true);
@@ -834,7 +1105,7 @@ public final class CodexService implements Closeable {
      * <p>
      * Codex 的事件是推过来的，工具不需要轮询：这里返回的 future 在
      * {@code turn/completed} 时完成，载荷见 {@link CodexThreadState#completionPayload()}。
-     * 超时只完成 future、不中断任务（单轮超时由 {@code scheduleTurnTimeout} 负责）。
+     * 超时只完成 future、不中断任务（单轮超时由 {@code onTurnTimeout} 负责）。
      * </p>
      *
      * @param threadId  线程 id
@@ -857,9 +1128,17 @@ public final class CodexService implements Closeable {
                 return future;
             }
             CompletableFuture<JsonObject> previous = turnWaiters.put(threadId, future);
-            if (previous != null && previous != future) {
-                // 同一线程只保留一个等待者：旧的直接按当前状态完成，避免悬挂
-                previous.complete(state.completionPayload());
+            if (previous != null && previous != future && !previous.isDone()) {
+                // 同一线程只保留一个等待者：旧的不能拿新一轮的载荷“顶替”完成，否则 AI 收到的
+                // 是内容错位的通知；这里用一条说明性失败载荷把它收掉。
+                JsonObject stale = new JsonObject();
+                stale.addProperty("ok", false);
+                stale.addProperty("thread_id", threadId);
+                stale.addProperty("turn_id", state.lastTurnId == null ? "" : state.lastTurnId);
+                stale.addProperty("status", "superseded");
+                stale.addProperty("error", "该线程的上一轮等待已被新的回合取代，收不到这一轮的结果了；"
+                        + "可用 codex_latest 读取线程输出。");
+                previous.complete(stale);
             }
         }
         long safeTimeout = Math.max(30000L, timeoutMs);
@@ -868,6 +1147,14 @@ public final class CodexService implements Closeable {
                 JsonObject payload = state.completionPayload();
                 payload.addProperty("status", "timeout");
                 payload.addProperty("still_running", state.running);
+                payload.addProperty("timed_out", true);
+                payload.addProperty("timeout_seconds", safeTimeout / 1000L);
+                if (!payload.has("error")) {
+                    // 没有权威错误时给一条兜底说明，避免通知里只有超时、看不出原因
+                    payload.addProperty("error",
+                            "等待本轮结束超时（" + (safeTimeout / 1000L) + " 秒）：Codex 没有返回最终结果，"
+                                    + "可能仍在执行或已失去响应。");
+                }
                 future.complete(payload);
             }
         }, safeTimeout, TimeUnit.MILLISECONDS);
@@ -915,8 +1202,12 @@ public final class CodexService implements Closeable {
                 }
                 JsonObject turn = params.has("turn") && params.get("turn").isJsonObject()
                         ? params.getAsJsonObject("turn") : new JsonObject();
-                state.beginTurn(JsonConfig.getString(turn, "id"));
-                logTurnStart(state, JsonConfig.getString(turn, "id"));
+                String turnId = JsonConfig.getString(turn, "id");
+                state.beginTurn(turnId);
+                logTurnStart(state, turnId);
+                // turn/start 请求自己超时（例如 120s）时 send 不会 arm 计时器；这里补上，
+                // 否则这一轮既没有超时保护，线程也会一直显示 busy。
+                armTurnTimeout(state, turnId == null || turnId.isEmpty() ? state.activeTurnId : turnId);
                 return;
             }
             case "item/started":
@@ -957,14 +1248,7 @@ public final class CodexService implements Closeable {
                     errorMessage = message == null ? error.toString() : message;
                     state.lastError = errorMessage;
                 }
-                logTurnEnd(state, turnId, status, errorMessage);
-                state.finishTurn(turnId, status, errorMessage);
-                JsonObject event = state.addEvent("turn");
-                event.addProperty("status", status == null ? "completed" : status);
-                if (!errorMessage.isEmpty()) {
-                    event.addProperty("error", errorMessage);
-                }
-                completeTurnWaiter(state);
+                settleTurn(state, turnId, status, errorMessage);
                 return;
             }
             case "error": {
@@ -974,7 +1258,10 @@ public final class CodexService implements Closeable {
                 JsonObject error = params.has("error") && params.get("error").isJsonObject()
                         ? params.getAsJsonObject("error") : new JsonObject();
                 String message = JsonConfig.getString(error, "message");
-                boolean retry = JsonConfig.getBool(params, "willRetry");
+                // 缺字段或解析失败时按「还会重试」处理：宁可等 Codex 自己收尾，也不要误判成终态
+                boolean terminal = params.has("willRetry") && !params.get("willRetry").isJsonNull()
+                        && !JsonConfig.getBool(params, "willRetry", true);
+                boolean retry = !terminal;
                 state.lastError = message == null ? "未知错误" : message;
                 JsonObject event = state.addEvent("error");
                 event.addProperty("message", state.lastError);
@@ -982,6 +1269,11 @@ public final class CodexService implements Closeable {
                 String details = JsonConfig.getString(error, "additionalDetails");
                 if (details != null) {
                     event.addProperty("detail", shorten(details, config.maxEventChars));
+                }
+                // 明确不再重试的终态错误：如果 Codex 随后没有把 turn/completed 送回来，
+                // 本轮就永远不会收尾、异步任务也永远等不到通知，这里用一个短宽限兜底收尾。
+                if (terminal) {
+                    scheduleTerminalErrorSettle(state, state.lastError);
                 }
                 return;
             }
@@ -1877,6 +2169,124 @@ public final class CodexService implements Closeable {
     private static final java.util.regex.Pattern MD_IMAGE = java.util.regex.Pattern.compile(
             "!\\[([^\\]]*)\\]\\(\\s*(?:<([^>]+)>|([^)\\s]+))");
 
+    // ==================== 与用户共用同一个 Codex ====================
+
+    /** 外部轮次检查失败日志的限流（Codex 版本不支持该接口时避免每轮刷屏）。 */
+    private final AtomicLong lastExternalCheckLog = new AtomicLong();
+    /** 会话被占用时重试 {@code turn/start} 的间隔。 */
+    private static final long BUSY_RETRY_INTERVAL_MS = 2000L;
+
+    /**
+     * 发送前检查「用户在 Codex App/CLI 里接着聊过」造成的上下文分叉。
+     * <p>
+     * 两边共用同一份 {@code ~/.codex} 持久化记录，但各自是独立的 app-server 进程：用户在外部新增的
+     * turn 不会自动出现在本进程的线程上下文里。这里先用一次只读的 {@code thread/turns/list(limit=1)}
+     * 比较最新 turn id；发现外部新轮次时尽力 {@code thread/resume} 重新加载（能否把外部轮次带进上下文
+     * 取决于 Codex 版本，不做保证），并记一条 notice 事件、在投递结果里带 {@code external_update}，
+     * 让 agent 知道上下文可能不一致、必要时换新会话。
+     * </p>
+     * <p>
+     * 只在线程空闲时做，不回放历史（避免和已有事件流重复/串味），失败只记日志。
+     * </p>
+     *
+     * @param state 线程状态
+     * @return true 表示检测到外部新轮次
+     */
+    private boolean detectExternalTurn(CodexThreadState state) {
+        if (state == null || state.running) {
+            return false;
+        }
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("threadId", state.threadId);
+            params.addProperty("limit", 1);
+            params.addProperty("sortDirection", "desc");
+            JsonObject result = process.request("thread/turns/list", params,
+                    Math.max(config.requestTimeoutMs, 20000L));
+            JsonArray data = result.has("data") && result.get("data").isJsonArray()
+                    ? result.getAsJsonArray("data") : new JsonArray();
+            if (data.size() == 0 || !data.get(0).isJsonObject()) {
+                return false;
+            }
+            String latest = JsonConfig.getString(data.get(0).getAsJsonObject(), "id");
+            if (latest == null || latest.isEmpty()) {
+                return false;
+            }
+            String turnStatus = JsonConfig.getString(data.get(0).getAsJsonObject(), "status");
+            if ("inProgress".equals(turnStatus) || "running".equals(turnStatus)) {
+                // 对方正在写：不要去 resume 打扰人家，等这一轮结束再说
+                return false;
+            }
+            String known = state.lastTurnId == null ? "" : state.lastTurnId;
+            if (latest.equals(known) || latest.equals(state.lastExternalTurnId)) {
+                return false;
+            }
+            state.lastExternalTurnId = latest;
+            // 尽力重新加载线程（不回放历史）：能否把外部轮次带进上下文取决于 Codex 版本
+            try {
+                state.loaded = false;
+                resumeThread(state);
+            } catch (Throwable t) {
+                log("重新加载被外部更新的线程失败：" + t.getMessage());
+            }
+            state.addEvent("notice").addProperty("text",
+                    "检测到该会话在 Codex 客户端里有新轮次，已尝试重新加载；若上下文仍不一致，请开新会话。");
+            log("检测到外部新轮次：" + state.threadId + "（latest=" + latest + "）");
+            return true;
+        } catch (Throwable t) {
+            long now = System.currentTimeMillis();
+            long last = lastExternalCheckLog.get();
+            if (now - last > 300000L && lastExternalCheckLog.compareAndSet(last, now)) {
+                log("检查外部轮次失败（不影响投递，日志已限流）：" + t.getMessage());
+            }
+            return false;
+        }
+    }
+
+    /**
+     * 投递一轮，并在会话写锁被别的 Codex 客户端占用时排队重试。
+     * <p>
+     * 写锁是 Codex 按 thread 粒度维护的（{@code ~/.codex/thread-writer-locks/<id>.lock}），
+     * 同一会话同一时刻只能有一个 writer。用户在 App/CLI 里刚跑完或正在跑时，我们的
+     * {@code turn/start} 会收到 busy 类错误；这里按固定间隔重试到 {@code codex_busy_wait_ms}，
+     * 把“撞锁失败”变成“等一下再投”，锁释放后自动继续。
+     * </p>
+     *
+     * @param state  线程状态（仅用于日志）
+     * @param params turn/start 参数
+     * @return 投递结果
+     * @throws IOException 非 busy 错误，或等待超时后仍然 busy
+     */
+    private JsonObject startTurnWithBusyWait(CodexThreadState state, JsonObject params) throws IOException {
+        long deadline = config.busyWaitMs <= 0 ? 0L : System.currentTimeMillis() + config.busyWaitMs;
+        while (true) {
+            try {
+                return process.request("turn/start", params, Math.max(config.requestTimeoutMs, 120000L));
+            } catch (IOException ex) {
+                if (!isBusyError(ex.getMessage()) || System.currentTimeMillis() >= deadline) {
+                    throw ex;
+                }
+                log("会话被其他 Codex 客户端占用，排队等待后重试：" + state.threadId);
+                try {
+                    Thread.sleep(BUSY_RETRY_INTERVAL_MS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw ex;
+                }
+            }
+        }
+    }
+
+    /** 是否是「会话被别的 Codex 客户端占用」类错误（busy / 写锁 / 正在执行）。 */
+    private static boolean isBusyError(String message) {        if (message == null || message.isEmpty()) {
+            return false;
+        }
+        String text = message.toLowerCase();
+        return text.contains("busy") || text.contains("in use") || text.contains("in progress")
+                || text.contains("locked") || text.contains("already running") || text.contains("writer")
+                || message.contains("正在执行") || message.contains("占用");
+    }
+
     /**
      * 记录一张 Codex 产出的图片。
      *
@@ -2418,7 +2828,13 @@ public final class CodexService implements Closeable {
         return "image/png";
     }
 
-    private void nameThread(String threadId, String name) {        try {
+    private void nameThread(String threadId, String name) {
+        CodexThreadState state = threadOf(threadId);
+        if (state != null && name != null) {
+            // 先记在本地：命名请求失败也不影响 codex_threads 里的可读性
+            state.name = name;
+        }
+        try {
             JsonObject params = new JsonObject();
             params.addProperty("threadId", threadId);
             params.addProperty("name", name);
@@ -2463,6 +2879,9 @@ public final class CodexService implements Closeable {
     private JsonObject summary(CodexThreadState state, boolean current) {
         JsonObject json = new JsonObject();
         json.addProperty("thread_id", state.threadId);
+        json.addProperty("name", state.name == null ? "" : state.name);
+        // 用户在 Codex App/CLI 里接着用同一个会话的入口（只给用户转述，不要贴内部路径）
+        json.addProperty("resume_hint", "codex resume " + state.threadId);
         json.addProperty("owner", state.owner);
         json.addProperty("cwd", state.cwd);
         json.addProperty("model", state.model == null ? "" : state.model);
@@ -2569,31 +2988,248 @@ public final class CodexService implements Closeable {
         for (CodexThreadState state : snapshot) {
             if (state.running) {
                 String turnId = state.activeTurnId;
-                state.finishTurn(turnId, "disconnected", reason == null ? "codex 进程已退出" : reason);
-                state.lastError = reason == null ? "codex 进程已退出" : reason;
-                state.addEvent("error").addProperty("message", state.lastError);
+                String message = reason == null ? "codex 进程已退出" : reason;
+                state.lastError = message;
+                state.addEvent("error").addProperty("message", message);
+                // 走统一收尾：唤醒等着这一轮结果的异步工具，否则 agent 永远收不到通知
+                settleTurn(state, turnId, "disconnected", message);
             }
             completeTurnWaiter(state);
         }
     }
 
-    private void scheduleTurnTimeout(CodexThreadState state, String turnId) {
-        scheduler.schedule(() -> {
-            if (!state.running || !turnId.equals(state.activeTurnId)) {
-                return;
-            }
-            state.addEvent("notice").addProperty("text",
-                    "单轮执行超过 " + config.turnTimeoutSeconds() + " 秒，已请求中断。");
+    // ==================== 轮次收尾 ====================
+
+    /**
+     * 一次单轮超时计时器。
+     * <p>
+     * 每个线程只保留一个：同一轮重复武装会直接跳过，换轮则重置倒计时。
+     * </p>
+     */
+    private static final class TurnTimer {
+        final String turnId;
+        final ScheduledFuture<?> future;
+
+        TurnTimer(String turnId, ScheduledFuture<?> future) {
+            this.turnId = turnId == null ? "" : turnId;
+            this.future = future;
+        }
+    }
+
+    /**
+     * 武装单轮超时计时器（幂等）。
+     *
+     * @param state  线程状态
+     * @param turnId 轮次 id；空串表示不武装
+     */
+    private void armTurnTimeout(CodexThreadState state, String turnId) {
+        if (state == null || turnId == null || turnId.isEmpty() || closed) {
+            return;
+        }
+        TurnTimer current = turnTimers.get(state.threadId);
+        if (current != null && turnId.equals(current.turnId) && !current.future.isDone()) {
+            return;
+        }
+        cancelTurnTimer(state.threadId, null);
+        try {
+            TurnTimer timer = new TurnTimer(turnId,
+                    scheduler.schedule(() -> onTurnTimeout(state, turnId), config.turnTimeoutMs,
+                            TimeUnit.MILLISECONDS));
+            turnTimers.put(state.threadId, timer);
+        } catch (Throwable t) {
+            log("布置单轮超时失败：" + t.getMessage());
+        }
+    }
+
+    /**
+     * 取消单轮超时计时器。
+     *
+     * @param threadId 线程 id
+     * @param turnId   轮次 id；为 null 或空串表示无条件取消
+     */
+    private void cancelTurnTimer(String threadId, String turnId) {
+        if (threadId == null) {
+            return;
+        }
+        TurnTimer current = turnTimers.get(threadId);
+        if (current == null) {
+            return;
+        }
+        if (turnId != null && !turnId.isEmpty() && !turnId.equals(current.turnId)) {
+            return;
+        }
+        turnTimers.remove(threadId, current);
+        current.future.cancel(false);
+    }
+
+    /**
+     * 单轮超时：请求中断并**直接收尾**。
+     * <p>
+     * 旧实现只清 {@code running}，Codex 卡住时不会补 {@code turn/completed}，
+     * 等待这一轮的异步工具就永远收不到通知；这里统一走 {@link #settleRunningTurn}，
+     * 让 agent 立刻拿到一条 {@code status=timeout} 的结束通知。
+     * </p>
+     *
+     * @param state  线程状态
+     * @param turnId 轮次 id
+     */
+    private void onTurnTimeout(CodexThreadState state, String turnId) {
+        if (!state.running || !turnId.equals(state.activeTurnId)) {
+            return;
+        }
+        state.addEvent("notice").addProperty("text",
+                "单轮执行超过 " + config.turnTimeoutSeconds() + " 秒，已请求中断。");
+        // 先收尾再请求中断：中断请求在 Codex 卡住时会一直等到自己的超时，
+        // 不能把「通知 agent」拖在原地。
+        String reason = "单轮执行超过 " + config.turnTimeoutSeconds() + " 秒，已中断（Codex 可能卡住或失去响应）";
+        state.lastError = reason;
+        settleRunningTurn(state, turnId, "timeout", reason);
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("threadId", state.threadId);
+            params.addProperty("turnId", turnId);
+            process.request("turn/interrupt", params, 30000L);
+        } catch (Throwable t) {
+            log("超时中断失败：" + t.getMessage());
+        }
+    }
+
+    /**
+     * 终态错误（{@code willRetry=false}）的兜底收尾。
+     * <p>
+     * 等几秒宽限让权威的 {@code turn/completed} 先到：到了就什么都不做；
+     * 没到（Codex 只报错不结束轮次）才按 {@code failed} 收尾并通知等待者。
+     * </p>
+     *
+     * @param state   线程状态
+     * @param message 错误信息
+     */
+    private void scheduleTerminalErrorSettle(final CodexThreadState state, final String message) {
+        if (state == null || closed) {
+            return;
+        }
+        try {
+            scheduler.schedule(() -> {
+                if (settleRunningTurn(state, state.activeTurnId, "failed", message)) {
+                    log("终态错误后 Codex 没有收尾，已按失败结束本轮：" + shorten(message, 120));
+                }
+            }, 3000L, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            // 服务已关闭：无法再补通知
+        }
+    }
+
+    /**
+     * 异常收尾：只有该轮仍在跑（且轮次 id 对得上）时才结束，避免与权威 {@code turn/completed} 重复。
+     * <p>
+     * 判定由 {@link CodexThreadState#endTurnIfActive} 原子完成，随后才做日志/事件/作废待办/通知；
+     * 都是先释放线程状态锁再执行，不会和 registerPending 形成锁序环。
+     * </p>
+     *
+     * @param state          线程状态
+     * @param expectedTurnId 期望的轮次 id；空串表示用当前活动轮次
+     * @param status         结束状态
+     * @param error          失败原因
+     * @return true 表示本次确实结束了这一轮
+     */
+    private boolean settleRunningTurn(CodexThreadState state, String expectedTurnId, String status,
+            String error) {
+        if (state == null || !state.endTurnIfActive(expectedTurnId, status, error)) {
+            return false;
+        }
+        // endTurnIfActive 已经把权威的轮次 id 记进 lastTurnId
+        afterTurnSettled(state, state.lastTurnId, status, error);
+        return true;
+    }
+
+    /**
+     * 无条件结束一轮（{@code turn/completed} 等权威出口用）。
+     *
+     * @param state  线程状态
+     * @param turnId 轮次 id，可为空
+     * @param status 结束状态：completed / failed / interrupted / timeout / disconnected
+     * @param error  失败原因，可为空
+     */
+    private void settleTurn(CodexThreadState state, String turnId, String status, String error) {
+        if (state == null) {
+            return;
+        }
+        String effectiveStatus = status == null || status.isEmpty() ? "completed" : status;
+        String effectiveTurn = turnId == null ? "" : turnId;
+        state.finishTurn(effectiveTurn, effectiveStatus, error);
+        afterTurnSettled(state, effectiveTurn, effectiveStatus, error);
+    }
+
+    /**
+     * 一轮结束后的共同收尾：取消超时计时器、作废遗留交互、记日志与 {@code turn} 事件、唤醒等待者。
+     * <p>
+     * 所有出口（正常 {@code turn/completed}、单轮超时、手动中断、进程退出、终态错误）最终都落到这里，
+     * 保证「一轮结束」只会产生一条通知：{@code completeTurnWaiter} 用 remove 语义完成 future，
+     * 之后迟到的 {@code turn/completed} 只补记事件，不会再发第二次通知。
+     * </p>
+     *
+     * @param state  线程状态
+     * @param turnId 轮次 id，可为空
+     * @param status 结束状态
+     * @param error  失败原因，可为空
+     */
+    private void afterTurnSettled(CodexThreadState state, String turnId, String status, String error) {
+        String effectiveStatus = status == null || status.isEmpty() ? "completed" : status;
+        String effectiveTurn = turnId == null ? "" : turnId;
+        cancelTurnTimer(state.threadId, effectiveTurn);
+        if (error != null && !error.isEmpty()) {
+            state.lastError = error;
+        }
+        if (!"completed".equals(effectiveStatus)) {
+            // 异常结束：这一轮的审批/提问不可能再被回答了，先作废，避免通知里挂着假待办
+            dropTurnPendings(state, effectiveTurn, effectiveStatus);
+        }
+        logTurnEnd(state, effectiveTurn, effectiveStatus, error);
+        JsonObject event = state.addEvent("turn");
+        event.addProperty("status", effectiveStatus);
+        if (error != null && !error.isEmpty()) {
+            event.addProperty("error", error);
+        }
+        completeTurnWaiter(state);
+    }
+
+    /**
+     * 作废某一轮遗留的审批/提问。
+     *
+     * @param state  线程状态
+     * @param turnId 轮次 id，可为空（表示全部）
+     * @param note   作废原因，写进事件/审批结果
+     */
+    private void dropTurnPendings(CodexThreadState state, String turnId, String note) {
+        List<CodexThreadState.Pending> leftovers = state.pendingsOf(turnId);
+        for (CodexThreadState.Pending pending : leftovers) {
             try {
-                JsonObject params = new JsonObject();
-                params.addProperty("threadId", state.threadId);
-                params.addProperty("turnId", turnId);
-                process.request("turn/interrupt", params, 30000L);
+                if ("question".equals(pending.kind)) {
+                    JsonObject empty = new JsonObject();
+                    empty.add("answers", new JsonObject());
+                    process.respond(pending.rpcId, empty);
+                    finishPending(state, pending, "aborted", note);
+                } else if ("approval".equals(pending.kind)) {
+                    // 按 cancel（拒绝并中断）：与这一轮已经结束的语义一致
+                    respondApproval(state, pending, "cancel", note);
+                } else {
+                    // review 预审：已经进入答复流程的不再动，还挂着的直接作废、Codex 侧按拒绝处理
+                    boolean waiting;
+                    synchronized (pending) {
+                        waiting = !pending.answered;
+                    }
+                    if (!waiting) {
+                        continue;
+                    }
+                    dropReviewPending(state, pending, "aborted:" + note);
+                    JsonObject result = new JsonObject();
+                    result.addProperty("decision", "decline");
+                    process.respond(pending.rpcId, result);
+                }
             } catch (Throwable t) {
-                log("超时中断失败：" + t.getMessage());
+                log("作废待处理交互失败：" + pending.taskId + "：" + t.getMessage());
             }
-            state.endTurn();
-        }, config.turnTimeoutMs, TimeUnit.MILLISECONDS);
+        }
     }
 
     private void awaitChange(CodexThreadState state, long before, long timeoutMs) {
@@ -2651,6 +3287,8 @@ public final class CodexService implements Closeable {
                     CodexThreadState state = new CodexThreadState(entry.getKey(),
                             JsonConfig.getString(item, "owner"), JsonConfig.getString(item, "cwd"));
                     state.model = JsonConfig.getString(item, "model");
+                    state.name = JsonConfig.getString(item, "name") == null
+                            ? "" : JsonConfig.getString(item, "name");
                     state.loaded = false;
                     threads.put(entry.getKey(), state);
                 }
@@ -2681,6 +3319,7 @@ public final class CodexService implements Closeable {
                 item.addProperty("owner", state.owner);
                 item.addProperty("cwd", state.cwd);
                 item.addProperty("model", state.model == null ? "" : state.model);
+                item.addProperty("name", state.name == null ? "" : state.name);
                 item.addProperty("created_at", state.createdAt);
                 threadObjects.add(state.threadId, item);
             }

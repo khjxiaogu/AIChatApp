@@ -71,7 +71,7 @@ MCP 服务端未启用（`save/mcp.json` 中 `enabled=false`）时，令牌存�
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `model` | string | 否 | 默认 `gptsovits`（本地）。可传已注册后端的模型 ID：`gptsovits`（本地）、`mimo`、`volcano`（豆包）；本地别名 `local` / `aiwuxia` / `aiwuxia-local` 与 OpenAI 官方模型名 `tts-1`、`tts-1-hd`、`gpt-4o-mini-tts` 同样指向本地。其它值返回 `400 model_not_found` |
+| `model` | string | 否 | 默认 `gptsovits`（本地）。可传已注册后端的模型 ID：`gptsovits`（本地）、`gptsovits-flash`（本地音频、DeepSeek Flash 标注）、`mimo`、`volcano`（豆包）；本地别名 `local` / `aiwuxia` / `aiwuxia-local` 与 OpenAI 官方模型名 `tts-1`、`tts-1-hd`、`gpt-4o-mini-tts` 同样指向本地。其它值返回 `400 model_not_found` |
 | `input` | string | **是** | 要朗读的文本，不能为空；默认上限 4096 字符（`-DttsMaxInputLength` 可调） |
 | `voice` | string | **是** | **必须是所选模型配置里的角色名**，见 `GET /v1/audio/voices` 与 `GET /v1/audio/voices/{人名}/models`；否则返回 `400 voice_not_found` |
 | `response_format` | string | 否 | `mp3` / `wav`（也接受 `mpeg`、`wave` 等别名）。**不传时按 mp3 声明**；服务端不做转码，该字段只决定响应头里的 `Content-Type` / `X-TTS-Format` |
@@ -85,7 +85,7 @@ MCP 服务端未启用（`save/mcp.json` 中 `enabled=false`）时，令牌存�
 - `Content-Type`：`audio/mpeg` 或 `audio/wav`。本地模型立即返回时按实际格式声明；进入流式路径后按
   `response_format` 声明（未传时默认 `mp3`）
 - `X-TTS-Format`：与 `Content-Type` 对应的格式名
-- `X-TTS-Model`：实际使用的模型 ID（`gptsovits` / `mimo` / `volcano`）
+- `X-TTS-Model`：实际使用的模型 ID（`gptsovits` / `gptsovits-flash` / `mimo` / `volcano`）
 - `Cache-Control: no-store`
 - 流式路径的响应体为分块（chunked）音频，没有 `Content-Length`
 

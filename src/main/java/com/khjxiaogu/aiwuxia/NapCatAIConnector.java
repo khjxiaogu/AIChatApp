@@ -1188,6 +1188,9 @@ public class NapCatAIConnector implements GroupChatHost {
 	}
 	public void registerSkills(AIGroupSession state,File dataFolder,JsonObject config) throws IOException {
 		ToolSettings toolSettings = ToolSettings.parse(config);
+		// 个人 agent 模式：取消权限管理——不挂工具审核，任何人（含自动创建的私聊会话）权限一致；
+		// 需要「管理员」身份的地方（如 Codex 审批）由 baseConfig 指定为当前会话人本人。
+		boolean personalMode = JsonConfig.getBool(config, "personal");
 		state.getToolCallManager().setMaxPendingAsyncTasks(MAX_PENDING_ASYNC_TASKS);
 		Map<String, LoraConfigurations> lora = new LinkedHashMap<>();
 		File lfn=ConfigPaths.sdxlLoras(dataFolder);
@@ -1280,36 +1283,47 @@ public class NapCatAIConnector implements GroupChatHost {
 		}
 
 		if (toolSettings.isEnabled("sdxl")) {
-			// 通过本地模型通道调用：具体请求由 LocalModelConnectionService 的 sdxl 客户端执行
-			SDXLMcp sdxl = SDXLMcp.createRemoteLocalModel(tos, lora, false);
-			state.registerTools(sdxl);
-			recordTools(toolNamesBySkill, "sdxl", sdxl.getTools());
-			if (charas != null) {
-				ToolData searchCharacter = SDXLMcp.createSearchCharacter(charas);
-				state.registerTool(searchCharacter);
-				recordTool(toolNamesBySkill, "sdxl", searchCharacter);
-			}
+			registerSkillSafely("sdxl", () -> {
+				// 通过本地模型通道调用：具体请求由 LocalModelConnectionService 的 sdxl 客户端执行
+				SDXLMcp sdxl = SDXLMcp.createRemoteLocalModel(tos, lora, false);
+				state.registerTools(sdxl);
+				recordTools(toolNamesBySkill, "sdxl", sdxl.getTools());
+				if (charas != null) {
+					ToolData searchCharacter = SDXLMcp.createSearchCharacter(charas);
+					state.registerTool(searchCharacter);
+					recordTool(toolNamesBySkill, "sdxl", searchCharacter);
+				}
+			});
 		}
 		if (toolSettings.isEnabled("sdxl-nsfw")) {
-			SDXLMcp sdxl = SDXLMcp.createRemoteLocalModel(tos, lora, true);
-			state.registerTools(sdxl);
-			recordTools(toolNamesBySkill, "sdxl-nsfw", sdxl.getTools());
-			if (charas != null) {
-				ToolData searchCharacter = SDXLMcp.createSearchCharacter(charas);
-				state.registerTool(searchCharacter);
-				recordTool(toolNamesBySkill, "sdxl-nsfw", searchCharacter);
-			}
+			registerSkillSafely("sdxl-nsfw", () -> {
+				SDXLMcp sdxl = SDXLMcp.createRemoteLocalModel(tos, lora, true);
+				state.registerTools(sdxl);
+				recordTools(toolNamesBySkill, "sdxl-nsfw", sdxl.getTools());
+				if (charas != null) {
+					ToolData searchCharacter = SDXLMcp.createSearchCharacter(charas);
+					state.registerTool(searchCharacter);
+					recordTool(toolNamesBySkill, "sdxl-nsfw", searchCharacter);
+				}
+			});
 		}
 
-		if (toolSettings.isEnabled("sdxl-agent")) {
-			ToolData agent = SDXLAgentMcp.createImage(ConfigPaths.sdxlAgent(dataFolder), tos, lora, charas, false);
-			state.registerTool(agent);
-			recordTool(toolNamesBySkill, "sdxl-agent", agent);
+		// 子 agent 的提示词目录没配置时直接跳过，避免每个会话都抛一次 FileNotFoundException
+		File sdxlAgentDir = ConfigPaths.sdxlAgent(dataFolder);
+		boolean sdxlAgentReady = new File(sdxlAgentDir, "role.txt").isFile();
+		if (toolSettings.isEnabled("sdxl-agent") && sdxlAgentReady) {
+			registerSkillSafely("sdxl-agent", () -> {
+				ToolData agent = SDXLAgentMcp.createImage(sdxlAgentDir, tos, lora, charas, false);
+				state.registerTool(agent);
+				recordTool(toolNamesBySkill, "sdxl-agent", agent);
+			});
 		}
-		if (toolSettings.isEnabled("sdxl-agent-nsfw")) {
-			ToolData agent = SDXLAgentMcp.createImage(ConfigPaths.sdxlAgent(dataFolder), tos, lora, charas, true);
-			state.registerTool(agent);
-			recordTool(toolNamesBySkill, "sdxl-agent-nsfw", agent);
+		if (toolSettings.isEnabled("sdxl-agent-nsfw") && sdxlAgentReady) {
+			registerSkillSafely("sdxl-agent-nsfw", () -> {
+				ToolData agent = SDXLAgentMcp.createImage(sdxlAgentDir, tos, lora, charas, true);
+				state.registerTool(agent);
+				recordTool(toolNamesBySkill, "sdxl-agent-nsfw", agent);
+			});
 		}
 		CrontabMcp.setPath(ConfigPaths.crontab(dataFolder));
 		if (toolSettings.isEnabled("cron")) {
@@ -1318,50 +1332,64 @@ public class NapCatAIConnector implements GroupChatHost {
 			recordTools(toolNamesBySkill, "cron", cron.getTools());
 		}
 		if (toolSettings.isEnabled("music")) {
-			MusicMcp music = new MusicMcp(new File(dataFolder, "music"),
-					JsonConfig.getString(config, "voice", ""),
-					state.getRoleName(Role.ASSISTANT), tos, ConfigPaths.svsVoices(dataFolder));
-			state.registerTools(music);
-			recordTools(toolNamesBySkill, "music", music.getTools());
+			registerSkillSafely("music", () -> {
+				MusicMcp music = new MusicMcp(new File(dataFolder, "music"),
+						JsonConfig.getString(config, "voice", ""),
+						state.getRoleName(Role.ASSISTANT), tos, ConfigPaths.svsVoices(dataFolder));
+				state.registerTools(music);
+				recordTools(toolNamesBySkill, "music", music.getTools());
+			});
 		}
 		if (toolSettings.isEnabled("svs")) {
-			// SVS 独立于音乐平台：输入音频链接，voice 传角色名，由配置文件映射到音频 ID；
-			// 生成统一走本地模型通道（LocalModel → SvsLocalModelHandler → localemp.py）。
-			SvsMcp svs = new SvsMcp(tos, ConfigPaths.svsVoices(dataFolder));
-			state.registerTools(svs);
-			recordTools(toolNamesBySkill, "svs", svs.getTools());
+			registerSkillSafely("svs", () -> {
+				// SVS 独立于音乐平台：输入音频链接，voice 传角色名，由配置文件映射到音频 ID；
+				// 生成统一走本地模型通道（LocalModel → SvsLocalModelHandler → localemp.py）。
+				SvsMcp svs = new SvsMcp(tos, ConfigPaths.svsVoices(dataFolder));
+				state.registerTools(svs);
+				recordTools(toolNamesBySkill, "svs", svs.getTools());
+			});
 		}
 		if (toolSettings.isEnabled("qwen")) {
-			// Qwen-Image 2.1 通过本地模型通道生成，聊天进程不需要访问 ComfyUI
-			QwenLocalModelMcp qwen = new QwenLocalModelMcp(tos);
-			state.registerTools(qwen);
-			recordTools(toolNamesBySkill, "qwen", qwen.getTools());
+			registerSkillSafely("qwen", () -> {
+				// Qwen-Image 2.1 通过本地模型通道生成，聊天进程不需要访问 ComfyUI
+				QwenLocalModelMcp qwen = new QwenLocalModelMcp(tos);
+				state.registerTools(qwen);
+				recordTools(toolNamesBySkill, "qwen", qwen.getTools());
+			});
 		}
 		if (toolSettings.isEnabled("h3video")) {
-			// MiniMax H3 视频同样走本地模型通道（model_type=h3），与 Qwen 共用 ComfyUI；
-			// 聊天进程不加锁：显存与排队由本地模型连接服务负责
-			H3VideoMcp h3 = new H3VideoMcp(tos);
-			state.registerTools(h3);
-			recordTools(toolNamesBySkill, "h3video", h3.getTools());
+			registerSkillSafely("h3video", () -> {
+				// MiniMax H3 视频同样走本地模型通道（model_type=h3），与 Qwen 共用 ComfyUI；
+				// 聊天进程不加锁：显存与排队由本地模型连接服务负责
+				H3VideoMcp h3 = new H3VideoMcp(tos);
+				state.registerTools(h3);
+				recordTools(toolNamesBySkill, "h3video", h3.getTools());
+			});
 		}
 		if (toolSettings.isEnabled("h3video-agent")) {
-			// 视频导演子 agent：扩写提示词、选比例/时长后调用内层 h3_gen_video
-			ToolData agent = H3VideoAgentMcp.createVideo(ConfigPaths.h3Agent(dataFolder), tos, charas);
-			state.registerTool(agent);
-			recordTool(toolNamesBySkill, "h3video-agent", agent);
+			registerSkillSafely("h3video-agent", () -> {
+				// 视频导演子 agent：扩写提示词、选比例/时长后调用内层 h3_gen_video
+				ToolData agent = H3VideoAgentMcp.createVideo(ConfigPaths.h3Agent(dataFolder), tos, charas);
+				state.registerTool(agent);
+				recordTool(toolNamesBySkill, "h3video-agent", agent);
+			});
 		}
-		if (toolSettings.isEnabled("seedimage")&&imgKey!=null) {
-			ToolData image = SeedreamMcp.createImage(imgKey, refimage, tos);
-			state.registerTool(image);
-			recordTool(toolNamesBySkill, "seedimage", image);
+		if (toolSettings.isEnabled("seedimage") && imgKey != null) {
+			registerSkillSafely("seedimage", () -> {
+				ToolData image = SeedreamMcp.createImage(imgKey, refimage, tos);
+				state.registerTool(image);
+				recordTool(toolNamesBySkill, "seedimage", image);
+			});
 		}
-		if (toolSettings.isEnabled("seedvideo")&&imgKey!=null) {
-			// 即梦视频脚本提示词由 config/jimeng-video.txt 提供，缺失时工具内部退回内置提示词
-			File videoPrompt = ConfigPaths.jimengVideo(dataFolder);
-			ToolData video = SeedreamMcp.createVideo(imgKey, refimage, tos,
-					videoPrompt.exists() ? FileUtil.readString(videoPrompt) : "");
-			state.registerTool(video);
-			recordTool(toolNamesBySkill, "seedvideo", video);
+		if (toolSettings.isEnabled("seedvideo") && imgKey != null) {
+			registerSkillSafely("seedvideo", () -> {
+				// 即梦视频脚本提示词由 config/jimeng-video.txt 提供，缺失时工具内部退回内置提示词
+				File videoPrompt = ConfigPaths.jimengVideo(dataFolder);
+				ToolData video = SeedreamMcp.createVideo(imgKey, refimage, tos,
+						videoPrompt.exists() ? FileUtil.readString(videoPrompt) : "");
+				state.registerTool(video);
+				recordTool(toolNamesBySkill, "seedvideo", video);
+			});
 		}
 		AgentPingMcp ping = new AgentPingMcp(state.getRoleName(Role.ASSISTANT), state);
 		state.registerTools(ping);
@@ -1515,13 +1543,15 @@ public class NapCatAIConnector implements GroupChatHost {
 			File root = knowledgeRoot(state);
 			File personal = personalKnowledgeRoot(state);
 			if (root != null) {
-				ToolProvider knowledge = personal == null
-						? KnowledgeBaseMcp.forProject(root)
-						: KnowledgeBaseMcp.forPrivate(root, personal);
-				state.registerTools(knowledge);
-				recordTools(toolNamesBySkill, "knowledge", knowledge.getTools());
-				System.out.println("[QQ] 知识库已接入：" + state.getRoleName(Role.ASSISTANT)
-						+ "，目录 " + root.getPath());
+				registerSkillSafely("knowledge", () -> {
+					ToolProvider knowledge = personal == null
+							? KnowledgeBaseMcp.forProject(root)
+							: KnowledgeBaseMcp.forPrivate(root, personal);
+					state.registerTools(knowledge);
+					recordTools(toolNamesBySkill, "knowledge", knowledge.getTools());
+					System.out.println("[QQ] 知识库已接入：" + state.getRoleName(Role.ASSISTANT)
+							+ "，目录 " + root.getPath());
+				});
 			}
 		}
 		if (toolSettings.isEnabled("doclib")) {
@@ -1599,7 +1629,12 @@ public class NapCatAIConnector implements GroupChatHost {
 				needApproval.add(configured);
 			}
 		}
-		if (needApproval.isEmpty()) {
+		if (personalMode) {
+			// 个人模式：取消权限管理，审核名单一律忽略（工具直接放行）
+			if (!needApproval.isEmpty() || !toolSettings.getApproval().isEmpty()) {
+				System.out.println("[个人模式] 已忽略工具审核配置：" + toolSettings.getApproval());
+			}
+		} else if (needApproval.isEmpty()) {
 			if (!toolSettings.getApproval().isEmpty()) {
 				System.out.println("[聊天] 工具审核配置未匹配到已注册工具：" + toolSettings.getApproval());
 			}
@@ -1718,12 +1753,15 @@ public class NapCatAIConnector implements GroupChatHost {
 		}
 	}
 
-	/** 按 {@code qq:botId:groupId} 找会话。 */
+	/** 按 {@code qq:botId:groupId} 找会话；人格会话不参与审批路由。 */
 	private AIGroupSession findByOwner(String owner) {
 		if (owner == null || owner.isEmpty()) {
 			return null;
 		}
 		for (AIGroupSession state : states) {
+			if (state.isPersonaSession()) {
+				continue;
+			}
 			if (owner.equals("qq:" + state.botId + ":" + state.groupId)) {
 				return state;
 			}
@@ -1733,6 +1771,18 @@ public class NapCatAIConnector implements GroupChatHost {
 
 	/** 多 agent 扩展点：某个 agent 的一轮 AI 处理结束（无论成功失败）。 */
 	protected void onAiTurnFinished(AIGroupSession state) {
+	}
+
+	/**
+	 * 把会话标记为显式发送模式：正文不自动发出，必须调用发送工具。
+	 * <p>多 agent 架构在运行期创建人格会话后需要显式登记，否则本轮结束会把助手正文自动发出去。</p>
+	 *
+	 * @param state 会话
+	 */
+	protected void markExplicitSession(AIGroupSession state) {
+		if (state != null) {
+			explicitSessions.add(state);
+		}
 	}
 
 	/** 多 agent 扩展点：某个 agent 成功向指定群发送一条消息。 */
@@ -1802,6 +1852,37 @@ public class NapCatAIConnector implements GroupChatHost {
 	/** 对象存储（多 agent 子类保存媒体用）。 */
 	protected ObjectStorageProvider getStorage() {
 		return tos;
+	}
+
+	/** 可以抛受检异常的注册动作（技能构造普遍会抛 IOException）。 */
+	@FunctionalInterface
+	private interface SkillAction {
+		/**
+		 * 执行注册。
+		 *
+		 * @throws Throwable 任意失败
+		 */
+		void run() throws Throwable;
+	}
+
+	/**
+	 * 注册一个技能，失败只记日志、不影响其它技能。
+	 * <p>
+	 * 个人模式默认开启全部技能（{@code tools: ["*"]}），其中有些技能依赖外部配置文件
+	 * （例如 {@code sdxl-agent} 要读 {@code config/sdxl/agent/role.txt}）。缺配置时构造会抛异常，
+	 * 以前会中断整个 {@link #registerSkills}，导致后面的 codex、聊天发送工具（send_private 等）
+	 * 全部注册不上——表现就是"机器人不说话了"。这里把每个技能隔离。
+	 * </p>
+	 *
+	 * @param skill  技能名（用于日志）
+	 * @param action 注册动作
+	 */
+	private void registerSkillSafely(String skill, SkillAction action) {
+		try {
+			action.run();
+		} catch (Throwable t) {
+			System.out.println("[聊天] 技能 " + skill + " 注册失败（已跳过，不影响其它工具）：" + t);
+		}
 	}
 
 	/** 记录技能注册出来的一个工具。 */

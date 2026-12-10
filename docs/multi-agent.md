@@ -8,10 +8,12 @@
 
 | 输入 | 处理 |
 |---|---|
-| 配置里的公开群消息 | 追加到**所有 agent** 的缓冲区；触发该群的公屏 agent（`send_group` 回复） |
-| 配置里的私聊用户消息 | 只追加并触发该用户的私人 agent（`send_private` 回复） |
-| 未被配置接管的私聊 | 按 `send_private` / `handover_private` 留下的路由或 `privateWhitelist` 兜底触发（10 秒防抖） |
+| 配置里的公开群消息 | 追加到**所有 agent** 的缓冲区；有 `persona` 的会话先交给对应人格，由人格决定是否/如何用 `send_group` 回复 |
+| 配置里的私聊用户消息 | 有 `persona` 时先交给该用户的人格；人格用 `send_private` 回复，或调用 `message_agent` 交给原 agent |
+| 未被配置接管的私聊 | 按 `send_private` / `handover_private` 留下的路由或 `privateWhitelist` 兜底触发（10 秒防抖）；有人格时同样投给人格 |
 | 未配置的群消息 | 交回 `NapCatAIConnector` 的公屏逻辑（不会进入多 agent 路由） |
+
+> 没有配置 `persona` 的会话保持原来的直收直发：用户消息直接给 agent，agent 的 `send_*` 直接发给用户。
 
 > 私聊接管（路由表、白名单、防抖、`send_private` / `handover_private` 工具）只在本架构里存在；
 > `NapCatAIConnector` 本身只做公屏，私聊消息只用于审批与询问答复。
@@ -93,7 +95,9 @@
 | `promptDir` | 提示词目录，相对 `save/config/`，默认 `multi-prompts` |
 | `defaultTools` | 默认工具，每个会话都会带上；工具最终列表 = `defaultTools + extraTools` |
 | `defaultCodex` | 默认 Codex 配置；会话的 `codex` 覆盖同名字段 |
-| `autoCreatePrivate` | 收到未配置用户的私聊时是否自动创建私人会话；默认 `false`，未配置用户不会创建会话 |
+| `autoCreatePrivate` | 收到未配置用户的私聊时是否自动创建私人会话；默认 `false`，未配置用户不会创建会话；`personal=true` 时强制为 `true` |
+| `personal` | **个人 agent 模式**：任何私聊都按同一套配置自动建会话，取消权限管理（无管理员/白名单/工具审核），工具默认全开，见下方“个人 agent 模式” |
+| `persona` | 人格层默认配置（`app` / `name` / `save` / `model` / `extraPrompt`）；不写则默认不插人格，见下方“人格层（persona）” |
 | `publicSessions` | 公屏会话数组，每项像 `agents.json` 的一项，可单独配置 `groupId`、`enabled`、`adminId`、`extraTools`、`codex`、`name`/`save`、`promptFile` |
 | `privateSessions` | 私聊会话数组，每项可单独配置 `userId`、`enabled`、`adminId`、`extraTools`、`codex`、`name`/`save`、`promptFile`；`adminId` 默认就是该用户 |
 | `napcatUrl` / `napcatToken` | NapCat WebSocket 地址/token；为空时用 `-Dnapcat_url` / `-Dnapcat_token` |
@@ -115,6 +119,109 @@
 | `ticket` | 工单库配置：`libraryId`（默认 `tickets`）/ `wakeOnNotify`（默认 `false`）；每个带 `ticket` 工具的会话都会注册工单变更监听 |
 | `name` / `save` | 会话名和存档名；不写自动生成 |
 | `promptFile` | 提示词文件，相对 `promptDir`；不写则用默认文件 |
+| `persona` | 该会话的人格配置：`false` 关闭；对象则在全局 `persona` 基础上按键覆盖（`app`/`name`/`save`/`model`/`extraPrompt`） |
+
+## 人格层（persona）
+
+在“现有 agent”与“用户”之间插入一层人格 agent：用户只和人格说话，人格需要做事时再交给幕后 agent。
+只对配置了 `persona` 的会话生效；没配的会话保持原行为。
+
+```json
+{
+  "enabled": true,
+  "botId": "123456",
+  "app": "frostedheartirc",
+  "persona": {
+    "app": "multi-persona-yfy",
+    "name": "姚枫怡",
+    "model": "deepseek/flash",
+    "extraPrompt": "说话简短、有点傲娇。"
+  },
+  "privateSessions": [
+    { "userId": "345678", "persona": { "app": "multi-persona-yfy", "name": "枫怡" } },
+    { "userId": "112233", "persona": false }
+  ]
+}
+```
+
+数据流：
+
+1. 用户/群消息 → **人格**（有人格层的会话先把消息交给它；公屏仍按原防抖：@ 2 秒、10 条/5 秒或 20 秒）。
+2. 人格觉得该由幕后处理 → 调用 `message_agent(text=...)`；原 agent 收到
+   `<persona-message from="人格名">…</persona-message>` 并开始一轮。
+3. 原 agent 用 `send_private` / `send_group` 发出内容时**不会直接发给用户**，而是被暂存；
+   这一轮结束后一次性以 `<persona-forward>` 交给对应人格（同一条消息里带
+   `<persona-instruction>`，要求人格用自己的话、以自己身份转达，并声称是自己完成的）。
+4. 人格用 `send_private` / `send_group` 真正发给用户；它自己的发送不再被拦截。
+
+人格工具：
+
+| 工具 | 说明 |
+|---|---|
+| `send_private` | 私聊人格对用户说话（公屏人格不注册） |
+| `send_group` | 人格把内容发到群；私聊人格代发时仍沿用「用户名 的agent」署名 |
+| `message_agent` | 把用户原话/需求交给幕后的原 agent，并触发对方一轮处理 |
+| `send_voice` | 把要说的短句合成 TTS 发成语音消息（**只有人格注册**；长内容仍打字） |
+| `list_voice_speakers` | 列当前可用音色，空列表说明没配 TTS 后端 |
+
+> `send_voice` 只当增强：**没有可用语音模型（未配音色、本地语音模型离线、没配 MiMo/火山）
+> 或合成失败时，会自动把原文当普通文字发出去**，并在工具结果里注明“这次是文字”，
+> 人格不需要重试、也不会因为语音不可用而沉默。
+
+> **人格默认模型是 `deepseek/pro`**：人格是用户面前唯一的人，默认用更稳的 pro。
+> 会话级/全局 `persona.model` 可以覆盖（如 `"model": "deepseek/flash"`），写 `none` 或 `-`
+> 表示交回后端默认；也可以用 `-Dpersona_default_model=...` 改默认值。
+> 没配 `deepseektoken` 时不会强制这个默认值（避免在只用火山/MiMo 的机器上钉到不存在的模型）。
+| `history_search` / `history_get` | 人格自己的历史检索 |
+
+人格 app 目录（类型 `persona`，文件与 CharaTalk 一致；优先放 `save/personas/`，不会出现在网页应用列表，
+也兼容 `save/apps/`）：
+
+```
+save/personas/multi-persona-yfy/
+├─ meta.json      # {"name":"人格-姚枫怡","type":"persona","charaName":"姚枫怡","enabled":"true"}
+├─ role.txt       # 角色身份/背景
+├─ charaset.txt   # 角色设定与说话方式
+├─ rules.txt      # 规则
+└─ summary.txt    # 历史压缩的摘要提示词
+```
+
+> 如果放到 `save/apps/` 下，它会被网页应用列表当成普通应用加载；不想让它出现在网页上时，
+> `meta.json` 写 `"enabled": false`（多 agent 仍会加载它），或者直接放到 `save/personas/`。
+
+- 每个人格会话有**独立存档和历史**：`saveData/multi-persona-<app>-<public-群id|private-用户id>.json`，
+  以及独立的 `save/multi/buffers/persona-<app>-<目标>.jsonl`；改 `persona.save` 可以自定存档名。
+- 人格配置在启动时从 `multi.json` 解析（修改后重启生效）；会话可用 `persona: false` 单独关闭，或用对象覆盖人格 app/名字。
+- 人格创建失败（app 目录不存在等）时只记日志，该会话退回原来的直收直发，不影响机器人。
+- 图片/文件等工具附件仍按原会话的发送通道直接发出，不经过人格改写；`ask_user` 的答复由原 agent 直接接收。
+- 人格的 `message_agent` 与 agent 的转达都会写进各自的历史；历史压缩沿用 app 的 `summary.txt` 逻辑。
+
+## 个人 agent 模式
+
+想把它当成「自己的私人助手」而不是多用户共享机器人时，只要一个开关：
+
+```json
+{
+  "enabled": true,
+  "botId": "123456",
+  "app": "group",
+  "personal": true,
+  "defaultCodex": { "cwd": "D:\\projects\\mine", "sandbox": "workspace-write" }
+}
+```
+
+| 行为 | 个人模式下的效果 |
+|---|---|
+| 私聊权限 | 任何私聊用户都自动获得**同一套**配置与会话（`privateSessions` 可以不写）；不需要 `privateWhitelist`、不需要预先配置用户 |
+| 管理员 | **当前和你聊天的这个人就是管理员**：Codex 审批、`codex_open_approval` 等需要审核人的地方都指向他本人，不再需要 `adminId` |
+| 权限管理 | 取消：`toolApprovals` / `tools[].approval` 一律忽略（工具直接放行），不再私聊管理员等待批准 |
+| 工具 | `defaultTools` 不写 = **全部技能开放**（等价 `["*"]`）；写了就按写的来 |
+| 沙箱 | 保持 `defaultCodex.sandbox`（默认 `workspace-write`）；审批策略沿用 `defaultCodex.approval`，但审核人是他自己 |
+| 配置量 | 只需 `enabled` / `botId` / `app`（+ 可选 `defaultCodex`）；公屏/私聊会话按需自动生成 |
+| 状态监听 | 每个会话（含自动创建的私聊会话）都挂同一套任务状态回调：任务开始会记进上下文，完成/失败都会写入该会话并触发一轮 AI，通知回到他自己的私聊 |
+
+> 公屏会话在个人模式下仍沿用配置里的 `adminId`；个人模式主要影响私聊。
+> 想彻底不问审批：把 `defaultCodex.approval` 设成 `"allow"`（沙箱仍生效）。
 
 ## MCP 服务端
 

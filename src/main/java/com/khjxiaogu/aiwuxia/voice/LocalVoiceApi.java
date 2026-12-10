@@ -13,6 +13,7 @@ import java.util.function.Consumer;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonSyntaxException;
+import com.khjxiaogu.aiwuxia.llm.ModelBudget;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelGenerationResult;
@@ -21,15 +22,43 @@ import com.khjxiaogu.aiwuxia.utils.ConfigPaths;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 
 public class LocalVoiceApi implements VoiceModel {
+	/** 本地语音后端的模型标识。 */
+	public static final String MODEL_ID = "gptsovits";
+	/** 本地语音后端的显示名。 */
+	public static final String DISPLAY_NAME = "本地";
+
 	VoiceTagger vt;
 	Map<String,String> botids;
 	Gson gs=new Gson();
-	@SuppressWarnings("unchecked")
+	private final String modelId;
+	private final String displayName;
 	public LocalVoiceApi(File file) throws JsonSyntaxException, IOException {
+		this(file, ConfigPaths.voiceTags(file), "mimo", ModelBudget.MIMO, MODEL_ID, DISPLAY_NAME);
+	}
+
+	/**
+	 * 用指定的标注提示词与标注模型构造本地语音后端。
+	 * <p>音频合成链路（{@code local-voice.json} 音色映射 + 本地语音服务）与默认构造器完全一致，
+	 * 只有分句/情感标注的提示词与模型不同，供“同一音频、不同标注”的第二个后端复用。</p>
+	 *
+	 * @param file         数据目录
+	 * @param taggerPrompt 标注提示词文件
+	 * @param taggerModel  标注模型标识
+	 * @param taggerBudget 标注模型预算倍率
+	 * @param modelId      后端模型标识
+	 * @param displayName  后端显示名
+	 * @throws JsonSyntaxException 音色配置格式错误
+	 * @throws IOException         配置文件读取失败
+	 */
+	@SuppressWarnings("unchecked")
+	protected LocalVoiceApi(File file, File taggerPrompt, String taggerModel, double taggerBudget,
+			String modelId, String displayName) throws JsonSyntaxException, IOException {
 		super();
 		Map<String, String> loaded = gs.fromJson(FileUtil.readString(ConfigPaths.localVoice(file)), Map.class);
 		this.botids = loaded == null ? new HashMap<>() : loaded;
-		vt=new VoiceTagger(file);
+		this.modelId = modelId == null || modelId.trim().isEmpty() ? MODEL_ID : modelId.trim();
+		this.displayName = displayName == null || displayName.trim().isEmpty() ? DISPLAY_NAME : displayName.trim();
+		vt=new VoiceTagger(file, taggerPrompt, taggerModel, taggerBudget);
 	}
 	@Override
 	public CompletableFuture<ModelGenerationResult> getAudioData(String roleName, String uid, String text,
@@ -180,11 +209,11 @@ public class LocalVoiceApi implements VoiceModel {
 	}
 	@Override
 	public String getModelId() {
-		return "gptsovits";
+		return modelId;
 	}
 	@Override
 	public String getDisplayName() {
-		return "本地";
+		return displayName;
 	}
 	@Override
 	public List<String> getVoiceNames() {
@@ -196,7 +225,7 @@ public class LocalVoiceApi implements VoiceModel {
 	}
 	@Override
 	public boolean isHinted(String modelName) {
-		return "gptsovits".equals(modelName);
+		return modelId.equals(modelName);
 	}
 
 }

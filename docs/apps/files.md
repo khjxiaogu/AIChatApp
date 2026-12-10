@@ -8,7 +8,7 @@
 
 ```
    ┌──────────────────────────────────────────┐
-   │ 类型（type）                              │  ← 一套玩法逻辑，程序内置，共 8 种
+   │ 类型（type）                              │  ← 一套玩法逻辑，程序内置，共 9 种（persona 供多 agent 人格层）
    │ talk / trpg / galgame / wuxia / …         │
    └───────────────────┬──────────────────────┘
                        │ 由 meta.json 里的 type 选择
@@ -69,9 +69,9 @@ save/                                  ← 数据根目录（所有东西都在�
 |---|---|---|---|
 | `meta.json` | 全部 | 应用身份与开关。**缺了整目录被忽略** | 必需 |
 | `prompt.txt` | `write` / `sql` / `wuxia` / `galgame` | 系统提示主体 | 这些类型必需 |
-| `role.txt` | `talk` / `trpg` / `group` | 角色身份口吻 | 这些类型必需 |
-| `charaset.txt` | `talk` / `trpg` / `galgame` / `group` | 设定；压缩时也复用它 | 这些类型必需 |
-| `rules.txt` | `talk` / `trpg` / `group` | **输出格式契约**（最重要） | 这些类型必需 |
+| `role.txt` | `talk` / `trpg` / `group` / `persona` | 角色身份口吻 | 这些类型必需 |
+| `charaset.txt` | `talk` / `trpg` / `galgame` / `group` / `persona` | 设定；压缩时也复用它 | 这些类型必需 |
+| `rules.txt` | `talk` / `trpg` / `group` / `persona` | **输出格式契约**（最重要） | 这些类型必需 |
 | `summary.txt` | 全部 | 压缩历史的指令（玩家看不到） | 必需 |
 | `prelogue.txt` | `talk` / `trpg` | 取名后的开场白 | 必需 |
 | `init.txt` | `galgame` | 开局自动发送的第一句"玩家输入" | 必需 |

@@ -94,6 +94,8 @@ public final class CodexProcess {
     private Process process;
     private Writer stdin;
     private volatile boolean ready;
+    /** 当前是否通过共享 app-server（daemon/proxy）接入。 */
+    private volatile boolean sharedTransport;
     private volatile String lastError = "";
     private boolean shutdownHookInstalled;
 
@@ -121,6 +123,12 @@ public final class CodexProcess {
 
     /**
      * 启动子进程并完成握手。
+     * <p>
+     * 开启 {@code codex_share_app_server} 且共享 socket 存在时，优先用
+     * {@code codex app-server proxy --sock <socket>} 接到桌面端/daemon 的同一个 app-server：
+     * 这样两边是同一个进程里的两个客户端，写锁由服务端排队，不再跨进程抢。接入失败（daemon 没跑、
+     * 版本不匹配）则自动回退到独立 {@code codex app-server}，不影响可用性。
+     * </p>
      *
      * @throws IOException 启动或握手失败
      */
@@ -131,13 +139,32 @@ public final class CodexProcess {
         if (isAlive()) {
             close();
         }
+        if (config.shareAppServer && new File(config.appServerSocket).exists()) {
+            try {
+                startWith(transportCommand(true));
+                sharedTransport = true;
+                log("已接入共享 app-server（" + config.appServerSocket + "）");
+                return;
+            } catch (IOException ex) {
+                log("接入共享 app-server 失败，改用独立进程：" + ex.getMessage());
+                sharedTransport = false;
+                closeQuietly();
+            }
+        }
+        startWith(transportCommand(false));
+        sharedTransport = false;
+    }
+
+    /** 是否通过共享 app-server（daemon）接入。 */
+    public boolean isSharedTransport() {
+        return sharedTransport;
+    }
+
+    /** 拼启动命令；{@code share} 为 true 时走 {@code app-server proxy --sock}。 */
+    private List<String> transportCommand(boolean share) throws IOException {
         String launcher = config.launcherOrDetected();
         if (launcher == null || launcher.trim().isEmpty()) {
             throw new IOException("未找到 codex 可执行文件，请用 -Dcodex_launcher=... 指定（node_modules 的 codex.cmd 或 codex.exe）");
-        }
-        File cwd = config.cwd;
-        if (!cwd.exists() && !cwd.mkdirs()) {
-            throw new IOException("无法创建工作目录：" + cwd.getPath());
         }
         List<String> command = new ArrayList<>();
         if (CodexConfig.isBatch(launcher)) {
@@ -146,6 +173,34 @@ public final class CodexProcess {
         }
         command.add(launcher);
         command.add("app-server");
+        if (share) {
+            command.add("proxy");
+            command.add("--sock");
+            command.add(config.appServerSocket);
+        }
+        return command;
+    }
+
+    /** 关掉当前进程但不抛出（回退路径用）。 */
+    private void closeQuietly() {
+        try {
+            close();
+        } catch (Throwable ignored) {
+            // 回退路径：进程可能已经自己退出
+        }
+    }
+
+    /**
+     * 用给定命令启动并完成握手。
+     *
+     * @param command 命令行
+     * @throws IOException 启动或握手失败
+     */
+    private void startWith(List<String> command) throws IOException {
+        File cwd = config.cwd;
+        if (!cwd.exists() && !cwd.mkdirs()) {
+            throw new IOException("无法创建工作目录：" + cwd.getPath());
+        }
 
         ProcessBuilder builder = new ProcessBuilder(command);
         builder.directory(cwd);
@@ -163,7 +218,7 @@ public final class CodexProcess {
         }
         File authFile = new File(effectiveHome, "auth.json");
         File configFile = new File(effectiveHome, "config.toml");
-        System.out.println("[Codex] 启动 " + launcher + "，cwd=" + cwd.getPath()
+        System.out.println("[Codex] 启动 " + String.join(" ", command) + "，cwd=" + cwd.getPath()
                 + "，CODEX_HOME=" + effectiveHome
                 + "，auth=" + authFile.isFile() + "，config=" + configFile.isFile()
                 + "，user.home=" + System.getProperty("user.home"));

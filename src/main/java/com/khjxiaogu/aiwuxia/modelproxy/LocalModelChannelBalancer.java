@@ -32,12 +32,8 @@ final class LocalModelChannelBalancer {
 
     /** 按模型类型分组的共享连接池（未声明 uid 的连接）。 */
     private final Map<ModelType, ChannelPool> typedPools = new ConcurrentHashMap<>();
-    /** 每个模型类型的共享在线连接数（不因连接被选中而减少）。 */
-    private final Map<ModelType, Integer> typedCounts = new ConcurrentHashMap<>();
     /** 按用户分组的连接池：uid → 模型类型 → 连接池。 */
     private final Map<String, Map<ModelType, ChannelPool>> userPools = new ConcurrentHashMap<>();
-    /** 按用户分组的在线连接数。 */
-    private final Map<String, Map<ModelType, Integer>> userCounts = new ConcurrentHashMap<>();
     /** 每条连接当前已下发但尚未完成的任务数。 */
     private final Map<Channel, AtomicInteger> pending = new ConcurrentHashMap<>();
 
@@ -55,15 +51,12 @@ final class LocalModelChannelBalancer {
         if (uid == null) {
             for (ModelType type : types) {
                 typedPools.computeIfAbsent(type, k -> new ChannelPool()).add(channel);
-                typedCounts.merge(type, 1, Integer::sum);
             }
         } else {
             Map<ModelType, ChannelPool> pools = userPools.computeIfAbsent(uid,
                     k -> new ConcurrentHashMap<>());
-            Map<ModelType, Integer> counts = userCounts.computeIfAbsent(uid, k -> new ConcurrentHashMap<>());
             for (ModelType type : types) {
                 pools.computeIfAbsent(type, k -> new ChannelPool()).add(channel);
-                counts.merge(type, 1, Integer::sum);
             }
         }
     }
@@ -85,20 +78,15 @@ final class LocalModelChannelBalancer {
                 if (pool != null) {
                     pool.remove(channel);
                 }
-                typedCounts.merge(type, -1, Integer::sum);
             }
         } else {
             Map<ModelType, ChannelPool> pools = userPools.get(uid);
-            Map<ModelType, Integer> counts = userCounts.get(uid);
-            for (ModelType type : types) {
-                if (pools != null) {
+            if (pools != null) {
+                for (ModelType type : types) {
                     ChannelPool pool = pools.get(type);
                     if (pool != null) {
                         pool.remove(channel);
                     }
-                }
-                if (counts != null) {
-                    counts.merge(type, -1, Integer::sum);
                 }
             }
         }
@@ -109,10 +97,14 @@ final class LocalModelChannelBalancer {
         pending.remove(channel);
     }
 
-    /** 共享池里是否有支持该类型的在线连接。 */
+    /**
+     * 共享池里是否有支持该类型的在线连接。
+     * <p>以池里实际存在的连接为准（顺手清掉已关闭的连接），不维护独立计数：
+     * 计数一旦漏加/重复减就会让“在线”判断和真实连接脱节。</p>
+     */
     boolean hasOnline(ModelType type) {
-        Integer count = typedCounts.get(type);
-        return count != null && count > 0;
+        ChannelPool pool = typedPools.get(type);
+        return pool != null && pool.isOnline();
     }
 
     /** 指定用户是否有支持该类型的专属在线连接。 */
@@ -120,12 +112,12 @@ final class LocalModelChannelBalancer {
         if (uid == null || uid.isEmpty()) {
             return false;
         }
-        Map<ModelType, Integer> counts = userCounts.get(uid);
-        if (counts == null) {
+        Map<ModelType, ChannelPool> pools = userPools.get(uid);
+        if (pools == null) {
             return false;
         }
-        Integer count = counts.get(type);
-        return count != null && count > 0;
+        ChannelPool pool = pools.get(type);
+        return pool != null && pool.isOnline();
     }
 
     /**
@@ -195,18 +187,31 @@ final class LocalModelChannelBalancer {
             }
         }
 
+        /** 池里是否还有活着的连接；顺手清掉已经关闭的连接。 */
+        boolean isOnline() {
+            synchronized (lock) {
+                pruneClosed();
+                return !channels.isEmpty();
+            }
+        }
+
+        /** 清掉已经关闭的连接；调用方必须持有 {@link #lock}。 */
+        private void pruneClosed() {
+            Iterator<Channel> it = channels.iterator();
+            while (it.hasNext()) {
+                Channel channel = it.next();
+                if (!channel.isOpen() || !channel.isActive()) {
+                    it.remove();
+                    lastSelected.remove(channel);
+                }
+            }
+        }
+
         Channel select(long timeoutMs) throws InterruptedException {
             long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
             synchronized (lock) {
                 while (true) {
-                    Iterator<Channel> it = channels.iterator();
-                    while (it.hasNext()) {
-                        Channel channel = it.next();
-                        if (!channel.isOpen() || !channel.isActive()) {
-                            it.remove();
-                            lastSelected.remove(channel);
-                        }
-                    }
+                    pruneClosed();
                     Channel best = null;
                     int bestPending = Integer.MAX_VALUE;
                     long bestLast = Long.MAX_VALUE;

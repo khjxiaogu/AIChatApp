@@ -50,6 +50,8 @@ public class AIApplicationRegistry {
 		register("world",(base,folder,name,meta)->new AIWorldMain(base, folder, name, meta));
 		// Codex 编排 agent：自己不写代码，通过 codex_* 工具把任务交给本机 Codex
 		register("codex",(base,folder,name,meta)->new AICodexAgentMain(base, folder, name, meta));
+		// 多 agent 人格层：与群聊应用同一套角色设定文件，正文由人格发送工具发出
+		register("persona",(base,folder,name,meta)->new AIPersonaMain(base, folder, name, meta));
 		
 	}
 	private AIApplicationRegistry() {

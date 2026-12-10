@@ -79,12 +79,16 @@ final class CodexThreadState {
     volatile boolean loaded;
     /** 是否已从 Codex 持久化记录回放历史事件（续聊时供 AI 直接读取）。 */
     volatile boolean historyLoaded;
+    /** 会话标题（与 Codex 会话列表里的名字一致，方便用户认出「机器人开的会话」）。 */
+    volatile String name = "";
     /** 最后一次活动时间。 */
     volatile long lastActive = System.currentTimeMillis();
     /** 最近一次用量。 */
     volatile JsonObject usage;
     /** 最近结束的轮次 id。 */
     volatile String lastTurnId = "";
+    /** 最近一次检测到的「外部客户端（App/CLI）写入的轮次」id，用于避免重复提示。 */
+    volatile String lastExternalTurnId = "";
     /** 最近结束的轮次状态（completed / failed / interrupted）。 */
     volatile String lastTurnStatus = "";
     /** 最近结束轮次的错误。 */
@@ -129,7 +133,14 @@ final class CodexThreadState {
         lastActive = System.currentTimeMillis();
     }
 
-    /** 结束一轮。 */
+    /**
+     * 直接结束一轮（只清「运行中」标记）。
+     * <p>
+     * <b>不要用它做正常收尾</b>：它不记录 {@code lastTurnId/lastTurnStatus}，也不会通知等着这一轮的
+     * 异步工具（agent 就收不到提醒）。正常与异常收尾统一用 {@link #endTurnIfActive} /
+     * {@link #finishTurn}，由服务端的 {@code settleTurn} 负责后续通知。
+     * </p>
+     */
     synchronized void endTurn() {
         running = false;
         activeTurnId = "";
@@ -152,6 +163,33 @@ final class CodexThreadState {
         this.lastTurnStatus = status == null ? "completed" : status;
         this.lastTurnError = error == null ? "" : error;
         this.lastActive = System.currentTimeMillis();
+    }
+
+    /**
+     * 原子地结束一轮：只有该线程仍在跑、且轮次 id 对得上时才生效。
+     * <p>
+     * 供服务端的异常收尾（单轮超时 / 手动中断 / 终态错误）使用：返回 true 的那次调用独占本轮收尾，
+     * 之后迟到的 {@code turn/completed} 只补记事件，不会产生第二条通知。
+     * 判定与状态切换都在本方法内完成，调用方随后做日志/事件/通知时不需要再持有状态锁，
+     * 避免与 {@code registerPending} 一类「先服务锁再状态锁」的路径形成锁序环。
+     * </p>
+     *
+     * @param turnId 轮次 id，可为空（为空时用当前活动轮次）
+     * @param status 结束状态：failed / interrupted / timeout / disconnected
+     * @param error  失败原因，可为空
+     * @return true 表示本次确实把这一轮置为结束
+     */
+    synchronized boolean endTurnIfActive(String turnId, String status, String error) {
+        if (!running) {
+            return false;
+        }
+        String expected = turnId == null ? "" : turnId;
+        String active = activeTurnId == null ? "" : activeTurnId;
+        if (!expected.isEmpty() && !active.isEmpty() && !expected.equals(active)) {
+            return false;
+        }
+        finishTurn(expected.isEmpty() ? active : expected, status, error);
+        return true;
     }
 
     /**
@@ -374,6 +412,28 @@ final class CodexThreadState {
     /** 移除一条待处理交互。 */
     synchronized Pending removePending(String taskId) {
         return pending.remove(taskId);
+    }
+
+    /**
+     * 某一轮遗留的待处理交互。
+     * <p>
+     * 轮次异常结束（超时/中断/进程退出/终态错误）时由服务端调用：把这些审批/提问按「作废」收掉，
+     * 避免通知载荷里的 {@code pending} 还挂着已经不可能被回答的待办。{@code turnId} 为空表示全部。
+     * </p>
+     *
+     * @param turnId 轮次 id，可为空
+     * @return 交互列表，永不为 null
+     */
+    synchronized List<Pending> pendingsOf(String turnId) {
+        List<Pending> result = new ArrayList<>();
+        for (Pending item : pending.values()) {
+            if (turnId == null || turnId.isEmpty()
+                    || item.turnId == null || item.turnId.isEmpty()
+                    || turnId.equals(item.turnId)) {
+                result.add(item);
+            }
+        }
+        return result;
     }
 
     /** 待处理交互列表的快照（给模型看）。 */

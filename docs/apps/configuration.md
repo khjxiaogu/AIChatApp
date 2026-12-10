@@ -20,7 +20,7 @@
 
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `type` | 字符串 | **无（必需）** | 玩法类型：`write`/`talk`/`galgame`/`group`/`sql`/`trpg`/`wuxia`/`custom`，**不能自创** |
+| `type` | 字符串 | **无（必需）** | 玩法类型：`write`/`talk`/`galgame`/`group`/`sql`/`trpg`/`wuxia`/`custom`；`persona` 只用于多 agent 人格层，没有独立页面 |
 | `name` | 字符串 | **无（必需）** | 缺这个字段目录**直接不加载**。⚠️ 它不是界面显示名，见 §1.5 |
 | `enabled` | 布尔 | `true` | `false` 则完全停用（日志："忽视AI：X 出于配置原因"）。写 `"true"`/`"false"` 字符串也生效 |
 | `access` | 字符串 | `permission` | 可见性，见 [§3](#sec-access) |

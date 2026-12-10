@@ -70,10 +70,18 @@ import com.google.gson.JsonObject;
  * <tr><td>codex_history_turns</td><td>5</td><td>续聊时回放最近多少轮历史（0 关闭）</td></tr>
  * <tr><td>codex_max_event_chars</td><td>8000</td><td>单条事件文本上限（超出截断）</td></tr>
  * <tr><td>codex_ephemeral</td><td>false</td><td>是否用不落盘的临时线程（false 才能重启后续聊）</td></tr>
+ * <tr><td>codex_thread_name_prefix</td><td>机器人 · </td><td>自动命名线程时的前缀；`none` 表示不加前缀</td></tr>
+ * <tr><td>codex_busy_wait_ms</td><td>20000</td><td>会话写锁被别的 Codex 客户端占用时最多等多久再放弃</td></tr>
+ * <tr><td>codex_expose_user_sessions</td><td>false</td><td>允许列举/接管用户自己在 App/CLI 里创建的会话与项目（不限制目录）</td></tr>
+ * <tr><td>codex_share_app_server</td><td>false</td><td>（实验）接入桌面端/daemon 的共享 app-server，避免跨进程抢写锁</td></tr>
+ * <tr><td>codex_app_server_socket</td><td>CODEX_HOME/app-server-control/app-server-control.sock</td><td>共享 app-server 的控制 socket</td></tr>
  * <tr><td>codex_data</td><td>save/codex-mcp</td><td>线程映射、日志所在目录</td></tr>
  * </table>
  */
 public final class CodexConfig {
+
+    /** 自动命名线程时使用的默认前缀（不带项目名，用户一眼能认出是机器人开的会话）。 */
+    public static final String DEFAULT_THREAD_NAME_PREFIX = "机器人 · ";
 
     /** 默认开发者指令：约束 Codex 在群聊场景下的行为。{@link CodexService} 会把它拼进 thread/start。 */
     public static final String DEFAULT_INSTRUCTIONS =
@@ -127,6 +135,16 @@ public final class CodexConfig {
     public final int historyTurns;
     /** 是否使用临时（不落盘）线程。 */
     public final boolean ephemeral;
+    /** 自动命名线程的前缀，空串表示不加前缀（缺省末尾会自动补一个空格）。 */
+    public final String threadNamePrefix;
+    /** 会话写锁被别的 Codex 客户端占用时，最多等待多少毫秒再放弃投递。 */
+    public final long busyWaitMs;
+    /** 是否接入桌面端/daemon 的共享 app-server（实验开关，默认关闭）。 */
+    public final boolean shareAppServer;
+    /** 共享 app-server 的控制 socket 路径。 */
+    public final String appServerSocket;
+    /** 是否允许列举/接管用户自己在 Codex App/CLI 里创建的会话与项目（默认关闭）。 */
+    public final boolean exposeUserSessions;
     /** 是否允许任意工作目录。 */
     public final boolean allowAnyCwd;
     /** workspace-write 时是否允许命令联网（Gradle 拉依赖等）。 */
@@ -181,13 +199,28 @@ public final class CodexConfig {
         this.historyTurns = (int) Math.max(0, Math.min(20,
                 optLong(codex, "historyTurns", "codex_history_turns", 5)));
         this.ephemeral = optBool(codex, "ephemeral", "codex_ephemeral", false);
+        String namePrefix = opt(codex, "threadNamePrefix", "codex_thread_name_prefix", "").trim();
+        if (namePrefix.isEmpty()) {
+            this.threadNamePrefix = DEFAULT_THREAD_NAME_PREFIX;
+        } else if ("none".equalsIgnoreCase(namePrefix) || "-".equals(namePrefix) || "无".equals(namePrefix)) {
+            // 不想要前缀：线程名直接用工作目录名
+            this.threadNamePrefix = "";
+        } else {
+            this.threadNamePrefix = namePrefix.endsWith(" ") ? namePrefix : namePrefix + " ";
+        }
+        this.busyWaitMs = Math.max(0L, optLong(codex, "busyWaitMs", "codex_busy_wait_ms", 20000L));
+        this.shareAppServer = optBool(codex, "shareAppServer", "codex_share_app_server", false);
+        String socket = opt(codex, "appServerSocket", "codex_app_server_socket", "").trim();
+        this.appServerSocket = socket.isEmpty() ? defaultControlSocket() : socket;
         this.allowAnyCwd = optBool(codex, "allowAnyCwd", "codex_allow_any_cwd", false);
         this.networkAccess = optBool(codex, "networkAccess", "codex_network_access", false);
         this.project = opt(codex, "project", "codex_project", "").trim();
         this.projectId = opt(codex, "projectId", "codex_project_id", "").trim();
-        // 挂项目必须开实验性接口（thread/start.projectId 在 experimentalApi 后面）
+        // 允许列举/接管用户自己在桌面端或 CLI 里创建的会话（默认关闭，避免把私人会话暴露给群聊 agent）
+        this.exposeUserSessions = optBool(codex, "exposeUserSessions", "codex_expose_user_sessions", false);
+        // 挂项目必须开实验性接口（thread/start.projectId 在 experimentalApi 后面）；列项目/列会话也要
         this.experimental = optBool(codex, "experimental", "codex_experimental",
-                !this.project.isEmpty() || !this.projectId.isEmpty());
+                !this.project.isEmpty() || !this.projectId.isEmpty() || this.exposeUserSessions);
         this.includeUserMessage = optBool(codex, "includeUserMessage", "codex_include_user_message", false);
         this.instructions = opt(codex, "instructions", "codex_instructions", "").trim();
 
@@ -275,6 +308,22 @@ public final class CodexConfig {
     /** 实际要用的 CODEX_HOME（null 表示不设置，沿用用户默认）。 */
     public File homeFolder() {
         return home == null ? null : new File(home);
+    }
+
+    /**
+     * 共享 app-server 的默认控制 socket：{@code <CODEX_HOME>/app-server-control/app-server-control.sock}。
+     * <p>
+     * 桌面端/daemon 在跑的时候这个 socket 才存在；不存在就说明没有可接入的共享服务。
+     * </p>
+     *
+     * @return 绝对路径
+     */
+    private String defaultControlSocket() {
+        File base = homeFolder();
+        if (base == null) {
+            base = new File(System.getProperty("user.home", "."), ".codex");
+        }
+        return new File(base, "app-server-control/app-server-control.sock").getAbsolutePath();
     }
 
     /** 单轮超时秒数，用于工具提示。 */

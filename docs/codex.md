@@ -95,6 +95,24 @@ CodexMcp ──► CodexService ──► codex app-server（stdio JSON-RPC）
 > 该异步模式只在 **QQ 连接器**里启用（会话有工具任务回调）；外部 MCP 客户端仍是同步返回，
 > 需要自己用 `codex_latest` 跟进。
 
+**异常结束同样会通知**（这是 `settleTurn` 统一收尾的保证）：
+
+| 场景 | 通知里的 `status` | 说明 |
+|---|---|---|
+| Codex 自己收尾的失败（503/限流/额度/上下文超限/401…） | `failed` + `error` | 来自 `turn/completed` 的 `turn.error` |
+| 单轮超时（`codex_turn_timeout_ms`，默认 15min） | `timeout` | 到点发 `turn/interrupt`，**不等 Codex 回包就直接结束本轮** |
+| 手动 `codex_interrupt` | `interrupted` | 同上，不依赖 Codex 是否真的回了 `turn/completed` |
+| 终态错误（`error` 通知 `willRetry=false`） | `failed` | 3 秒宽限内没有 `turn/completed` 就兜底收尾 |
+| codex 进程退出 / 输出流关闭 | `disconnected` | `endRunningTurns` |
+
+- 一轮只会通知一次：等待者用 remove 语义完成，迟到或重复的 `turn/completed` 只补记事件。
+- 异常收尾时会作废该轮遗留的审批/提问（审批按 `cancel`、提问回空答案、预审按 `decline`），
+  通知里的 `pending` 不会残留已经不可能被回答的假待办。
+- `codex_send` 自身同步失败（线程不存在、`turn/start` 报错）不建等待者，直接作为当轮工具结果返回，
+  不会再补一条通知。
+- **超时计时器在 `turn/started` 通知到达时也会武装**：即使 `turn/start` 请求自己超时（默认 120s），
+  这一轮仍然有时间上限，线程不会被永久卡在 busy。
+
 仓库里已给本机默认配置建好示例：`save/apps/frostedheartirc/`。
 
 ### 显式发送（默认只给 codex agent）
@@ -262,8 +280,10 @@ app-server 的 `thread/start.projectId` 只接受 id、且在 `experimentalApi` 
 | 工具 | 必填 | 说明 |
 |---|---|---|
 | `codex_status` | — | 安装路径、版本（`codex --version`）、进程、cwd、沙箱、审批模式、线程数 |
-| `codex_threads` | — | 当前归属键下的线程：id、cwd、模型、running、pending、最后错误 |
+| `codex_threads` | — | 当前归属键下的线程：id、cwd、模型、running、pending、最后错误；`include_external=true` 时合并用户在 App/CLI 的会话（需 `codex_expose_user_sessions`） |
+| `codex_projects` | — | 列出用户本机 Codex 的项目：`project_id` / 名称 / 根目录 / 最近活动（需 `codex_expose_user_sessions`） |
 | `codex_start` | — | 新线程（`cwd`/`title` 可选），只建线程、不投任务 |
+| `codex_attach` | `thread_id` | 接管用户已有会话：加载 + 回放历史并设为默认（需 `codex_expose_user_sessions`） |
 | `codex_send` | `task` | 投任务（`thread_id` 省略用默认线程）；**QQ 里是异步工具**：立即返回，轮次结束时由系统触发 AI；`images` 可传对象存储图片 id（逗号分隔）；MCP 客户端为同步返回 |
 | `codex_latest` | — | 增量读输出：`since`/`include_reasoning`/`max_items`/`wait_seconds`/`only_if_changed` |
 | `codex_pending` | — | 待审批 / 待回答的交互 |
@@ -280,10 +300,80 @@ app-server 的 `thread/start.projectId` 只接受 id、且在 `experimentalApi` 
 | `assistant` | 正文（流式增量按相邻合并，轮末用 `item/completed` 的完整文本校正） |
 | `reasoning` | 思维链摘要（`summaryTextDelta`；原始推理不转发） |
 | `tool` | 命令 / 改文件 / MCP 工具 / 搜索 / 计划 / 压缩，带 `tool`、`summary`、`status` |
-| `turn` | 轮次结束：`status=completed / failed / interrupted`，失败带 `error` |
+| `turn` | 轮次结束：`status=completed / failed / interrupted / timeout / disconnected`，异常状态带 `error` |
 | `error` | 错误通知（含 `retry`，Codex 会自动重连 5 次） |
 | `approval` | 审批发起 / 结果（`status=pending` 或 `decision=...`） |
 | `notice` | 会话创建、超时中断等提示 |
+
+### 与用户共用同一个 Codex（不接管界面）
+
+本服务**从不启动、不聚焦、不操作 Codex App 的界面**，只 spawn 自己那个 `codex app-server` 子进程，
+也从不启停用户自己的 daemon / CLI。两边是同一个 `~/.codex` 上的**两个独立客户端**：
+
+| 方向 | 机制 |
+|---|---|
+| 用户查看本项目开的会话 | 线程默认落盘（`ephemeral=false`）；`codex_start` 没给标题时自动命名 **`机器人 · <项目目录名>`**（`thread/name/set`，会进 `session_index.jsonl`），所以在 Codex App / CLI 的会话列表里能直接认出来；需要时用 `codex resume <thread_id>` 打开。前缀可用 `codex_thread_name_prefix` 改，置 `none` 则只用目录名 |
+| 用户接着聊 | 上面同一份会话，用户在 App/CLI 里继续发消息即可 |
+| 用户自己的项目 / 会话可被 bot 读取 | 开关 `codex_expose_user_sessions=true` 后：`codex_projects` 列项目（`project/list`），`codex_threads(include_external=true)` 列用户在 App/CLI 里的会话（`thread/list`，只给 id/标题/预览/目录/时间，不含正文），`codex_attach(thread_id)` 接管某个会话（`thread/read` + `thread/resume` + 回放历史）后就能继续做 |
+| bot 发现用户的改动 | `codex_send` 前（线程空闲时）用一次只读 `thread/turns/list(limit=1)` 比较最新 turn id；发现外部新轮次就记录 notice、尽力 `thread/resume` 重新加载，并在投递结果里返回 `external_update=true`（**不承诺把外部轮次并进上下文**，见下方约定） |
+| 同时写冲突 | 双方共用 Codex 的每线程写锁（`~/.codex/thread-writer-locks/<id>.lock`）：`turn/start` 撞锁时**排队重试**（`codex_busy_wait_ms`，默认等 20s，每 2s 一次），锁释放后自动投递；等满仍占用才返回 `busy=true` + 中文说明 |
+
+`codex_threads` / `codex_start` 的返回里带 `name` 与 `resume_hint`（`codex resume <id>`），
+agent 可以直接告诉用户“去 Codex 里看哪个会话”。
+
+> 约定：**同一时刻只有一方在写**（写锁决定的，绕不过）。轮次进行中不会做外部检查（避免干扰当前轮）。
+> `external_update=true` 只表示“检测到用户在 Codex 里继续过、我们已尽力重载”，
+> 由于两个 app-server 进程各自缓存上下文，**不能保证**用户那几轮已被并入本次上下文；
+> 需要严格一致时，让 bot 用 `codex_start` 开新会话，或把接下来的工作继续放在 Codex 里做。
+
+#### 想彻底不用抢锁：接入共享 app-server（实验）
+
+Codex 的写锁是**按 thread** 的：同一会话同一时刻只能有一个 writer。所以“两边真正同时写同一个会话”只有一条路——
+让两边是**同一个 app-server**，由它在进程内排队。桌面端/daemon 在跑时会创建控制 socket
+（`<CODEX_HOME>/app-server-control/app-server-control.sock`），我们可以作为另一个客户端接进去：
+
+```json
+{
+  "codex": {
+    "shareAppServer": true
+  }
+}
+```
+
+开启后启动时若 socket 存在，就用 `codex app-server proxy --sock <socket>` 接入同一个 server；socket 不存在、
+或接入失败（daemon 没跑、版本不匹配）会**自动回退**到独立 `codex app-server`，不影响可用性。
+`codex_status.app_server_mode` 会显示当前是 `shared` 还是 `standalone`。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `codex_share_app_server` / `shareAppServer` | `false` | 接入共享 app-server（实验） |
+| `codex_app_server_socket` / `appServerSocket` | `<CODEX_HOME>/app-server-control/app-server-control.sock` | 控制 socket 路径 |
+| `codex_busy_wait_ms` / `busyWaitMs` | `20000` | 撞锁排队上限；调大会让 QQ 侧等更久才回话 |
+
+> 注意：共享模式下仍建议保持 `ephemeral=false`（会话落盘，用户才看得到）；`proxy` 只是客户端，
+> daemon 的启停仍归桌面端，我们不会去停它。daemon 退出后本服务会按上面规则回退到独立进程。
+
+#### 读取用户自己的项目与会话（开关）
+
+默认**关闭**：本服务只认自己创建的会话。打开开关后，bot 可以列举并接管用户在本机 Codex 里创建的东西：
+
+```json
+{
+  "codex": {
+    "exposeUserSessions": true
+  }
+}
+```
+
+- `codex_projects` → `project/list`：项目的 `id / name / roots / recency`，拿来给 `codex_start` 挂项目。
+- `codex_threads(include_external=true)` → `thread/list`：用户会话的 `id / name / preview / cwd / updated_at / source`，
+  **只有元信息**，不带正文。
+- `codex_attach(thread_id)` → `thread/read` + `thread/resume` + 历史回放：接管后 `codex_send` / `codex_latest`
+  就能在**用户那个会话**里继续做（`threads.json` 里会记下归属，重启后还在）。
+
+> 隐私提示：这个开关**不限制目录**——开启后，任何能调这些工具的 agent（包括群聊里被触发的）都能列出并接管
+> 本机 `~/.codex` 下的会话。只在单人/受信环境打开；多人共用时建议配合 `codex_roots` 或保持关闭。
+> 另外它依赖实验性接口，开启时会自动把 `experimentalApi` 打开。
 
 ## 5. 审批
 
@@ -374,12 +464,17 @@ QQ 私聊文案：
 | `codex_open_approval` / `openApproval` | `false` | 允许 AI 转人工时用 `reviewer` 指定建议审核人；关闭时忽略该参数、一律管理员审核 |
 | `codex_review_timeout_ms` | `30000` | 等对话 AI 预审答复的超时，超时转人工 |
 | `codex_request_timeout_ms` | `60000` | 单条 JSON-RPC 超时 |
-| `codex_turn_timeout_ms` | `900000` | 单轮上限，到点自动 `turn/interrupt` |
+| `codex_turn_timeout_ms` | `900000` | 单轮上限，到点自动 `turn/interrupt` 并按 `timeout` 收尾（会通知 agent） |
 | `codex_max_wait_seconds` | `20` | 工具长轮询上限（≤25） |
 | `codex_max_items` | `100` | 一次 `codex_latest` 最多返回事件数 |
 | `codex_history_turns` | `5` | 续聊时回放最近多少轮历史（0 关闭）；回放内容进 `codex_latest` 事件流 |
 | `codex_max_event_chars` | `8000` | 单条事件文本上限 |
-| `codex_ephemeral` | `false` | `true` = 不落盘的临时线程（无法重启续聊） |
+| `codex_ephemeral` | `false` | `true` = 不落盘的临时线程（无法重启续聊，用户也就看不到） |
+| `codex_thread_name_prefix` | `机器人 · ` | 自动命名线程的前缀（缺省自动补空格）；`none` / `-` 表示不加前缀 |
+| `codex_busy_wait_ms` | `20000` | 会话被别的 Codex 客户端占用（写锁）时，排队重试的上限；0 表示不排队直接报 busy |
+| `codex_expose_user_sessions` | `false` | 允许列举/接管用户自己在 App/CLI 里创建的会话与项目（不限制目录，见 §4 协作小节） |
+| `codex_share_app_server` | `false` | （实验）接入桌面端/daemon 的共享 app-server，把跨进程抢锁变成同进程排队 |
+| `codex_app_server_socket` | `<CODEX_HOME>/app-server-control/app-server-control.sock` | 共享 app-server 的控制 socket |
 | `codex_project` | 空 | 挂到 Codex 桌面端已有的项目：项目名（如 `Frostedheart`）或项目 id（UUID） |
 | `codex_project_id` | 空 | 显式项目 id；配置后不查状态库，最稳（推荐和 `codex_project` 一起写） |
 | `codex_experimental` | 配了项目时为 `true` | 开 `experimentalApi`；`thread/start.projectId` 在实验门后，挂项目必须开 |

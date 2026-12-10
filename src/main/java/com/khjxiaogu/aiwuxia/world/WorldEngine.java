@@ -133,12 +133,17 @@ public class WorldEngine {
     /**
      * 移动角色。
      * <p>
-     * 普通移动：校验 idle >= 路径 cost，成功后推进世界时钟 cost、重置 lastActionAP。
-     * 强制移动（force）：只校验路径存在，跳过 idle 检查且不推进时钟、不重置 lastActionAP，
-     * 用于导演的剪辑/传送。
+     * 校验 idle &gt;= 路径 cost，成功后只从该角色自己的 idle 里扣掉 cost
+     * （{@code lastActionAP += cost}），<b>不推进世界时钟</b>。
+     * 不支持强制/传送移动：idle 不足时只能先推进世界时间，再移动。
+     * </p>
+     * <p>
+     * 例外：非主角角色移动后若出现在主角所在舞台（与主角同 POI 且 PRESENT，即“前台”），
+     * 其 idle 直接归零（{@code lastActionAP = absoluteAP}）；
+     * 主角自己不受这条规则影响，仍按路径 cost 扣减。
      * </p>
      */
-    public Result moveCharacter(String characterId, String to, List<String> via, boolean force) {
+    public Result moveCharacter(String characterId, String to, List<String> via) {
         synchronized (mutex) {
             WorldModel.CharacterState c = model.character(characterId);
             if (c == null) {
@@ -172,7 +177,7 @@ public class WorldEngine {
             }
             int cost = path.totalCost;
             int idleBefore = model.idleAP(characterId);
-            if (!force && idleBefore < cost) {
+            if (idleBefore < cost) {
                 JsonObject details = new JsonObject();
                 details.addProperty("characterId", characterId);
                 details.addProperty("from", c.poiId);
@@ -184,36 +189,46 @@ public class WorldEngine {
                 details.addProperty("eligibleAtAbsoluteAP", c.lastActionAP + cost);
                 details.add("currentClock", clockJson());
                 return Result.fail("INSUFFICIENT_IDLE",
-                        "行动点不足，还差 " + (cost - idleBefore) + " AP（需要 " + cost + "，当前 idle " + idleBefore + "）",
+                        "角色 idle 不足：还差 " + (cost - idleBefore) + " AP（需要 " + cost + "，当前 idle " + idleBefore
+                                + "）。移动不推进世界时间，可先调用 advance_time 让世界时间前进，idle 会随之回涨",
                         details);
             }
 
             String from = c.poiId;
-            JsonObject before = clockJson();
-            JsonArray crossed = new JsonArray();
-            if (!force) {
-                advanceInternal(cost, false, crossed);
-                c.lastActionAP = model.absoluteAP();
-            }
             c.poiId = to;
+            int idleAfter = idleBefore;
+            // 非主角角色落到主角所在舞台（前台）时 idle 直接归零
+            boolean enteredFrontStage = !characterId.equals(model.pcId()) && model.isOnStage(characterId);
+            if (enteredFrontStage) {
+                c.lastActionAP = model.absoluteAP();
+                idleAfter = 0;
+            } else {
+                // 移动不推进世界时间：只从该角色自己的 idle 里扣掉路径 cost
+                c.lastActionAP += cost;
+                idleAfter = idleBefore - cost;
+            }
             model.revision++;
 
+            // 时钟不随移动变化：before/after 恒相等，crossed 恒为空
+            JsonObject clock = clockJson();
             JsonObject data = new JsonObject();
             data.addProperty("characterId", characterId);
             data.addProperty("from", from);
             data.addProperty("to", to);
             data.addProperty("cost", cost);
-            data.addProperty("forced", force);
             data.addProperty("idleBefore", idleBefore);
-            data.addProperty("idleAfter", force ? idleBefore : 0);
+            data.addProperty("idleAfter", idleAfter);
+            data.addProperty("idleReset", enteredFrontStage);
             data.add("path", pathJson(path));
-            data.add("before", before);
+            data.add("before", clock);
             data.add("after", clockJson());
-            data.add("crossed", crossed);
+            data.add("crossed", new JsonArray());
+            data.addProperty("timeAdvanced", false);
             data.addProperty("stagePoi", model.stagePoiId());
             data.add("cast", castJson());
             data.addProperty("revision", model.revision());
-            return Result.ok((force ? "已移动（强制）：" : "已移动：") + from + " → " + to, data);
+            return Result.ok("已移动：" + from + " → " + to
+                    + (enteredFrontStage ? "；已进入主角所在舞台，idle 归零" : ""), data);
         }
     }
 

@@ -1417,8 +1417,8 @@ public class LocalModelClient {
 		if (closed) {
 			return;
 		}
-		// 本地服务正在处理任务时跳过本轮，避免把长任务当成掉线
-		if (activeRequests.get() > 0) {
+		// 本地服务正在处理或排队任务时跳过本轮，避免把排队中的长任务当成掉线
+		if (activeRequests.get() > 0 || !activeTasks.isEmpty()) {
 			return;
 		}
 		for (Map.Entry<ModelType, HealthCheck> entry : healthChecks.entrySet()) {

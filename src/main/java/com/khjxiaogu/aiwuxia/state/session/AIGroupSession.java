@@ -113,6 +113,44 @@ public class AIGroupSession extends AISession {
 	}
 
 	/**
+	 * 异步任务开始时的会话钩子。
+	 * <p>
+	 * 个人 agent 模式下把「任务已开始」也记进上下文：这样所有会话（包括自动创建的私聊会话）
+	 * 都能感知到自己名下的任务状态变化，而不只是结束那一刻（失败由 {@link #notifyToolStatus} 记录）。
+	 * </p>
+	 *
+	 * @param task 新任务
+	 */
+	@Override
+	protected void handleToolTaskCreated(com.khjxiaogu.aiwuxia.llm.toolcall.ToolTask task) {
+		if (!isPersonalMode() || task == null) {
+			return;
+		}
+		addStatus("<tool name=\"" + task.getToolName() + "\" task_id=\"" + task.getId()
+				+ "\" status=\"running\">任务已开始</tool>");
+	}
+
+	/** 会话是否处于个人 agent 模式（配置项 {@code personal}）。 */
+	public boolean isPersonalMode() {
+		return config != null && config.has("personal") && !config.get("personal").isJsonNull()
+				&& config.get("personal").isJsonPrimitive() && config.get("personal").getAsBoolean();
+	}
+
+	/**
+	 * 是否人格 agent 会话。
+	 * <p>
+	 * 多 agent 架构可以在用户与现有 agent 之间插入人格层；人格会话共享群/私聊标识，
+	 * 但不能被当成普通 agent 参与列举、移交或审批路由。基类返回 {@code false}，
+	 * 由人格会话覆盖。
+	 * </p>
+	 *
+	 * @return true 表示人格会话
+	 */
+	public boolean isPersonaSession() {
+		return false;
+	}
+
+	/**
 	 * 设置工具附件处理器（由聊天连接器注入）。
 	 *
 	 * @param handler 附件处理器，null 表示不发送附件

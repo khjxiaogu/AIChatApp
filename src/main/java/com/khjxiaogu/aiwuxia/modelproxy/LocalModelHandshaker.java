@@ -666,6 +666,10 @@ public class LocalModelHandshaker implements WebsocketEvents {
         String uid = channelUsers.remove(conn);
         channelFlags.remove(conn);
         Set<ModelType> types = channelModelTypes.remove(conn);
+        if (types != null && types.contains(ModelType.AUDIO)) {
+            System.err.println("[LocalModelDeploy] audio 客户端断开（语音模型会显示离线，直到重新接入）："
+                    + conn.remoteAddress() + " uid=" + (uid == null ? "(shared)" : uid));
+        }
         unregisterTypes(conn, uid, types);
         channelBalancer.forget(conn);
         // 连接断了：该连接上还没收到回执的取消请求按失败结束，任务本身保留（声明了 client_id
@@ -1018,6 +1022,10 @@ public class LocalModelHandshaker implements WebsocketEvents {
             old = Collections.emptySet();
         }
         String uid = channelUsers.get(conn);
+        if (old.contains(ModelType.AUDIO) && !requested.contains(ModelType.AUDIO)) {
+            System.err.println("[LocalModelDeploy] 连接主动撤销 audio 能力（语音模型会显示离线，直到重新声明）："
+                    + conn.remoteAddress() + " uid=" + (uid == null ? "(shared)" : uid));
+        }
         unregisterTypes(conn, uid, old);
         channelModelTypes.put(conn, requested);
         registerTypes(conn, uid, requested);

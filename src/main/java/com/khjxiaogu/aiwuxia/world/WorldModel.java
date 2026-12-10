@@ -7,17 +7,21 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonDeserializationContext;
 import com.google.gson.JsonDeserializer;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 
 /**
  * 世界模型：纯状态 + 只读查询，不依赖 MCP。
@@ -713,6 +717,159 @@ public class WorldModel {
         spent = 0;
     }
 
+    // ==================== 内置地图 / 额外地图 ====================
+
+    /**
+     * 连接签名：端点、花费与方向相同的连接视为同一条连接。
+     * <p>用于区分「种子里的内置连接」与「存档里的额外连接」；内置连接每次读档由种子重建，
+     * 不写进存档。无向连接的端点不区分先后（A↔B 与 B↔A 视为同一条），有向连接保留方向。</p>
+     */
+    private static String edgeKey(Edge edge) {
+        if (edge == null) {
+            return "";
+        }
+        String from = edge.from == null ? "" : edge.from;
+        String to = edge.to == null ? "" : edge.to;
+        if (!edge.directed && from.compareTo(to) > 0) {
+            String swap = from;
+            from = to;
+            to = swap;
+        }
+        return from + '\u0000' + to + '\u0000' + edge.cost + '\u0000' + (edge.directed ? '1' : '0');
+    }
+
+    /** 深拷贝当前模型（时钟、地图、角色等全部状态）；邻接表由边重建，开始日期一并复制。 */
+    public WorldModel copy() {
+        WorldModel copy = fromJson(toJson());
+        if (copy == null) {
+            copy = new WorldModel(worldId);
+        }
+        copy.startDate = startDate;
+        return copy;
+    }
+
+    /**
+     * 存档用 JSON 树：完整状态，但省略内置地图。
+     * <p>
+     * 内置地点/连接由应用种子在每次读档时重建，所以不写进存档；额外地点与额外连接
+     * （包括连接内置地点与额外地点的边）会保留。旧存档里残留的内置地点/连接不需要主动清理，
+     * 下一次保存时就不会再写回。
+     * </p>
+     *
+     * @param builtinBase 由种子构建的内置地图；为 null 时所有地图内容都按额外内容保留
+     * @return 可直接放进 {@code save.json} 的 world 对象
+     */
+    public JsonObject toSaveObject(WorldModel builtinBase) {
+        JsonObject root = new Gson().toJsonTree(this).getAsJsonObject();
+        Set<String> builtinPoiIds = builtinBase == null ? Collections.<String>emptySet()
+                : builtinBase.pois.keySet();
+        Set<String> builtinEdgeKeys = new HashSet<>();
+        if (builtinBase != null) {
+            for (Edge edge : builtinBase.edges) {
+                builtinEdgeKeys.add(edgeKey(edge));
+            }
+        }
+        JsonObject poisJson = root.getAsJsonObject("pois");
+        if (poisJson != null) {
+            for (String id : new ArrayList<>(poisJson.keySet())) {
+                if (builtinPoiIds.contains(id)) {
+                    poisJson.remove(id);
+                }
+            }
+        }
+        JsonElement edgesElement = root.get("edges");
+        if (edgesElement != null && edgesElement.isJsonArray()) {
+            JsonArray all = edgesElement.getAsJsonArray();
+            JsonArray kept = new JsonArray();
+            // toJsonTree 按 edges 列表顺序逐项输出，按下标对应即可判断每条边是否内置
+            for (int i = 0; i < edges.size() && i < all.size(); i++) {
+                if (!builtinEdgeKeys.contains(edgeKey(edges.get(i)))) {
+                    kept.add(all.get(i));
+                }
+            }
+            root.add("edges", kept);
+        }
+        return root;
+    }
+
+    /**
+     * 读档合并：以内置地图为基底，套用存档里的额外地点、额外连接与全部运行状态。
+     * <p>
+     * 存档里与内置地点同 id 的地点、以及与内置连接同签名的连接都视为旧存档里的内置地图残留，
+     * 直接丢弃（以内置定义为准）；其它地点/连接作为该存档的额外地图保留。旧存档不需要主动迁移，
+     * 读档时被丢弃的内置内容会在下次保存后自然消失。
+     * </p>
+     *
+     * @param builtinBase 由种子构建的内置地图，可为 null
+     * @param saved       从存档读出的世界，可为 null
+     * @return 合并后的世界；两者都为空时返回空世界
+     */
+    public static WorldModel mergeOver(WorldModel builtinBase, WorldModel saved) {
+        if (builtinBase == null && saved == null) {
+            return new WorldModel("world");
+        }
+        if (builtinBase == null) {
+            return saved;
+        }
+        if (saved == null) {
+            return builtinBase.copy();
+        }
+        WorldModel model = new WorldModel(saved.worldId == null || saved.worldId.isEmpty()
+                ? builtinBase.worldId
+                : saved.worldId);
+        // 地图：内置地点/连接优先，存档里的额外地点/连接追加在后面
+        model.pois.putAll(builtinBase.pois);
+        model.edges.addAll(builtinBase.edges);
+        Set<String> usedEdges = new HashSet<>();
+        for (Edge edge : builtinBase.edges) {
+            usedEdges.add(edgeKey(edge));
+        }
+        for (Poi poi : saved.pois.values()) {
+            if (poi == null || poi.id == null || poi.id.isEmpty() || model.pois.containsKey(poi.id)) {
+                continue;
+            }
+            model.pois.put(poi.id, poi);
+        }
+        for (Edge edge : saved.edges) {
+            if (edge == null || edge.from == null || edge.to == null || edge.from.equals(edge.to)
+                    || edge.cost <= 0) {
+                continue;
+            }
+            if (!model.pois.containsKey(edge.from) || !model.pois.containsKey(edge.to)) {
+                continue;
+            }
+            if (!usedEdges.add(edgeKey(edge))) {
+                continue;
+            }
+            model.edges.add(edge);
+        }
+        // 运行状态以存档为准（存档里的时钟、位置、显隐、场景参数等）
+        model.day = Math.max(1, saved.day);
+        model.period = saved.period == null ? Period.MORNING : saved.period;
+        if (saved.budgets != null && !saved.budgets.isEmpty()) {
+            model.budgets = new EnumMap<>(saved.budgets);
+        }
+        model.spent = Math.max(0, saved.spent);
+        model.absoluteAP = Math.max(0, saved.absoluteAP);
+        model.revision = saved.revision;
+        model.playerSpeechWithoutTime = Math.max(0, saved.playerSpeechWithoutTime);
+        model.pcId = saved.pcId;
+        if (saved.characters != null) {
+            model.characters = new LinkedHashMap<>(saved.characters);
+        }
+        // 角色停在已经不存在的地点（种子删掉了该地点）时回落到第一个地点，避免卡死
+        if (!model.pois.isEmpty()) {
+            String fallback = model.pois.keySet().iterator().next();
+            for (CharacterState c : model.characters.values()) {
+                if (c.poiId == null || !model.pois.containsKey(c.poiId)) {
+                    c.poiId = fallback;
+                }
+            }
+        }
+        model.rebuildAdjacency();
+        return model;
+    }
+
     // ==================== 序列化 ====================
 
     public String toJson() {
@@ -798,7 +955,7 @@ public class WorldModel {
         public Kind kind = Kind.NPC;
         public String poiId;
         public Presence presence = Presence.PRESENT;
-        /** 上次消耗 AP 的绝对时间；idle = absoluteAP - lastActionAP。 */
+        /** 累计消耗的可行动额度（AP）；idle = absoluteAP - lastActionAP。移动从这里扣，不推进世界时间。 */
         public int lastActionAP;
         public int stageOrder;
         public String brief = "";

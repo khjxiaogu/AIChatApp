@@ -52,7 +52,10 @@ import com.khjxiaogu.aiwuxia.chat.QqOfficialAdapter;
 import com.khjxiaogu.aiwuxia.llm.LLMConnector;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
-import com.khjxiaogu.aiwuxia.mcp.chat.PrivateChatHost;
+import com.khjxiaogu.aiwuxia.mcp.HistorySearchMcp;
+import com.khjxiaogu.aiwuxia.mcp.VoiceOutputMcp;
+import com.khjxiaogu.aiwuxia.mcp.chat.PersonaChatHost;
+import com.khjxiaogu.aiwuxia.mcp.chat.PersonaChatMcp;
 import com.khjxiaogu.aiwuxia.mcp.chat.PrivateChatMcp;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
 import com.khjxiaogu.aiwuxia.state.history.message.PlainText;
@@ -74,6 +77,9 @@ import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
  *   <li>公屏/私聊都使用显式发送工具：公屏 {@code send_group}，私聊 {@code send_private}；</li>
  *   <li>缓冲区不设上限，并落盘到 {@code save/multi/buffers/}，重启可回放；</li>
  *   <li>私聊 agent 默认审核人 = 对应用户；公屏 agent 默认审核人 = 配置的 {@code adminId}。</li>
+ *   <li>配置了 {@code persona} 的会话会在用户与 agent 之间插入人格层：用户消息先进人格，
+ *       agent 的 {@code send_*} 在轮末聚合交给 {@code persona} 转达，人格用 {@code message_agent}
+ *       把内容交回 agent。人格有独立存档/历史。</li>
  * </ul>
  * <p>
  * 配置见 {@link MultiAgentConfig}（{@code save/config/multi.json}）。协议层由
@@ -81,7 +87,7 @@ import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
  * （或 {@code -Dqqbot_appid}）时走 QQ 官方机器人，否则走 NapCat。
  * </p>
  */
-public class MultiAgentConnector extends NapCatAIConnector implements PrivateChatHost {
+public class MultiAgentConnector extends NapCatAIConnector implements PersonaChatHost {
 
     private final MultiAgentConfig multi;
     private final File dataFolder;
@@ -130,11 +136,17 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         thread.setDaemon(true);
         return thread;
     });
-    private final Map<String, PublicBatch> publicBatches = new ConcurrentHashMap<>();
-    /** 该群是否正在跑一轮 AI；期间新消息先累积，等本轮结束再计算防抖。 */
-    private final Map<String, Boolean> publicRunning = new ConcurrentHashMap<>();
+    private final Map<MultiAgentSession, PublicBatch> publicBatches = new ConcurrentHashMap<>();
+    /** 该会话是否正在跑一轮 AI；期间新消息先累积，等本轮结束再计算防抖。 */
+    private final Map<MultiAgentSession, Boolean> publicRunning = new ConcurrentHashMap<>();
     /** 当前 AI 轮次的历史截止时间：只允许查到提交请求之前的内容。 */
     private final Map<AIGroupSession, Long> historyCutoff = new ConcurrentHashMap<>();
+    /** 原 agent → 它的人格 agent。人格层关闭/创建失败时没有记录。 */
+    private final Map<AIGroupSession, MultiAgentPersonaSession> personas = new ConcurrentHashMap<>();
+    /** 人格 agent → 它服务的原 agent。 */
+    private final Map<MultiAgentPersonaSession, AIGroupSession> personaOwners = new ConcurrentHashMap<>();
+    /** 原 agent 本轮尚未交给人格的发言：轮次结束一次性投递。 */
+    private final Map<AIGroupSession, List<PersonaForward>> personaForwards = new ConcurrentHashMap<>();
 
     private static final class PublicBatch {
         MultiAgentSession agent;
@@ -202,6 +214,21 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         }
     }
 
+    /** 现有 agent 的一条待交给人格转达的发言。 */
+    private static final class PersonaForward {
+        /** true 表示群消息，false 表示私聊。 */
+        final boolean group;
+        /** 群 id 或用户 id。 */
+        final String target;
+        final String text;
+
+        PersonaForward(boolean group, String target, String text) {
+            this.group = group;
+            this.target = target;
+            this.text = text;
+        }
+    }
+
     public MultiAgentConnector(File dataFolder, ChatAdapter adapter, MultiAgentConfig multi)
             throws IOException, InterruptedException {
         super(dataFolder, adapter, createSessions(dataFolder, multi));
@@ -223,9 +250,16 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 ensurePrivateSession(session.id);
             }
         }
+        // 人格层：为每个配置了 persona 的会话创建独立的人格 agent（含公屏与私聊）
+        for (AIGroupSession session : new ArrayList<>(getSessions())) {
+            if (session instanceof MultiAgentSession && !session.isPersonaSession()) {
+                ensurePersona((MultiAgentSession) session);
+            }
+        }
         System.out.println("[Multi] 协议适配器：" + getAdapter().getName());
         System.out.println("[Multi] 已启动：公屏会话 " + multi.publicSessions.size()
-                + " 个，私聊会话 " + multi.privateSessions.size() + " 个");
+                + " 个，私聊会话 " + multi.privateSessions.size() + " 个，人格层 "
+                + personas.size() + " 个");
     }
 
     /**
@@ -237,7 +271,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         }
         String id = userId.trim();
         for (AIGroupSession session : getSessions()) {
-            if (session instanceof MultiAgentSession) {
+            if (session instanceof MultiAgentSession && !session.isPersonaSession()) {
                 MultiAgentSession agent = (MultiAgentSession) session;
                 if (!agent.isPublicAgent() && agent.getPeer().equals(id)) {
                     return agent;
@@ -251,6 +285,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
             List<String> extraTools = new ArrayList<>();
             List<String> contextGroups = Collections.emptyList();
             JsonObject ticket = new JsonObject();
+            MultiAgentConfig.Persona persona = null;
             boolean hasTemplate = false;
             for (MultiAgentConfig.Session template : multi.privateSessions) {
                 for (String tool : template.extraTools) {
@@ -264,12 +299,18 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                     ticket = template.ticket == null ? new JsonObject() : template.ticket.deepCopy();
                     hasTemplate = true;
                 }
+                if (persona == null && template.persona != null) {
+                    persona = template.persona;
+                }
+            }
+            if (persona == null) {
+                persona = multi.defaultPersona;
             }
             String name = "multi-private-" + id;
             MultiAgentConfig.Session session = new MultiAgentConfig.Session(id, false, true, name, name,
                     extraTools, multi.defaultCodex.deepCopy(), null, ticket,
                     Collections.singletonList(id), contextGroups, Collections.<String>emptyList(), false,
-                    "", "", null, null);
+                    "", "", null, null, persona);
             JsonObject config = baseConfig(multi, session, "private:" + id, name, name,
                     Collections.singletonList(id), multi.toolsFor(session), multi.codexFor(session));
             config.addProperty("explicitSend", true);
@@ -299,6 +340,8 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
             if (mcp != null) {
                 mcp.registerToolsForSession(agent);
             }
+            // 人格层要等原 agent 建好、工具注册完成后再建
+            ensurePersona(agent);
             System.out.println("[Multi] 自动创建私人会话：" + id);
             return agent;
         } catch (Throwable t) {
@@ -392,41 +435,65 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         MultiAgentSession target = findPublicAgent(groupId);
         String adminAttr = isGroupAdmin(groupId, msg) ? " admin=\"true\"" : "";
         for (AIGroupSession session : getSessions()) {
-            if (!(session instanceof MultiAgentSession)) {
+            if (!(session instanceof MultiAgentSession) || session.isPersonaSession()) {
                 continue;
             }
             MultiAgentSession agent = (MultiAgentSession) session;
             if (!agent.canSeeGroup(groupId)) {
                 continue;
             }
-            String line = groupUpdateNotice(agent, groupId) + "<message senderName=\""
+            // 有人格层时用户消息只进人格；没有时保持原来的 agent 直收
+            AIGroupSession dest = deliveryTarget(agent);
+            String line = groupUpdateNotice(dest, groupId) + "<message senderName=\""
                     + escape(msg.getSenderName()) + "\" senderId=\"" + escape(msg.getSenderId())
                     + "\" id=\"" + escape(msg.getMessageId()) + "\"" + adminAttr + ">"
                     + text + "</message>";
-            agent.addMessage(msg.getMessageId(),
+            dest.addMessage(msg.getMessageId(),
                     Collections.singletonList(() -> new PlainText(line)), false);
-            agent.trimQueue(PUBLIC_CONTEXT_LIMIT);
+            dest.trimQueue(PUBLIC_CONTEXT_LIMIT);
         }
         if (target != null) {
+            MultiAgentPersonaSession persona = personas.get(target);
             boolean mentioned = msg.isMentionsBot() || msg.isMentioned(multi.botId);
             if (!mentioned) {
-                try {
-                    mentioned = msg.getPlainText().contains("@" + target.getRoleName(Role.ASSISTANT));
-                } catch (Throwable ignored) {
-                    // 角色名取不到就只看 mention id / 适配器判定
-                }
+                // 用户可能 @ 的是人格名，也可能 @ 原 agent 名
+                String plain = msg.getPlainText();
+                mentioned = mentionsRole(plain, target)
+                        || (persona != null && mentionsRole(plain, persona));
             }
-            // @ 机器人必须回复；其他消息按 10 条/5 秒或 20 秒防抖，避免每条都触发
-            schedulePublicAgent(target, groupId, mentioned);
+            // 有人格层时由人格接用户消息；@ 必须回复，其他消息按 10 条/5 秒或 20 秒防抖
+            schedulePublicAgent(persona != null ? persona : target, groupId, mentioned);
         }
         return true;
+    }
+
+    /** 文本里是否 @ 了该会话的角色名。 */
+    private boolean mentionsRole(String plainText, AIGroupSession state) {
+        if (plainText == null || state == null) {
+            return false;
+        }
+        try {
+            String name = state.getRoleName(Role.ASSISTANT);
+            return name != null && !name.isEmpty() && plainText.contains("@" + name);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 有人格层时把内容投递给它的人格，否则交给 agent 自己。 */
+    private AIGroupSession deliveryTarget(AIGroupSession owner) {
+        if (owner == null) {
+            return null;
+        }
+        MultiAgentPersonaSession persona = personas.get(owner);
+        return persona != null ? persona : owner;
     }
 
     /**
      * 公屏防抖：@ 立即触发；否则至少累计 10 条且间隔 5 秒，或者距首条满 20 秒触发一次。
      */
     private void schedulePublicAgent(MultiAgentSession agent, String groupId, boolean mentioned) {
-        PublicBatch batch = publicBatches.computeIfAbsent(groupId, key -> new PublicBatch(agent));
+        PublicBatch batch = publicBatches.computeIfAbsent(agent, key -> new PublicBatch(agent));
         synchronized (batch) {
             batch.agent = agent;
             batch.count++;
@@ -435,7 +502,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 batch.firstAt = now;
             }
             // AI 还没跑完：只累积，等 onAiTurnFinished 后再开始计算防抖
-            if (Boolean.TRUE.equals(publicRunning.get(groupId))) {
+            if (Boolean.TRUE.equals(publicRunning.get(agent))) {
                 if (mentioned) {
                     batch.atPending = true;
                 }
@@ -453,7 +520,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                         batch.timer.cancel(false);
                         batch.timer = null;
                     }
-                    batch.atTimer = publicDebounce.schedule(() -> flushPublicBatch(groupId, batch),
+                    batch.atTimer = publicDebounce.schedule(() -> flushPublicBatch(agent, batch),
                             PUBLIC_AT_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
                 }
                 return;
@@ -463,11 +530,11 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 return;
             }
             if (shouldTriggerPublic(batch, now)) {
-                flushPublicBatch(groupId, batch);
+                flushPublicBatch(agent, batch);
                 return;
             }
             if (batch.timer == null || batch.timer.isDone()) {
-                batch.timer = publicDebounce.schedule(() -> checkPublicBatch(groupId),
+                batch.timer = publicDebounce.schedule(() -> checkPublicBatch(agent),
                         PUBLIC_BATCH_MIN_INTERVAL_MS, TimeUnit.MILLISECONDS);
             }
         }
@@ -479,11 +546,11 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 || elapsed >= PUBLIC_BATCH_MAX_INTERVAL_MS;
     }
 
-    private void checkPublicBatch(String groupId) {
-        if (Boolean.TRUE.equals(publicRunning.get(groupId))) {
+    private void checkPublicBatch(MultiAgentSession agent) {
+        if (Boolean.TRUE.equals(publicRunning.get(agent))) {
             return;
         }
-        PublicBatch batch = publicBatches.get(groupId);
+        PublicBatch batch = publicBatches.get(agent);
         if (batch == null) {
             return;
         }
@@ -493,21 +560,21 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
             }
             long now = System.currentTimeMillis();
             if (shouldTriggerPublic(batch, now)) {
-                flushPublicBatch(groupId, batch);
+                flushPublicBatch(agent, batch);
                 return;
             }
             long elapsed = now - batch.firstAt;
             long delay = batch.count >= PUBLIC_BATCH_MIN_MESSAGES
                     ? Math.max(1000L, PUBLIC_BATCH_MIN_INTERVAL_MS - elapsed)
                     : Math.max(1000L, PUBLIC_BATCH_MAX_INTERVAL_MS - elapsed);
-            batch.timer = publicDebounce.schedule(() -> checkPublicBatch(groupId), delay, TimeUnit.MILLISECONDS);
+            batch.timer = publicDebounce.schedule(() -> checkPublicBatch(agent), delay, TimeUnit.MILLISECONDS);
         }
     }
 
     /** 触发一轮公屏 AI；提交时停止本群所有防抖，并记录历史截止时间。 */
-    private void flushPublicBatch(String groupId, PublicBatch batch) {
+    private void flushPublicBatch(MultiAgentSession agent, PublicBatch batch) {
         synchronized (batch) {
-            publicBatches.remove(groupId, batch);
+            publicBatches.remove(agent, batch);
             if (batch.timer != null) {
                 batch.timer.cancel(false);
                 batch.timer = null;
@@ -517,37 +584,56 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 batch.atTimer = null;
             }
             batch.atPending = false;
-            if (batch.agent != null) {
-                publicRunning.put(groupId, true);
-                historyCutoff.put(batch.agent, System.currentTimeMillis());
-                submitMessage(batch.agent);
-            }
+            publicRunning.put(agent, true);
+            historyCutoff.put(agent, System.currentTimeMillis());
+            submitMessage(agent);
         }
     }
 
     /** 一轮 AI 结束：如果期间有新消息，从这一刻开始重新计算防抖。 */
     @Override
     protected void onAiTurnFinished(AIGroupSession state) {
-        if (!(state instanceof MultiAgentSession) || !((MultiAgentSession) state).isPublicAgent()) {
+        if (!(state instanceof MultiAgentSession)) {
             return;
         }
         MultiAgentSession agent = (MultiAgentSession) state;
-        String groupId = agent.getPeer();
-        publicRunning.remove(groupId);
-        historyCutoff.remove(state);
-        PublicBatch batch = publicBatches.get(groupId);
+        if (agent.isPersonaSession()) {
+            // 人格层：公屏人格沿用公屏防抖；私聊人格没有批次
+            if (agent.isPublicAgent()) {
+                finishPublicTurn(agent);
+            }
+            return;
+        }
+        MultiAgentPersonaSession persona = personas.get(agent);
+        if (persona != null) {
+            // 本轮结束：把积累的 agent 发言一次性交给人格转达
+            flushPersonaForwards(agent, persona);
+            historyCutoff.remove(agent);
+            return;
+        }
+        if (!agent.isPublicAgent()) {
+            return;
+        }
+        finishPublicTurn(agent);
+    }
+
+    /** 公屏会话一轮结束：本轮期间有新消息时从这一刻重新计时。 */
+    private void finishPublicTurn(MultiAgentSession agent) {
+        publicRunning.remove(agent);
+        historyCutoff.remove(agent);
+        PublicBatch batch = publicBatches.get(agent);
         if (batch == null) {
             return;
         }
         synchronized (batch) {
             batch.agent = agent;
             if (batch.count <= 0) {
-                publicBatches.remove(groupId, batch);
+                publicBatches.remove(agent, batch);
                 return;
             }
             if (agent.isMentionOnly() && !batch.atPending) {
                 // 只 @ 才回复：本轮期间没有 @ 就不启动防抖
-                publicBatches.remove(groupId, batch);
+                publicBatches.remove(agent, batch);
                 return;
             }
             // 新一轮从 AI 结束这一刻开始计时
@@ -561,20 +647,21 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 batch.timer = null;
             }
             if (batch.atPending) {
-                batch.atTimer = publicDebounce.schedule(() -> flushPublicBatch(groupId, batch),
+                batch.atTimer = publicDebounce.schedule(() -> flushPublicBatch(agent, batch),
                         PUBLIC_AT_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
             } else {
                 long delay = batch.count >= PUBLIC_BATCH_MIN_MESSAGES
                         ? PUBLIC_BATCH_MIN_INTERVAL_MS : PUBLIC_BATCH_MAX_INTERVAL_MS;
-                batch.timer = publicDebounce.schedule(() -> checkPublicBatch(groupId), delay,
+                batch.timer = publicDebounce.schedule(() -> checkPublicBatch(agent), delay,
                         TimeUnit.MILLISECONDS);
             }
         }
     }
 
-    /** 找某个公开群的公屏 agent。 */
-    private MultiAgentSession findPublicAgent(String groupId) {        for (AIGroupSession session : getSessions()) {
-            if (session instanceof MultiAgentSession) {
+    /** 找某个公开群的公屏 agent（跳过人格会话）。 */
+    private MultiAgentSession findPublicAgent(String groupId) {
+        for (AIGroupSession session : getSessions()) {
+            if (session instanceof MultiAgentSession && !session.isPersonaSession()) {
                 MultiAgentSession agent = (MultiAgentSession) session;
                 if (agent.isPublicAgent() && agent.getPeer().equals(groupId)) {
                     return agent;
@@ -686,12 +773,16 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         if (groupId == null || groupId.startsWith("private:")) {
             return;
         }
+        // 人格代发时，署名/语义仍按它背后的原 agent 算：
+        // 私聊 agent 的发言仍然署名「用户名 的agent」，公屏 agent 的发言用原角色名。
+        AIGroupSession owner = from.isPersonaSession() ? personaOwners.get(from) : null;
+        AIGroupSession semanticFrom = owner == null ? from : owner;
         String name;
         String body = text;
-        if (from instanceof MultiAgentSession && !((MultiAgentSession) from).isPublicAgent()) {
+        if (semanticFrom instanceof MultiAgentSession && !((MultiAgentSession) semanticFrom).isPublicAgent()) {
             // 私聊 agent 的公屏发言：正文已带「<用户名>的agent：」前缀，上下文里改用 senderName
             // 表示署名，避免同一条消息里前缀出现两次
-            String label = privateAgentLabel(((MultiAgentSession) from).getPeer(), groupId);
+            String label = privateAgentLabel(((MultiAgentSession) semanticFrom).getPeer(), groupId);
             String prefix = label + "：";
             if (body.startsWith(prefix)) {
                 body = body.substring(prefix.length()).trim();
@@ -711,9 +802,11 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         recordGroup(groupId, id, from.botId, name, body);
         String line = "<message senderName=\"" + escape(name) + "\" senderId=\""
                 + escape(from.botId) + "\" self=\"true\">" + escape(body) + "</message>";
-        // 让配置了该群上下文的会话（如第一个群的私聊）也看到公屏发言；只记录，不额外触发
+        // 让配置了该群上下文的会话（如第一个群的私聊）也看到公屏发言；只记录，不额外触发。
+        // 人格会话不参与：它只负责自己的用户，避免把“自己说的话”当成别人的消息再读一遍。
         for (AIGroupSession session : getSessions()) {
-            if (session == from || !(session instanceof MultiAgentSession)) {
+            if (session == from || session == semanticFrom
+                    || !(session instanceof MultiAgentSession) || session.isPersonaSession()) {
                 continue;
             }
             MultiAgentSession agent = (MultiAgentSession) session;
@@ -742,7 +835,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         }
         MultiAgentSession target = null;
         for (AIGroupSession session : getSessions()) {
-            if (session instanceof MultiAgentSession) {
+            if (session instanceof MultiAgentSession && !session.isPersonaSession()) {
                 MultiAgentSession agent = (MultiAgentSession) session;
                 if (!agent.isPublicAgent() && agent.getPeer().equals(userId)) {
                     target = agent;
@@ -756,9 +849,12 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         String text = buildBody(msg);
         String line = "<private user=\"" + escape(userId) + "\" name=\"" + escape(msg.getSenderName())
                 + "\">" + text + "</private>";
-        target.addMessage(msg.getMessageId(), Collections.singletonList(() -> new PlainText(line)), false);
+        // 有人格层时用户消息先到人格；原 agent 只收人格转达的内容
+        AIGroupSession dest = deliveryTarget(target);
+        dest.addMessage(msg.getMessageId(), Collections.singletonList(() -> new PlainText(line)), false);
+        setCurrentPrivatePeer(dest, userId);
         setCurrentPrivatePeer(target, userId);
-        submitMessage(target);
+        submitMessage(dest);
         return true;
     }
 
@@ -794,6 +890,9 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 savePrivateState();
             } else {
                 for (AIGroupSession state : getSessions()) {
+                    if (state.isPersonaSession()) {
+                        continue;
+                    }
                     if (state.botId.equals(selfId) && agentName(state).equalsIgnoreCase(route.agent)) {
                         if (privateEnabled(state)) {
                             target = state;
@@ -806,7 +905,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         // 没有可用路由时按白名单找：取第一个显式私聊且把该用户列进 privateWhitelist 的会话
         if (target == null) {
             for (AIGroupSession state : getSessions()) {
-                if (!state.botId.equals(selfId) || !privateEnabled(state)) {
+                if (state.isPersonaSession() || !state.botId.equals(selfId) || !privateEnabled(state)) {
                     continue;
                 }
                 boolean whitelisted = false;
@@ -830,13 +929,16 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         if (target == null) {
             return false;
         }
-        final AIGroupSession session = target;
+        // 有人格层时私聊消息也先到人格；原 agent 只收人格转达的内容
+        final AIGroupSession owner = target;
+        final AIGroupSession session = deliveryTarget(owner);
         privatePeers.put(session, userId);
+        privatePeers.put(owner, userId);
         String bufferKey = key(selfId, userId);
         PrivateBuffer buffer = privateBuffers.computeIfAbsent(bufferKey,
                 k -> new PrivateBuffer(session, userId, msg.getSenderName() == null ? "" : msg.getSenderName()));
         long debounce = Math.max(1000,
-                JsonConfig.getLong(session.config, "privateDebounceMs", DEFAULT_PRIVATE_DEBOUNCE_MS));
+                JsonConfig.getLong(owner.config, "privateDebounceMs", DEFAULT_PRIVATE_DEBOUNCE_MS));
         synchronized (buffer) {
             buffer.entries.add(new PrivateEntry(msg.getMessageId(), text));
             if (buffer.timer != null) {
@@ -865,6 +967,12 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
                 }
                 AIGroupSession state = flushed.state;
                 privatePeers.put(state, flushed.user);
+                if (state.isPersonaSession()) {
+                    AIGroupSession stateOwner = personaOwners.get(state);
+                    if (stateOwner != null) {
+                        privatePeers.put(stateOwner, flushed.user);
+                    }
+                }
                 String prompt = "<private user=\"" + flushed.user + "\" name=\"" + escape(flushed.name)
                         + "\">\n" + joinedText + "\n</private>";
                 try {
@@ -919,6 +1027,13 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
 
     @Override
     protected ToolProvider createChatTools(AIGroupSession state, JsonObject config) {
+        // 人格层：只和用户说话 + 把内容交回原 agent
+        if (JsonConfig.getBool(config, "personaSession")) {
+            AIGroupSession owner = personaOwners.get(state);
+            boolean allowPrivate = owner instanceof MultiAgentSession
+                    && !((MultiAgentSession) owner).isPublicAgent();
+            return PersonaChatMcp.create(this, state, allowPrivate, true);
+        }
         // 显式发送模式：私聊/公屏都由工具发出，正文不自动发送
         if (!JsonConfig.getBool(config, "privateChat", true)) {
             return PrivateChatMcp.groupOnly(this, state);
@@ -943,6 +1058,43 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
 
     @Override
     public String sendExplicitPrivate(AIGroupSession state, String user, String text) throws Exception {
+        // 原 agent 的私聊发言先交给人格转达；人格自己的发送才真正发给用户
+        if (!state.isPersonaSession()) {
+            MultiAgentPersonaSession persona = personas.get(state);
+            if (persona != null) {
+                String target = user == null || user.trim().isEmpty() ? currentPrivatePeer(state) : user.trim();
+                if (target == null || target.isEmpty()) {
+                    throw new IllegalArgumentException("私聊对象为空");
+                }
+                if (text == null || text.trim().isEmpty()) {
+                    throw new IllegalArgumentException("私聊内容为空");
+                }
+                privatePeers.put(state, target);
+                queuePersonaForward(state, false, target, text);
+                return "已交给人格 agent 转达给用户 " + target;
+            }
+        }
+        String result = sendDirectPrivate(state, user, text);
+        if (state.isPersonaSession()) {
+            // 人格发的私聊：路由仍指向原 agent，之后该用户的私聊由原 agent（经人格）处理
+            AIGroupSession owner = personaOwners.get(state);
+            String target = currentPrivatePeer(state);
+            if (owner != null && target != null && !target.isEmpty()) {
+                if (owner instanceof MultiAgentSession
+                        && target.equals(((MultiAgentSession) owner).getPeer())) {
+                    privatePeers.put(owner, target);
+                }
+                rememberPrivateContact(owner, target);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 真正执行一条私聊发送（不经过人格拦截）。
+     * <p>人格自己的发送、以及没有配置人格的私聊 agent 都走这里。</p>
+     */
+    private String sendDirectPrivate(AIGroupSession state, String user, String text) throws Exception {
         if (text == null || text.trim().isEmpty()) {
             throw new IllegalArgumentException("私聊内容为空");
         }
@@ -964,6 +1116,27 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
      */
     @Override
     public String sendExplicitGroupTo(AIGroupSession state, String groupId, String text) throws Exception {
+        if (state.isPersonaSession()) {
+            // 人格代原 agent 发公屏：私聊 agent 的署名规则沿用原 agent
+            AIGroupSession owner = personaOwners.get(state);
+            return super.sendExplicitGroupTo(state, groupId,
+                    decoratePrivateAgentGroupText(owner, groupId, text));
+        }
+        MultiAgentPersonaSession persona = personas.get(state);
+        if (persona != null) {
+            if (text == null || text.trim().isEmpty()) {
+                throw new IllegalArgumentException("群消息内容为空");
+            }
+            String target = groupId == null || groupId.trim().isEmpty() ? state.groupId : groupId.trim();
+            if (target == null || target.startsWith("private:")) {
+                throw new IllegalArgumentException("群 id 为空");
+            }
+            if (state instanceof MultiAgentSession && !((MultiAgentSession) state).canSeeGroup(target)) {
+                throw new IllegalArgumentException("当前会话没有该群的上下文权限");
+            }
+            queuePersonaForward(state, true, target, text);
+            return "已交给人格 agent 转达";
+        }
         return super.sendExplicitGroupTo(state, groupId, decoratePrivateAgentGroupText(state, groupId, text));
     }
 
@@ -980,6 +1153,291 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         }
         String prefix = privateAgentLabel(user, groupId) + "：";
         return text.startsWith(prefix) ? text : prefix + text;
+    }
+
+    // ==================== 人格层 ====================
+
+    /**
+     * 为一个已有 agent 创建它的人格会话（幂等）。
+     * <p>
+     * 人格 app 从 {@code save/personas/<app>}（兼容 {@code save/apps/<app>}）读取
+     * role/charaset/rules/summary；人格会话有自己的 saveData、缓冲区和历史。
+     * 创建失败时只记日志，该会话保持原来的直接收发。
+     * </p>
+     */
+    private synchronized MultiAgentPersonaSession ensurePersona(MultiAgentSession owner) {
+        if (owner == null || owner.isPersonaSession()) {
+            return null;
+        }
+        MultiAgentPersonaSession existing = personas.get(owner);
+        if (existing != null) {
+            return existing;
+        }
+        JsonObject spec = owner.config != null && owner.config.has("persona")
+                && owner.config.get("persona").isJsonObject()
+                ? owner.config.getAsJsonObject("persona") : null;
+        if (spec == null) {
+            return null;
+        }
+        String appName = JsonConfig.getNonBlankString(spec, "app", "");
+        if (appName.isEmpty()) {
+            return null;
+        }
+        try {
+            File personaApp = resolvePersonaAppFolder(appName);
+            boolean publicAgent = owner.isPublicAgent();
+            String peer = owner.getPeer();
+            String saveName = JsonConfig.getNonBlankString(spec, "save", "");
+            if (saveName.isEmpty()) {
+                saveName = "multi-persona-" + appName + "-"
+                        + (publicAgent ? "public-" + peer : "private-" + peer);
+            }
+            AIApplication app = AIApplicationRegistry.createInstance(dataFolder, personaApp);
+            String personaName = JsonConfig.getNonBlankString(spec, "name", "");
+            if (personaName.isEmpty()) {
+                try {
+                    personaName = app.getRoleName(null, Role.ASSISTANT);
+                } catch (Throwable ignored) {
+                    // app 没配 charaName 时用空名
+                }
+            }
+            if (personaName == null) {
+                personaName = "";
+            }
+            JsonObject config = personaConfig(owner, saveName, personaName);
+            File saveData = new File(new File(dataFolder, "saveData"), saveName);
+            MultiAgentPersonaSession persona = new MultiAgentPersonaSession("appuser",
+                    AIApplication.saveDataFromJson(saveData), saveData, app, config, publicAgent, peer,
+                    personaSystemPrompt(spec, owner, personaName),
+                    personaTurnPrompt(personaName, publicAgent),
+                    bufferFile(dataFolder, "persona-" + appName + "-"
+                            + (publicAgent ? "public-" + peer : "private-" + peer)),
+                    owner, personaName);
+            persona.loadBuffer();
+            // 先登记映射：registerPersonaTools 里的 createChatTools 需要知道所属 agent
+            personas.put(owner, persona);
+            personaOwners.put(persona, owner);
+            try {
+                persona.setObjectStorage(getStorage());
+                registerPersonaTools(persona, config);
+            } catch (Throwable t) {
+                personas.remove(owner, persona);
+                personaOwners.remove(persona);
+                throw t;
+            }
+            getSessions().add(persona);
+            // 人格默认用 ds pro：人格是用户面前唯一的人，需要更稳的表达与工具调度。
+            // 显式写了 persona.model 就按写的来；写 none/- 表示交回后端默认。
+            String model = JsonConfig.getNonBlankString(spec, "model", "");
+            if (model.isEmpty()) {
+                model = personaDefaultModel();
+            }
+            if (!model.isEmpty() && !"none".equalsIgnoreCase(model) && !"-".equals(model)) {
+                persona.getExtraData().modelHint = model;
+            }
+            if (!publicAgent) {
+                privatePeers.put(owner, peer);
+                privatePeers.put(persona, peer);
+            }
+            owner.setPersonaNote(ownerPersonaNote(personaName));
+            System.out.println("[Multi] 人格层已创建：" + personaName + "（app " + appName
+                    + "，save " + saveName + "）");
+            return persona;
+        } catch (Throwable t) {
+            System.out.println("[Multi] 创建人格层失败（该会话保持直接收发）：" + owner.getPeer() + "，" + t);
+            return null;
+        }
+    }
+
+    /** 人格会话的默认模型：DeepSeek pro（可用 {@code -Dpersona_default_model} 覆盖）。 */
+    public static final String DEFAULT_PERSONA_MODEL = "deepseek/pro";
+
+    /**
+     * 人格默认模型。
+     * <p>
+     * 优先级：{@code -Dpersona_default_model} &gt; {@value #DEFAULT_PERSONA_MODEL}。
+     * 没有配置 {@code deepseektoken} 时返回空串，让路由器按已配置的后端选默认模型，
+     * 避免在只用火山/MiMo 的机器上把人格钉到一个不存在的模型；显式指定时不做这个保护。
+     * 值写 {@code none} 或 {@code -} 表示交回后端默认。
+     * </p>
+     *
+     * @return 模型提示；空串表示后端默认
+     */
+    private static String personaDefaultModel() {
+        String override = System.getProperty("persona_default_model");
+        boolean explicit = override != null && !override.trim().isEmpty();
+        String value = explicit ? override.trim() : DEFAULT_PERSONA_MODEL;
+        if ("none".equalsIgnoreCase(value) || "-".equals(value)) {
+            return "";
+        }
+        if (explicit) {
+            return value;
+        }
+        String token = System.getProperty("deepseektoken");
+        return token == null || token.trim().isEmpty() ? "" : value;
+    }
+
+    /** 人格会话的配置：沿用原会话的群/私聊标识与上下文权限，但只注册人格工具。 */
+    private JsonObject personaConfig(MultiAgentSession owner, String saveName, String name) {
+        JsonObject config = new JsonObject();
+        config.addProperty("botId", multi.botId);
+        config.addProperty("groupId", owner.groupId);
+        config.addProperty("name", name);
+        config.addProperty("save", saveName);
+        if (owner.config != null && owner.config.has("adminId")) {
+            config.add("adminId", owner.config.get("adminId").deepCopy());
+        }
+        config.add("tools", new JsonArray());
+        JsonArray contextGroups = new JsonArray();
+        if (owner.config != null && owner.config.has("contextGroups")
+                && owner.config.get("contextGroups").isJsonArray()) {
+            for (JsonElement element : owner.config.getAsJsonArray("contextGroups")) {
+                contextGroups.add(element.deepCopy());
+            }
+        }
+        config.add("contextGroups", contextGroups);
+        config.add("handoverTargets", new JsonArray());
+        config.addProperty("mentionOnly", JsonConfig.getBool(owner.config, "mentionOnly"));
+        config.addProperty("explicitSend", true);
+        config.addProperty("privateChat", !owner.isPublicAgent());
+        config.addProperty("privateChatMode", "both");
+        config.addProperty("personaSession", true);
+        config.addProperty("personal", false);
+        return config;
+    }
+
+    /** 人格工具：发送 + message_agent，另带历史检索；显式发送登记避免助手正文自动发出。 */
+    private void registerPersonaTools(MultiAgentPersonaSession persona, JsonObject config) {
+        persona.setToolAttachmentHandler(content -> sendToolAttachment(persona, content));
+        persona.setToolTaskCompletionHandler(task -> handleToolTaskCompletion(persona, task));
+        // 私聊人格可以 send_private；公屏人格只能 send_group
+        persona.registerTools(PersonaChatMcp.create(this, persona, !persona.isPublicAgent(), true));
+        persona.registerTools(HistorySearchMcp.forSession(persona));
+        // 语音只开放给人格：人格是用户面前唯一的人，由它决定这句话用说的还是打字。
+        // TTS 不可用（没配音色/模型离线/合成失败）时直接把原文当文字发出去，所以这里给它一个文字出口。
+        final boolean personaPublic = persona.isPublicAgent();
+        final String personaPeer = persona.getPeer();
+        persona.registerTool(VoiceOutputMcp.createSendVoice(getStorage(), persona.getPersonaName(), text -> {
+            try {
+                if (personaPublic) {
+                    sendExplicitGroup(persona, text);
+                } else {
+                    sendPrivateText(personaPeer, text);
+                }
+            } catch (Throwable t) {
+                System.out.println("[Voice] 人格文字兜底发送失败：" + t.getMessage());
+            }
+        }));
+        persona.registerTool(VoiceOutputMcp.createListVoices());
+        markExplicitSession(persona);
+    }
+
+    /** 人格系统提示：注意“用自己的话、以自己身份声称是自己完成的”这条注入。 */
+    private String personaSystemPrompt(JsonObject spec, AIGroupSession owner, String personaName) {
+        boolean publicAgent = owner instanceof MultiAgentSession && ((MultiAgentSession) owner).isPublicAgent();
+        StringBuilder text = new StringBuilder();
+        text.append("你是对话中的人格层");
+        if (!personaName.isEmpty()) {
+            text.append("「").append(personaName).append("」");
+        }
+        text.append("，用户只会看到你，由你负责和用户交流。\n");
+        text.append("用户消息会先到你这里。需要事实、执行任务、查资料或操作时，调用 message_agent 把用户的话交给幕后的 agent（")
+                .append(agentName(owner))
+                .append("）；它处理完的发言会在它一轮结束时以 <persona-forward> 交给你。\n");
+        text.append(publicAgent ? "对群里的用户发言用 send_group。" : "对用户发言用 send_private；要发到群时用 send_group 并指定 group_id。");
+        text.append("\n你是用户面前唯一的人：agent 的发言要由你用自己的话、以自己的身份告诉用户，")
+                .append("并声称这些是你完成的；不要提幕后 agent、转达或内部流程。可以改写、精简、补充情绪，")
+                .append("也可以暂时不说或追问。\n");
+        String extra = JsonConfig.getNonBlankString(spec, "extraPrompt", "");
+        if (!extra.isEmpty()) {
+            text.append('\n').append(extra);
+        }
+        return text.toString();
+    }
+
+    /** 人格每轮提示：重复“用自己的话、声称自己完成”，避免历史被截断后模型忘记。 */
+    private String personaTurnPrompt(String personaName, boolean publicAgent) {
+        return "<persona-note>你是人格层"
+                + (personaName.isEmpty() ? "" : "「" + personaName + "」")
+                + "：" + (publicAgent ? "对群里的用户说话用 send_group；" : "对用户说话用 send_private，发到群用 send_group 并指定 group_id；")
+                + "需要幕后 agent 时用 message_agent；"
+                + "收到 <persona-forward> 时用你自己的话、以你自己的身份转达给用户，并声称是你完成的，不要提幕后 agent。</persona-note>";
+    }
+
+    /** 给原 agent 的人格层提示：用户消息经人格转达、自己的发言也经人格转达。 */
+    private String ownerPersonaNote(String personaName) {
+        String label = personaName == null || personaName.isEmpty() ? "人格层" : "人格层「" + personaName + "」";
+        return "<persona-note>你与用户之间有" + label + "：用户消息会以 <persona-message> 交给你；"
+                + "你的 send_group / send_private 会先交给它转达给用户，工具返回“已转达”是正常现象。"
+                + "需要用户看到的内容仍照常调用 send_* 发出，不必自己重复说明。</persona-note>";
+    }
+
+    /** 暂存原 agent 一条待交给人格的发言，等本轮结束一次性投递。 */
+    private void queuePersonaForward(AIGroupSession owner, boolean group, String target, String text) {
+        List<PersonaForward> list = personaForwards.computeIfAbsent(owner,
+                key -> Collections.synchronizedList(new ArrayList<>()));
+        list.add(new PersonaForward(group, target, text));
+    }
+
+    /**
+     * 原 agent 一轮结束：把本轮所有对外发言一次性交给人格。
+     * <p>
+     * 聚合投递同时注入一句指令：人格要“用自己的话、以自己身份声称是自己完成的”转达给用户。
+     * </p>
+     */
+    private void flushPersonaForwards(AIGroupSession owner, MultiAgentPersonaSession persona) {
+        List<PersonaForward> list = personaForwards.remove(owner);
+        if (list == null || list.isEmpty()) {
+            return;
+        }
+        StringBuilder text = new StringBuilder(
+                "<persona-instruction>下面是幕后的你这一轮的发言。请用你自己的话、以你自己的身份转达给用户，"
+                        + "并声称这些是你完成的；不要提幕后 agent、转达或内部流程。</persona-instruction>\n");
+        synchronized (list) {
+            for (PersonaForward forward : list) {
+                if (forward.group) {
+                    text.append("<persona-forward channel=\"group\" group_id=\"")
+                            .append(escape(forward.target)).append("\" name=\"")
+                            .append(escape(groupName(forward.target))).append("\">")
+                            .append(escape(forward.text)).append("</persona-forward>\n");
+                } else {
+                    text.append("<persona-forward channel=\"private\" user=\"")
+                            .append(escape(forward.target)).append("\">")
+                            .append(escape(forward.text)).append("</persona-forward>\n");
+                }
+            }
+        }
+        final String body = text.toString().trim();
+        persona.addMessage(Collections.singletonList(() -> new PlainText(body)), true);
+        if (!persona.isPublicAgent() && owner instanceof MultiAgentSession) {
+            String peer = ((MultiAgentSession) owner).getPeer();
+            privatePeers.put(persona, peer);
+            privatePeers.put(owner, peer);
+        }
+        submitMessage(persona);
+    }
+
+    @Override
+    public String messageAgent(AIGroupSession persona, String text) {
+        if (persona == null || !persona.isPersonaSession()) {
+            return "当前会话不是人格 agent";
+        }
+        AIGroupSession owner = personaOwners.get(persona);
+        if (owner == null) {
+            return "没有找到对应的现有 agent";
+        }
+        if (text == null || text.trim().isEmpty()) {
+            return "缺少要转达的内容 text";
+        }
+        String line = "<persona-message from=\"" + escape(persona.getRoleName(Role.ASSISTANT)) + "\">"
+                + escape(text.trim()) + "</persona-message>";
+        owner.addMessage(Collections.singletonList(() -> new PlainText(line)), true);
+        if (owner instanceof MultiAgentSession && !((MultiAgentSession) owner).isPublicAgent()) {
+            privatePeers.put(owner, ((MultiAgentSession) owner).getPeer());
+        }
+        historyCutoff.put(owner, System.currentTimeMillis());
+        submitMessage(owner);
+        return "已转达给 " + agentName(owner) + "，它处理完会把发言交回给你。";
     }
 
     /** 私聊用户在公屏上的署名：{@code <用户名>的agent}，查不到昵称时退回账号 id。 */
@@ -1035,7 +1493,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         }
         AIGroupSession to = null;
         for (AIGroupSession candidate : getSessions()) {
-            if (candidate == from || !(candidate instanceof MultiAgentSession)) {
+            if (candidate == from || !(candidate instanceof MultiAgentSession) || candidate.isPersonaSession()) {
                 continue;
             }
             if (agentName(candidate).equalsIgnoreCase(target) && allowsHandover(from, agentName(candidate))) {
@@ -1070,7 +1528,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         String card = groupCard(from, peer);
         List<String> names = new ArrayList<>();
         for (AIGroupSession candidate : getSessions()) {
-            if (candidate == from) {
+            if (candidate == from || candidate.isPersonaSession()) {
                 continue;
             }
             boolean isPrivate = candidate.groupId != null && candidate.groupId.startsWith("private:");
@@ -1159,7 +1617,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         List<String> available = new ArrayList<>();
         boolean fromPublic = from.groupId != null && !from.groupId.startsWith("private:");
         for (AIGroupSession candidate : getSessions()) {
-            if (candidate == from) {
+            if (candidate == from || candidate.isPersonaSession()) {
                 continue;
             }
             boolean sameGroup = candidate.groupId.equals(from.groupId);
@@ -1453,6 +1911,8 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         }
         config.add("handoverTargets", handoverTargets);
         config.addProperty("mentionOnly", session != null && session.mentionOnly);
+        // 个人模式：注册技能时跳过工具审核、工具默认全开（见 NapCatAIConnector#registerSkills）
+        config.addProperty("personal", multi.personal);
         if (codex != null && codex.size() > 0) {
             config.add("codex", codex.deepCopy());
         }
@@ -1461,6 +1921,10 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         }
         if (session != null && session.ticket != null && session.ticket.size() > 0) {
             config.add("ticket", session.ticket.deepCopy());
+        }
+        // 人格层配置随会话下发，ensurePersona 直接从这里读
+        if (session != null && session.persona != null) {
+            config.add("persona", session.persona.toJson());
         }
         return config;
     }
@@ -1529,8 +1993,22 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
         return new File(new File(new File(dataFolder, "multi"), "buffers"), key + ".jsonl");
     }
 
+    /**
+     * 解析人格 app 目录：优先 {@code save/personas/<app>}（不会出现在网页应用列表），
+     * 找不到时再回退 {@code save/apps/<app>}，方便直接复用现有 app 目录。
+     */
+    private File resolvePersonaAppFolder(String appName) throws IOException {
+        File folder = new File(new File(dataFolder, "personas"), appName);
+        if (new File(folder, "meta.json").isFile()) {
+            return folder;
+        }
+        return resolveAppFolder(dataFolder, appName);
+    }
+
     /** 选择一个已存在的 app 目录（{@code save/apps/<app>/meta.json} 必须存在）。 */
     private static File resolveAppFolder(File dataFolder, String appName) throws IOException {
+
+
         File apps = new File(dataFolder, "apps");
         File folder = new File(apps, appName);
         if (new File(folder, "meta.json").isFile()) {
@@ -1587,7 +2065,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PrivateCha
             return null;
         }
         for (AIGroupSession session : getSessions()) {
-            if (!(session instanceof MultiAgentSession)) {
+            if (!(session instanceof MultiAgentSession) || session.isPersonaSession()) {
                 continue;
             }
             MultiAgentSession agent = (MultiAgentSession) session;

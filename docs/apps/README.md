@@ -27,7 +27,7 @@
 
 | 词 | 是什么 | 谁创建 |
 |---|---|---|
-| **类型** | 一套玩法逻辑，共 8 种：`talk`/`galgame`/`trpg`/`group`/`wuxia`/`write`/`sql`/`custom` | 程序内置，**只能在其中选** |
+| **类型** | 一套玩法逻辑，共 9 种：`talk`/`galgame`/`trpg`/`group`/`wuxia`/`write`/`sql`/`custom`/`persona`（`persona` 只供多 agent 人格层使用，没有独立页面） | 程序内置，**只能在其中选** |
 | **应用 / 应用ID** | 一个目录 `save/apps/<应用ID>/`，里面是 `meta.json` + 提示词 | 你建 |
 | **对话 / 对话ID** | 一次会话，存成 `save/saveData/<对话ID>.json` | 用户开新对话时自动建 |
 

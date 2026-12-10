@@ -177,7 +177,8 @@ public final class MultiAgentMcp {
             return;
         }
         MultiAgentSession agent = (MultiAgentSession) session;
-        if (agent.isPublicAgent()) {
+        // 人格会话不持有用户令牌工具：令牌只属于用户本人的私聊 agent
+        if (agent.isPersonaSession() || agent.isPublicAgent()) {
             return;
         }
         String uid = agent.getPeer();

@@ -376,8 +376,11 @@ public class VoiceModelHandler {
 
 	public static void init(File dataFolder) throws JsonSyntaxException, IOException {
 		models=new ArrayList<>();
-		if(System.getProperty("localVoiceToken")!=null)
+		if(System.getProperty("localVoiceToken")!=null) {
 			models.add(new LocalVoiceApi(dataFolder));
+			// 同一套本地音频、第二个标注后端（提示词与标注模型不同，默认 DeepSeek Flash）
+			models.add(new LocalVoiceFlashApi(dataFolder));
+		}
 		if(System.getProperty("mimotoken")!=null)
 			models.add(new MimoVoiceApi(dataFolder));
 		if(System.getProperty("volcsecret")!=null)

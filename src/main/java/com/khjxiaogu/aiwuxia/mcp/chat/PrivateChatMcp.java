@@ -72,7 +72,7 @@ public final class PrivateChatMcp {
 	}
 
 	/** 给指定 QQ 发私聊。 */
-	private static ToolData sendPrivate(final PrivateChatHost connector, final AIGroupSession state) {
+	static ToolData sendPrivate(final PrivateChatHost connector, final AIGroupSession state) {
 		return new ToolData.Builder("send_private",
 				"给用户发一条 QQ 私聊。**你的正文不会自动发出，必须调用本工具**。"
 						+ "user 省略时发给当前正在私聊你的用户；对方会因此被临时加入私聊白名单。")

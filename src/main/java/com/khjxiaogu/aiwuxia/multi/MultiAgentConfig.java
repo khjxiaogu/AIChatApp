@@ -62,13 +62,25 @@ import com.khjxiaogu.aiwuxia.utils.FileUtil;
  *       "ticket": { "libraryId": "tickets", "wakeOnNotify": true }
  *     }
  *   ],
+ *   "persona": {
+ *     "app": "multi-persona-yfy",
+ *     "name": "姚枫怡",
+ *     "model": "deepseek/flash",
+ *     "extraPrompt": "说话简短、有点傲娇。"
+ *   },
  *   "privateSessions": [
  *     {
  *       "userId": "345678",
  *       "enabled": true,
  *       "extraTools": ["codex"],
  *       "codex": { "cwd": "D:\\projects\\project-user" },
- *       "promptFile": "users/345678.txt"
+ *       "promptFile": "users/345678.txt",
+ *       "persona": { "app": "multi-persona-yfy", "name": "姚枫怡" }
+ *     },
+ *     {
+ *       "userId": "112233",
+ *       "enabled": true,
+ *       "persona": false
  *     }
  *   ]
  * }
@@ -105,12 +117,14 @@ public final class MultiAgentConfig {
         public final String injectPromptFile;
         /** 会话专属的每轮注入内容；null 表示沿用全局 {@link MultiAgentConfig#injectPrompt}，空串表示不注入。 */
         public final String injectPrompt;
+        /** 该会话的人格 agent 配置；null 表示这个会话不插入人格层。 */
+        public final Persona persona;
 
         Session(String id, boolean publicSession, boolean enabled, String name, String save,
                 List<String> extraTools, JsonObject codex, JsonObject docLibrary, JsonObject ticket,
                 List<String> adminIds, List<String> contextGroups, List<String> handoverTargets,
                 boolean mentionOnly, String promptFile, String prompt,
-                String injectPromptFile, String injectPrompt) {
+                String injectPromptFile, String injectPrompt, Persona persona) {
             this.id = id;
             this.publicSession = publicSession;
             this.enabled = enabled;
@@ -128,6 +142,61 @@ public final class MultiAgentConfig {
             this.prompt = prompt;
             this.injectPromptFile = injectPromptFile;
             this.injectPrompt = injectPrompt;
+            this.persona = persona;
+        }
+    }
+
+    /**
+     * 人格 agent 的配置。
+     * <p>
+     * 人格层插在“现有 agent”与“用户”之间：用户消息先到人格，人格用发送工具与用户交流，
+     * 需要现有 agent 处理时用 {@code message_agent} 转交；现有 agent 的发言由人格转达给用户。
+     * </p>
+     * <p>
+     * {@code app} 指向一个 app 目录（优先 {@code save/personas/<app>}，也兼容
+     * {@code save/apps/<app>}；{@code meta.json} 类型为 {@code persona}），
+     * 该目录下的 {@code role.txt}/{@code charaset.txt}/{@code rules.txt}/{@code summary.txt}
+     * 与 CharaTalk 的角色设定文件一致；人格的历史、缓冲区分开保存。
+     * </p>
+     */
+    public static final class Persona {
+        /** 人格 app 目录名（优先 {@code save/personas/<app>}，兼容 {@code save/apps/<app>}）。 */
+        public final String app;
+        /** 人格显示名；为空时用 app meta.json 的 {@code charaName}。 */
+        public final String name;
+        /** 人格存档名；为空时按 app + 公屏/私聊目标自动生成。 */
+        public final String save;
+        /** 人格使用的模型标识；为空时用默认路由。 */
+        public final String model;
+        /** 追加到人格系统提示词末尾的额外设定。 */
+        public final String extraPrompt;
+
+        Persona(JsonObject json) {
+            this.app = JsonConfig.getNonBlankString(json, "app", "");
+            this.name = JsonConfig.getNonBlankString(json, "name", "");
+            this.save = JsonConfig.getNonBlankString(json, "save", "");
+            this.model = JsonConfig.getNonBlankString(json, "model", "");
+            this.extraPrompt = JsonConfig.getNonBlankString(json, "extraPrompt", "");
+        }
+
+        /** 序列化回会话配置，供连接器创建人格会话时读取。 */
+        public JsonObject toJson() {
+            JsonObject json = new JsonObject();
+            json.addProperty("enabled", true);
+            json.addProperty("app", app);
+            if (!name.isEmpty()) {
+                json.addProperty("name", name);
+            }
+            if (!save.isEmpty()) {
+                json.addProperty("save", save);
+            }
+            if (!model.isEmpty()) {
+                json.addProperty("model", model);
+            }
+            if (!extraPrompt.isEmpty()) {
+                json.addProperty("extraPrompt", extraPrompt);
+            }
+            return json;
         }
     }
 
@@ -139,6 +208,14 @@ public final class MultiAgentConfig {
     public final List<String> defaultTools;
     /** 是否在收到未配置用户的私聊时自动创建私人会话。 */
     public final boolean autoCreatePrivate;
+    /**
+     * 个人 agent 模式：所有私聊共用同一套配置与权限，无需管理员/白名单，工具默认全开。
+     * <p>
+     * 开启后：{@code autoCreatePrivate} 强制为 true；{@code defaultTools} 为空时视为「全部工具」；
+     * 工具审核关闭；每个私聊用户仍然是自己的管理员（审批只发给他本人）。
+     * </p>
+     */
+    public final boolean personal;
     /** 默认 Codex 配置，会话的 codex 覆盖同名项。 */
     public final JsonObject defaultCodex;
     /** 公屏会话。 */
@@ -157,6 +234,10 @@ public final class MultiAgentConfig {
     public final String injectPromptFile;
     /** 每轮注入的全局提示词内容；没有文件时为空串。 */
     public final String injectPrompt;
+    /** 顶层 {@code persona} 原始配置；null 表示没有配置默认人格。 */
+    public final JsonObject personaJson;
+    /** 顶层默认人格；null 表示没有人格层或配置无效。 */
+    public final Persona defaultPersona;
     /** NapCat WebSocket 地址；为空时用 -Dnapcat_url。 */
     public final String napcatUrl;
     /** NapCat token；为空时用 -Dnapcat_token。 */
@@ -179,10 +260,19 @@ public final class MultiAgentConfig {
     private MultiAgentConfig(JsonObject json, File dataFolder) {
         this.botId = JsonConfig.getNonBlankString(json, "botId", "");
         this.app = JsonConfig.getNonBlankString(json, "app", "group");
-        this.defaultTools = JsonConfig.getStringList(json, "defaultTools");
-        this.autoCreatePrivate = json.has("autoCreatePrivate") && !json.get("autoCreatePrivate").isJsonNull()
+        this.personal = json.has("personal") && !json.get("personal").isJsonNull()
+                && json.get("personal").isJsonPrimitive() && json.get("personal").getAsBoolean();
+        List<String> configuredTools = JsonConfig.getStringList(json, "defaultTools");
+        // 个人模式：不配 tools 就等于「全部工具开放」
+        if (this.personal && configuredTools.isEmpty()) {
+            configuredTools = Collections.singletonList("*");
+        }
+        this.defaultTools = configuredTools;
+        boolean autoPrivate = json.has("autoCreatePrivate") && !json.get("autoCreatePrivate").isJsonNull()
                 && json.get("autoCreatePrivate").isJsonPrimitive()
                 && json.get("autoCreatePrivate").getAsBoolean();
+        // 个人模式：任何私聊都自动建立同一套会话
+        this.autoCreatePrivate = autoPrivate || this.personal;
         this.defaultCodex = object(json, "defaultCodex");
         String promptDir = JsonConfig.getNonBlankString(json, "promptDir", "multi-prompts");
         this.promptFolder = new File(new File(dataFolder, "config"), promptDir);
@@ -193,6 +283,8 @@ public final class MultiAgentConfig {
         String injectFile = JsonConfig.getString(json, "injectPromptFile");
         this.injectPromptFile = injectFile == null ? "inject.txt" : injectFile.trim();
         this.injectPrompt = firstNonEmpty(readPrompt(this.injectPromptFile), "");
+        this.personaJson = JsonConfig.getObject(json, "persona");
+        this.defaultPersona = readPersona(this.personaJson);
         this.publicSessions = readSessions(json, "publicSessions", true);
         this.privateSessions = readSessions(json, "privateSessions", false);
         this.napcatUrl = JsonConfig.getNonBlankString(json, "napcatUrl", System.getProperty("napcat_url", ""));
@@ -281,7 +373,9 @@ public final class MultiAgentConfig {
 
     /** 配置是否可用。 */
     public boolean isUsable() {
-        return !botId.isEmpty() && (!publicSessions.isEmpty() || !privateSessions.isEmpty());
+        // 个人模式不要求预先列会话：私聊按需自动创建
+        return !botId.isEmpty()
+                && (personal || !publicSessions.isEmpty() || !privateSessions.isEmpty());
     }
 
     public static MultiAgentConfig load(File dataFolder) {
@@ -348,9 +442,56 @@ public final class MultiAgentConfig {
             sessions.add(new Session(id, publicSession, enabled, name, save, extraTools, codex,
                     object(item, "docLibrary"), object(item, "ticket"), admins, contextGroups,
                     handoverTargets, mentionOnly, promptFile, prompt,
-                    injectPromptFile, injectPrompt));
+                    injectPromptFile, injectPrompt, personaForItem(item)));
         }
         return Collections.unmodifiableList(sessions);
+    }
+
+    // ==================== 人格配置 ====================
+
+    /**
+     * 解析一个会话最终生效的人格配置。
+     * <p>
+     * {@code persona: false} 关闭；{@code persona: true} 或省略时沿用全局；
+     * {@code persona: {...}} 在全局基础上按键覆盖（顶层没配时就是独立配置）。
+     * </p>
+     */
+    private Persona personaForItem(JsonObject item) {
+        if (item == null || !item.has("persona") || item.get("persona").isJsonNull()) {
+            return defaultPersona;
+        }
+        JsonElement element = item.get("persona");
+        if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isBoolean()) {
+            return element.getAsBoolean() ? defaultPersona : null;
+        }
+        if (!element.isJsonObject()) {
+            return defaultPersona;
+        }
+        return readPersona(mergePersona(personaJson, element.getAsJsonObject()));
+    }
+
+    /** 顶层人格配置与会话级覆盖合并；返回副本，不修改原配置。 */
+    private static JsonObject mergePersona(JsonObject base, JsonObject override) {
+        JsonObject merged = base == null ? new JsonObject() : base.deepCopy();
+        if (override != null) {
+            for (Map.Entry<String, JsonElement> entry : override.entrySet()) {
+                merged.add(entry.getKey(), entry.getValue().deepCopy());
+            }
+        }
+        return merged;
+    }
+
+    /** 从 JSON 解析人格配置；缺 app 或显式关闭时返回 null（该会话保持直接收发）。 */
+    private static Persona readPersona(JsonObject json) {
+        if (json == null || !JsonConfig.getBool(json, "enabled", true)) {
+            return null;
+        }
+        Persona persona = new Persona(json);
+        if (persona.app.isEmpty()) {
+            System.out.println("[Multi] persona 配置缺少 app，已跳过人格层");
+            return null;
+        }
+        return persona;
     }
 
     // ==================== 提示词/配置读取 ====================
