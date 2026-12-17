@@ -84,6 +84,9 @@ import com.khjxiaogu.aiwuxia.codex.CodexConfig;
 import com.khjxiaogu.aiwuxia.codex.CodexReviewHandler;
 import com.khjxiaogu.aiwuxia.codex.CodexRuntime;
 import com.khjxiaogu.aiwuxia.codex.CodexService;
+import com.khjxiaogu.aiwuxia.subagent.CodeExploreConfig;
+import com.khjxiaogu.aiwuxia.subagent.CodeExploreManager;
+import com.khjxiaogu.aiwuxia.subagent.CodeExploreMcp;
 import com.khjxiaogu.aiwuxia.llm.LLMConnector;
 import com.khjxiaogu.aiwuxia.llm.ModelRouteException;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
@@ -125,6 +128,7 @@ import com.khjxiaogu.aiwuxia.mcp.SDXLMcp.LoraConfigurations;
 import com.khjxiaogu.aiwuxia.mcp.SeedreamMcp;
 import com.khjxiaogu.aiwuxia.mcp.SvsMcp;
 import com.khjxiaogu.aiwuxia.mcp.QwenLocalModelMcp;
+import com.khjxiaogu.aiwuxia.multi.MultiAgentSession;
 import com.khjxiaogu.aiwuxia.objectstorage.Base64IdStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.DelegatingStorage;
 import com.khjxiaogu.aiwuxia.objectstorage.LocalStorage;
@@ -464,8 +468,9 @@ public class NapCatAIConnector implements GroupChatHost {
 						continue;
 					}
 					String senderid = msg.getSenderId();
-					// 忽略机器人自己发的消息
-					if (Objects.equals(senderid, state.botId)) {
+					// 忽略机器人自己发的消息（senderId 可能是账号或 openid，selfId 兜底）
+					if (Objects.equals(senderid, state.botId)
+							|| (selfId != null && !selfId.isEmpty() && Objects.equals(selfId, senderid))) {
 						continue;
 					}
 					boolean containsAtMe = atMe;
@@ -518,6 +523,10 @@ public class NapCatAIConnector implements GroupChatHost {
 								}
 								return new PlainText(summary);
 							});
+						} else if (content instanceof IncomingContent.VideoBlock) {
+							// 非 MultiAgent 的群聊仍用占位文字，不下载视频。
+							hasText = true;
+							mes.add(() -> new PlainText("（视频）"));
 						} else if (content instanceof IncomingContent.FileBlock) {
 							// 群文件只给出引用，不在这里下载：文件可能很大，交给 download_group_file 按需取用
 							IncomingContent.FileBlock file = (IncomingContent.FileBlock) content;
@@ -579,6 +588,9 @@ public class NapCatAIConnector implements GroupChatHost {
 				// 处理私聊事件：审批/询问答复优先消费；其余交给多 agent 扩展点（基类不做私聊接管）
 				String text = message.getPlainText();
 				if (text.isEmpty()) {
+					if (message.getContents().stream().anyMatch(IncomingContent.VideoBlock.class::isInstance)) {
+						handleMultiPrivateMessage(message);
+					}
 					return;
 				}
 				// 平台不提供自身账号时用 null 表示“未知”，而不是 0 或空串
@@ -1242,14 +1254,26 @@ public class NapCatAIConnector implements GroupChatHost {
 			}
 		}
 
-		if (toolSettings.isEnabled("multimodal")) {
+		boolean multimodal = toolSettings.isEnabled("multimodal");
+		if (multimodal) {
 			ToolData recognition = MultiModalMcp.createImageRecognition(tos);
 			state.registerTool(recognition);
 			recordTool(toolNamesBySkill, "multimodal", recognition);
-			// 视频理解与图片识别并列：不同点在于必须由调用方提供 prompt 说明要确认什么
-			ToolData videoRecognition = MultiModalMcp.createVideoRecognition(tos);
-			state.registerTool(videoRecognition);
-			recordTool(toolNamesBySkill, "multimodal", videoRecognition);
+		}
+		// 多 agent 只给一个视频入口，避免模型误选普通视频理解或借用编程会话。
+		CodexConfig videoConfig = state instanceof MultiAgentSession && (multimodal || toolSettings.isEnabled("codex-video"))
+				? CodexConfig.fromAgent(dataFolder, config) : null;
+		if (videoConfig != null) {
+			ToolData video = ((MultiAgentSession) state).getVideoRecognition().createTool(tos, videoConfig);
+			state.registerTool(video);
+			recordTool(toolNamesBySkill, "codex-video", video);
+			if (multimodal) {
+				recordTool(toolNamesBySkill, "multimodal", video);
+			}
+		} else if (multimodal) {
+			ToolData video = MultiModalMcp.createVideoRecognition(tos);
+			state.registerTool(video);
+			recordTool(toolNamesBySkill, "multimodal", video);
 		}
 
 		if (toolSettings.isEnabled("qq")) {
@@ -1412,7 +1436,7 @@ public class NapCatAIConnector implements GroupChatHost {
 					}
 				}
 				String codexAdminId = codexAdminIds.isEmpty() ? "" : codexAdminIds.get(0);
-				CodexRuntime.setReviewHandler(new CodexReviewHandler() {
+				CodexReviewHandler codexReview = new CodexReviewHandler() {
 					@Override
 					public void onReview(CodexReviewHandler.Notice notice) {
 						if (notice == null) {
@@ -1498,7 +1522,7 @@ public class NapCatAIConnector implements GroupChatHost {
 							t.printStackTrace();
 						}
 					}
-				});
+				};
 				CodexConfig codexConfig = CodexConfig.fromAgent(dataFolder, config);
 				String codexOwner = "qq:" + state.botId + ":" + state.groupId;
 				// 审批私聊发送器：官方机器人支持卡片时先发按钮卡片
@@ -1520,16 +1544,18 @@ public class NapCatAIConnector implements GroupChatHost {
 				CodexMcp codex = CodexRuntime.mcpFor(codexOwner,
 						codexConfig, codexTextSender, codexAdminId, true, tos);
 				if (codex != null) {
+					CodexService service = codex.getService();
+					service.setOwnerReviewHandler(codexOwner, codexReview);
+					service.setOwnerAdmins(codexOwner, codexAdminIds);
+					if (codexConfig != null) {
+						service.setOwnerOpenApproval(codexOwner, codexConfig.openApproval);
+					}
 					state.registerTools(codex);
 					recordTools(toolNamesBySkill, "codex", codex.getTools());
-					if (CodexRuntime.getService() != null) {
-						CodexRuntime.getService().setOwnerAdmins(codexOwner, codexAdminIds);
-						if (codexConfig != null) {
-							CodexRuntime.getService().setOwnerOpenApproval(codexOwner, codexConfig.openApproval);
-						}
-					}
 					System.out.println("[QQ] Codex 已接入：群 " + state.groupId + "，管理员 " + codexAdminIds
 							+ "，开放审核 " + (codexConfig != null && codexConfig.openApproval)
+							+ "，模型 " + (codexConfig != null && !codexConfig.model.isEmpty()
+									? codexConfig.model : "默认")
 							+ "，工作目录 " + codex.getService().getConfig().cwd.getPath());
 				} else {
 					System.out.println("[QQ] codex 技能已启用，但 Codex 配置被禁用（检查 codex 段或 -Dcodex_enabled）");
@@ -1539,6 +1565,9 @@ public class NapCatAIConnector implements GroupChatHost {
 				System.out.println("[QQ] Codex 初始化失败：" + ex.getMessage());
 			}
 		}
+		// 代码探索子agent：QQ 群 agent 与多 agent 架构（MultiAgentConnector 继承本类）共用。
+		// 只有 tools / extraTools 里配置了 explore 的 agent 才注册（与其它技能一致）。
+		registerExploreSkill(state, config, toolSettings, toolNamesBySkill);
 		if (toolSettings.isEnabled("knowledge")) {
 			File root = knowledgeRoot(state);
 			File personal = personalKnowledgeRoot(state);
@@ -1883,6 +1912,154 @@ public class NapCatAIConnector implements GroupChatHost {
 		} catch (Throwable t) {
 			System.out.println("[聊天] 技能 " + skill + " 注册失败（已跳过，不影响其它工具）：" + t);
 		}
+	}
+
+	/**
+	 * 接入代码探索子agent。
+	 * <p>
+	 * 给当前会话挂上 {@link CodeExploreMcp} 的五个工具（{@code explore_sessions} /
+	 * {@code explore_create} / {@code explore_send} / {@code explore_latest} /
+	 * {@code explore_archive}）。子agent 自己只有 read / grep / glob 与一组只读 git 工具，
+	 * 一轮结束时通过父会话的异步任务完成回调通知 agent。
+	 * </p>
+	 * <p>
+	 * 与其它技能一致，只有 {@code tools} / {@code extraTools} 里包含 {@code explore} 的 agent
+	 * 才会注册；{@code "*"} 表示全部开放。agent 配置里写 {@code "explore": {"enabled": false}}
+	 * 也可以单独关闭。工作区优先 {@code explore.cwd}，其次 {@code codex.cwd} / {@code knowledgeRoot}，
+	 * 最后进程当前目录。子agent 建会话时传 {@code ref} 会从共享的 git worktree 池租用隔离工作区，
+	 * 相关配置为 {@code explore.worktreeRoot} / {@code explore.maxWorktrees} /
+	 * {@code explore.worktreeCacheSize} / {@code explore.worktreeTimeoutMs}。
+	 * </p>
+	 *
+	 * @param state            会话
+	 * @param config           agent 配置
+	 * @param toolSettings     工具开关（来自 {@code tools}）
+	 * @param toolNamesBySkill 技能名到真实工具名的映射（供工具审核展开）
+	 */
+	private void registerExploreSkill(AIGroupSession state, JsonObject config, ToolSettings toolSettings,
+			Map<String, Set<String>> toolNamesBySkill) {
+		if (state == null || toolSettings == null || !toolSettings.isEnabled("explore")
+				|| state.getToolCallManager().hasTool(CodeExploreMcp.TOOL_SESSIONS)) {
+			return;
+		}
+		JsonObject exploreConfig = JsonConfig.getObject(config, "explore");
+		if (exploreConfig != null && !JsonConfig.getBool(exploreConfig, "enabled", true)) {
+			return;
+		}
+		registerSkillSafely("explore", () -> {
+			File workspace = resolveExploreWorkspace(config);
+			CodeExploreConfig explore = new CodeExploreConfig(workspace);
+			// 没显式配模型时沿用当前会话的模型；会话也没指定就保持子agent默认（deepseek/pro）
+			explore.setModelHint(state.getModelHint());
+			if (exploreConfig != null) {
+				String model = JsonConfig.getNonBlankString(exploreConfig, "model");
+				if (model != null) {
+					explore.setModelHint(model);
+				}
+				String systemPrompt = JsonConfig.getNonBlankString(exploreConfig, "systemPrompt");
+				if (systemPrompt != null) {
+					explore.setSystemPrompt(systemPrompt);
+				}
+				explore.setMaxToolRounds(
+						JsonConfig.getInt(exploreConfig, "maxToolRounds", explore.getMaxToolRounds()));
+				explore.setMaxSessions(JsonConfig.getInt(exploreConfig, "maxSessions", explore.getMaxSessions()));
+				String worktreeRoot = JsonConfig.getNonBlankString(exploreConfig, "worktreeRoot");
+				if (worktreeRoot != null) {
+					explore.setWorktreeRoot(new File(worktreeRoot));
+				}
+				explore.setMaxWorktrees(
+						JsonConfig.getInt(exploreConfig, "maxWorktrees", explore.getMaxWorktrees()));
+				explore.setWorktreeCacheSize(
+						JsonConfig.getInt(exploreConfig, "worktreeCacheSize", explore.getWorktreeCacheSize()));
+				explore.setWorktreeTimeoutMs(
+						JsonConfig.getInt(exploreConfig, "worktreeTimeoutMs", explore.getWorktreeTimeoutMs()));
+				explore.setFetchLatest(JsonConfig.getBool(exploreConfig, "fetchLatest", explore.isFetchLatest()));
+				explore.setFetchTimeoutMs(
+						JsonConfig.getInt(exploreConfig, "fetchTimeoutMs", explore.getFetchTimeoutMs()));
+				explore.setAutoArchiveDays(
+						JsonConfig.getInt(exploreConfig, "autoArchiveDays", explore.getAutoArchiveDays()));
+				explore.setDescription(JsonConfig.getNonBlankString(exploreConfig, "description", ""));
+				explore.setMountRoot(JsonConfig.getNonBlankString(exploreConfig, "mountRoot", "/workspace"));
+				String cloneRoot = JsonConfig.getNonBlankString(exploreConfig, "cloneRoot");
+				if (cloneRoot != null) {
+					explore.setCloneRoot(new File(cloneRoot));
+				}
+				explore.setCloneTimeoutMs(
+						JsonConfig.getInt(exploreConfig, "cloneTimeoutMs", explore.getCloneTimeoutMs()));
+				// 额外项目：projects 支持 ["/path"] 或 [{"name":"x","cwd":"/path"}]；
+				// roots 是只要路径的简写。
+				JsonArray projects = JsonConfig.getArray(exploreConfig, "projects");
+				if (projects != null) {
+					for (JsonElement element : projects) {
+						if (element == null || element.isJsonNull()) {
+							continue;
+						}
+						if (element.isJsonPrimitive()) {
+							explore.addProject(null, new File(element.getAsString()));
+						} else if (element.isJsonObject()) {
+							JsonObject project = element.getAsJsonObject();
+							String path = JsonConfig.getNonBlankString(project, "cwd");
+							if (path == null) {
+								path = JsonConfig.getNonBlankString(project, "path");
+							}
+							String url = JsonConfig.getNonBlankString(project, "url");
+							if (path != null || url != null) {
+								explore.addProject(JsonConfig.getNonBlankString(project, "name"),
+										path == null ? null : new File(path),
+										url,
+										JsonConfig.getNonBlankString(project, "branch"),
+										JsonConfig.getNonBlankString(project, "remote"),
+										JsonConfig.getBool(project, "fetch", true),
+										JsonConfig.getNonBlankString(project, "description"));
+							}
+						}
+					}
+				}
+				JsonArray roots = JsonConfig.getArray(exploreConfig, "roots");
+				if (roots != null) {
+					for (JsonElement element : roots) {
+						if (element != null && element.isJsonPrimitive()) {
+							explore.addProject(null, new File(element.getAsString()));
+						}
+					}
+				}
+			}
+			CodeExploreMcp exploreMcp = new CodeExploreMcp(new CodeExploreManager(explore));
+			state.registerTools(exploreMcp);
+			recordTools(toolNamesBySkill, "explore", exploreMcp.getTools());
+			System.out.println("[聊天] 代码探索子agent已接入：工作区 " + workspace.getPath()
+					+ "，模型 " + explore.getModelHint());
+		});
+	}
+
+	/**
+	 * 解析代码探索的工作区。
+	 * <p>
+	 * 优先 {@code explore.cwd}，其次 {@code codex.cwd}（QQ agent 的项目目录），再次
+	 * {@code knowledgeRoot}，都没有时用进程当前目录；相对路径按进程当前目录解析。
+	 * 目录不存在时退回当前目录并打日志，避免子agent所有工具都报路径错误。
+	 * </p>
+	 *
+	 * @param config agent 配置
+	 * @return 存在的工作区目录
+	 */
+	private static File resolveExploreWorkspace(JsonObject config) {
+		String raw = JsonConfig.getNonBlankString(JsonConfig.getObject(config, "explore"), "cwd");
+		if (raw == null) {
+			raw = JsonConfig.getNonBlankString(JsonConfig.getObject(config, "codex"), "cwd");
+		}
+		if (raw == null) {
+			raw = JsonConfig.getNonBlankString(config, "knowledgeRoot");
+		}
+		File dir = raw == null ? new File(".") : new File(raw);
+		if (!dir.isAbsolute()) {
+			dir = dir.getAbsoluteFile();
+		}
+		if (!dir.isDirectory()) {
+			System.out.println("[聊天] 代码探索工作区不存在，改用当前目录：" + dir.getPath());
+			dir = new File(".").getAbsoluteFile();
+		}
+		return dir;
 	}
 
 	/** 记录技能注册出来的一个工具。 */

@@ -22,6 +22,8 @@ save/
    ├─ agents.json               # 群聊 agent 清单
    ├─ crontab.json              # 定时任务
    ├─ ticket-sheet.json         # 工单看板在线表格（供应商 / 表格 / 列）
+   ├─ model-discounts.json      # 模型折扣（模型提示 → 折扣系数，前端显示“N折”小标签）
+   ├─ agent-plan.json           # Agent Plan 套餐开关（是否允许 Seed 以外的模型）
    └─ sdxl/                     # 生图相关
       ├─ character-tags.txt     #   角色 tag 库（提示词关键词）
       ├─ loras.json             #   LoRA 配置
@@ -51,6 +53,8 @@ save/
 | `agents.json` | 群聊 agent 清单：`name`（应用名）/ `save`（存档文件）/ `voice` / `tools` / `adminId` 等，`NapCatAIConnector` 启动时读取。`tools` 里可把工具写成 `{"name":"seedvideo","approval":true}` 启用工具调用审核 | 忽略（部署本地） |
 | `crontab.json` | 定时任务清单 | 忽略（部署本地） |
 | `ticket-sheet.json` | 工单看板同步配置：`provider`（默认 `feishu`，可选 `tencent`）、`fileId` / `sheetId` / `sheetTitle` 与展示列；字段说明见 `docs/ticket-system.md` | 忽略（部署本地） |
+| `model-discounts.json` | 模型折扣：`{"模型提示": 折扣系数}`，键是 `meta.json` 的 `models` 里的完整标识（如 `volces/ds4.1flash`），系数取 `(0,1]`（1 或未配置 = 原价），也可写 `"7折"` / `"70%"`。计费按 DeepSeek 官方价 × 系数折算配额，生成时随用量记录保存；改完 reload 或重启生效，前端模型选择器会给配置了折扣的模型显示「N折」小标签 | 忽略（部署本地） |
+| `agent-plan.json` | Agent Plan 套餐开关：`allowNonSeedModels`（默认 `true`）置为 `false` 时只保留 Seed 系列，禁用套餐里的 DeepSeek V4 系列（也可写 `"seedOnly": true`）；被禁用的模型提示会交给其它已配置的提供商（如火山按量调用），改完 reload 或重启生效 | 忽略（部署本地） |
 | `svs-voices.json` | SVS 音色角色：`{"角色名": "音频id"}`。`svs_convert` 的 `voice` 传角色名，由这里映射到 localemp.py 的 RVC 模型名/音频 ID；`list_svs_voices` 会列出可用角色。文件每次调用时重新读取 | 入库 |
 | `sdxl/character-tags.txt` | 角色 tag 库（danbooru 风格 tag，一行一个）。生成提示词时按关键词检索，命中就往提示词里补 tag | 入库 |
 | `sdxl/loras.json` | LoRA 配置：`{"触发词": {"key": "文件名", "weight": 0.8}}` | 忽略（部署本地） |

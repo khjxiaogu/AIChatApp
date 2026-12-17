@@ -545,10 +545,15 @@ public abstract class AIApplication {
     public abstract String constructSystem(ApplicationState state);
 
     /**
-     * 获取会话的简要描述信息，通常用于界面显示或日志。
+     * 获取该会话的对话显示标题（存档列表、导出文件名等处展示的标题）。
+     * <p>
+     * 返回 {@code null} 或空串表示“还没有标题”：调用方应保留已有标题、或等标题生成后补上，
+     * 不要把应用名、玩家名当作标题返回。玩家/角色显示名请用
+     * {@link AISession#getUserName()} 或各自的 {@link #getRoleName(AISession, Role)}。
+     * </p>
      *
      * @param state 当前AI会话状态
-     * @return 简要描述字符串
+     * @return 对话显示标题；还没有标题时返回 null
      */
     public abstract String getBrief(AISession state);
     

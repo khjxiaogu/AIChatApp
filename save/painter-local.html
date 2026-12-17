@@ -420,10 +420,9 @@
     </header>
 
     <p class="lead">
-        接入后，<b>该用户的所有绘画会话</b>都会使用这台机器上的模型生图（包括已经打开的会话）。
+        接入后，<b>本地版绘画</b>会优先使用这台机器上的模型生图（包括已经打开的会话）。GPT 对话绘画仍使用 GPT-Image 生图。
         本地服务离线或断开本页时，会自动回退到服务器共享的本地模型，聊天不会因此中断。
-        接入身份由服务器在生产环境注入，页面接入时先用 <code>undefined</code> 作为占位参数发送；
-        占位值会按共享接入处理，注入真实 uid 后才按用户隔离。
+        如果服务器未启用用户隔离，接入的模型可能被其他用户使用。
     </p>
 
     <section class="card">
@@ -482,7 +481,7 @@
             <button type="button" class="btn primary" id="btnStart">开始接入</button>
             <button type="button" class="btn ghost" id="btnStop" disabled>断开</button>
             <span class="spacer"></span>
-            <span class="hint" id="actionHint">未接入时，该用户的绘画会话使用服务器共享模型。</span>
+            <span class="hint" id="actionHint">未接入时，本地版绘画使用服务器共享模型。</span>
         </div>
     </section>
 
@@ -521,7 +520,7 @@
         说明：健康检查使用 <code>no-cors</code> 请求，只能确认本地端口可达；真正调用 SD WebUI 的请求由本页发出，
         因此本地服务必须允许跨域。若本页通过 <code>https</code> 打开，浏览器会拦截对 <code>http://</code>
         本地服务的请求，请改用内网地址或 <code>http</code> 打开本页。关闭本页或断开后，服务器会立即
-        把该用户的绘画会话切回共享模型。
+        把本地版绘画切回共享模型。
     </p>
 </div>
 
@@ -779,10 +778,10 @@
         dom.statState.textContent = text;
         dom.statState.className = 'value small ' + (status === 'online' ? 'ok' : (status === 'error' ? 'err' : 'muted'));
         dom.actionHint.textContent = status === 'online'
-            ? '已接入：该用户的所有绘画会话正在使用本机模型。'
+            ? '已接入，本地版绘画正在使用本机模型。'
             : (run.enabled
                 ? '接入中：等待本地服务与服务器连接可用。'
-                : '未接入时，该用户的绘画会话使用服务器共享模型。');
+                : '未接入时，本地版绘画使用服务器共享模型。');
         syncButtons();
     }
 
@@ -872,7 +871,7 @@
         renderStats();
         if (run.failures >= HEALTH_FAILURE_THRESHOLD) {
             if (isOpen()) {
-                log('warn', '连续 ' + run.failures + ' 次健康检查失败，已断开服务器连接；该用户的绘画会话回退到共享模型');
+                log('warn', '连续 ' + run.failures + ' 次健康检查失败，已断开服务器连接，本地版绘画回退到共享模型');
                 closeSocket();
             }
             setStatus('error', '本地服务异常，已断开');
@@ -1041,7 +1040,7 @@
             run.reconnectAttempts = 0;
             renderStats();
             setStatus('online', '已接入');
-            log('ok', '已接入服务器：绘画会话将使用本机模型');
+            log('ok', '已接入服务器，本地版绘画将使用本机模型');
         };
 
         ws.onmessage = function (event) {
@@ -1075,7 +1074,7 @@
                 ? '连接被服务器拒绝或网络不可达'
                 : ('连接已断开（code ' + event.code + '）');
             setStatus('error', '已断开，等待重连');
-            log('warn', reason + '，该用户的绘画会话暂时回退到共享模型');
+            log('warn', reason + '，本地版绘画暂时回退到共享模型');
             scheduleReconnect();
         };
     }

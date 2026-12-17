@@ -1,0 +1,8 @@
+{
+	"name": "GPT 对话绘画",
+	"type": "group",
+	"charaName": "绘图助手",
+	"ui": "painter-gpt",
+	"url": "painter-gpt",
+	"access": "public"
+}

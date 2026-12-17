@@ -82,6 +82,12 @@ public class AIWorldMain extends AIApplication {
     /** 单句台词等待语音的最长时间，可用 {@code -DworldVoiceTimeoutMs} 覆盖；默认 30 秒。 */
     private static final String VOICE_WAIT_TIMEOUT_PROPERTY = "worldVoiceTimeoutMs";
     private static final long DEFAULT_VOICE_WAIT_TIMEOUT_MS = 30_000L;
+    /** advance_time 单次推进限制：ap 最多 8（2 小时），hours 最多 24（一天），days 不限。 */
+    private static final int ADVANCE_MAX_AP = 8;
+    private static final int ADVANCE_MAX_HOURS = 24;
+    /** 1 小时 = 4 AP；1 天 = 96 AP（默认各时段预算合计）。 */
+    private static final int AP_PER_HOUR = 4;
+    private static final int AP_PER_DAY = 96;
 
     /**
      * 内置导演规则；应用目录下的 {@code director.txt} 存在时，用该文件完整替换本规则
@@ -92,7 +98,7 @@ public class AIWorldMain extends AIApplication {
             + "规则：\n"
             + "1. 只有你能移动角色（move_character）和设置显隐（set_presence）。\n"
             + "2. 演员不能移动自己；cue 场外角色时，他们的话只有同地点的在场角色能听到（玩家看不到），联系玩家只能私信/发短信。\n"
-            + "3. 1 AP = 15 分钟；移动只消耗该角色自己的 idle，不推进世界时间；角色 idle 不足时移动会被拒绝，可先 advance_time。非主角角色移动到主角所在舞台（前台）时，其 idle 直接归零。\n"
+            + "3. 1 AP = 15 分钟；移动只消耗该角色自己的 idle，不推进世界时间；角色 idle 不足时移动会被拒绝，可先 advance_time。非主角角色移动到主角所在舞台（前台）时，其 idle 直接归零。advance_time 的 ap/hours/days 三选一，单次 ap 不超过 8（2 小时）、hours 不超过 24（一天）、days 不限。\n"
             + "4. cue 会等待演员返回 JSON，并把台词/私信/短信结果作为工具结果返回给你；你可以继续操作。"
             + "cue 的 guidance 只陈述本轮概况（时间、地点、在场的人、刚发生的事、角色所处状态），不要指挥演员说什么或做什么，也不要替演员写台词或心理。\n"
             + "5. 你的正文不会展示给玩家：正文只作为你自己的本轮总结（写给下一轮参考）。"
@@ -332,8 +338,9 @@ public class AIWorldMain extends AIApplication {
     public String getRoleName(AISession state, Role role) {
         switch (role) {
         case USER:
-            String brief = getBrief(state);
-            return brief == null || brief.isEmpty() ? "我" : brief;
+            // 玩家显示名与“对话标题”是两回事：标题走 getBrief，这里用会话里的用户名
+            String name = state.getUserName();
+            return name == null || name.isEmpty() ? "我" : name;
         case ASSISTANT:
             return "旁白";
         default:
@@ -1777,7 +1784,7 @@ public class AIWorldMain extends AIApplication {
         }
         sb.append("\n\n=== 角色场景参数（每人独立）===\n").append(characterSceneParametersText(runtime));
         sb.append("\n\n=== 工具 ===\n")
-                .append("say(speaker?, text)；advance_time(ap, pause_at_boundary?)；move_character(character_id, to, via?)；")
+                .append("say(speaker?, text)；advance_time(ap|hours|days, pause_at_boundary?)；move_character(character_id, to, via?)；")
                 .append("set_presence(character_id, state)；set_character_scene(character_id, expression?, outfit?, position?)；")
                 .append("rewrite_player_line(text, reason)；cue(actor_ids?, guidance?)。\n")
                 .append("say 输出玩家可见内容：省略 speaker 即旁白，speaker 可用于路人/广播等非角色身份；内置角色不能 say，只能 cue。\n")
@@ -1906,8 +1913,12 @@ public class AIWorldMain extends AIApplication {
                 .orderSensitive()
                 .tool((params, output, context) -> CompletableFuture.completedFuture(toolSay(state, runtime, params)))
                 .build());
-        manager.registerTool(new ToolData.Builder("advance_time", "推进世界时间。1 AP=15 分钟；会按时段预算自动切换早上/下午/傍晚/夜晚。")
-                .putParam("ap", "要推进的 AP，正整数。", "AP")
+        manager.registerTool(new ToolData.Builder("advance_time",
+                "推进世界时间（1 AP=15 分钟，1 小时=4 AP，1 天=96 AP），按时段预算自动切换早上/下午/傍晚/夜晚。"
+                        + "ap / hours / days 三选一；单次 ap 最多 8（2 小时），hours 最多 24（一天），days 不限。")
+                .putOptionalParam("ap", "要推进的 AP，1-8；与 hours/days 三选一。", "AP")
+                .putOptionalParam("hours", "要推进的小时，1-24（24 小时 = 96 AP = 一天）；与 ap/days 三选一。", "小时")
+                .putOptionalParam("days", "要推进的天数，正整数，不限（1 天 = 96 AP）；与 ap/hours 三选一。", "天数")
                 .putOptionalParam("pause_at_boundary", "是否在时段边界暂停，默认 false。", "边界暂停")
                 .orderSensitive()
                 .tool((params, output, context) -> CompletableFuture.completedFuture(toolAdvance(runtime, params)))
@@ -2043,11 +2054,41 @@ public class AIWorldMain extends AIApplication {
         return values;
     }
 
+    /** 推进世界时间：ap / hours / days 三选一；单次 ap ≤ 8、hours ≤ 24，days 不限。 */
     private com.khjxiaogu.aiwuxia.llm.ToolResult toolAdvance(WorldAppRuntime runtime, String params) {
         JsonObject json = parseJson(params);
-        int ap = JsonConfig.getInt(json, "ap", 0);
+        boolean hasAp = JsonConfig.has(json, "ap");
+        boolean hasHours = JsonConfig.has(json, "hours");
+        boolean hasDays = JsonConfig.has(json, "days");
+        if ((hasAp ? 1 : 0) + (hasHours ? 1 : 0) + (hasDays ? 1 : 0) != 1) {
+            return ToolResult.text("ap / hours / days 必须且只能给一个");
+        }
+        long totalAP;
+        if (hasAp) {
+            int ap = JsonConfig.getInt(json, "ap", 0);
+            if (ap < 1 || ap > ADVANCE_MAX_AP) {
+                return ToolResult.text("ap 必须是 1-" + ADVANCE_MAX_AP + " 的整数（" + ADVANCE_MAX_AP + " AP = 2 小时）");
+            }
+            totalAP = ap;
+        } else if (hasHours) {
+            int hours = JsonConfig.getInt(json, "hours", 0);
+            if (hours < 1 || hours > ADVANCE_MAX_HOURS) {
+                return ToolResult.text(
+                        "hours 必须是 1-" + ADVANCE_MAX_HOURS + " 的整数（" + ADVANCE_MAX_HOURS + " 小时 = 一天）");
+            }
+            totalAP = (long) hours * AP_PER_HOUR;
+        } else {
+            int days = JsonConfig.getInt(json, "days", 0);
+            if (days < 1) {
+                return ToolResult.text("days 必须是正整数");
+            }
+            totalAP = (long) days * AP_PER_DAY;
+            if (totalAP > Integer.MAX_VALUE) {
+                return ToolResult.text("days 过大，超过可推进范围");
+            }
+        }
         boolean pause = JsonConfig.getBool(json, "pause_at_boundary", false);
-        return ToolResult.text(runtime.engine().advanceTime(ap, pause).toJson());
+        return ToolResult.text(runtime.engine().advanceTime((int) totalAP, pause).toJson());
     }
 
     private com.khjxiaogu.aiwuxia.llm.ToolResult toolMove(WorldAppRuntime runtime, String params) {

@@ -43,6 +43,7 @@ import com.khjxiaogu.aiwuxia.state.history.HistoryItem;
 import com.khjxiaogu.aiwuxia.state.history.HistoryWriteContext;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.session.AISession;
+import com.khjxiaogu.aiwuxia.state.session.PainterSession;
 import com.khjxiaogu.aiwuxia.state.status.ApplicationState;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.HistoryCompactor;
@@ -121,7 +122,13 @@ public class AIGroupApplication extends AIApplication {
 		// 工具由会话持有的 ToolCallManager 提供（AIRequest.builder(state) 已取用）
 		Builder builder=AIRequest.builder(state).taskType(TaskType.STORY)
 			.strength(ReasoningStrength.WEAK).multimodal(MultimodalType.TEXT_ONLY);
-		builder.addHistoryItem(Role.SYSTEM, system);
+		// 群聊会话还没有标题时，本轮顺带生成一个，轮末由 AIGroupSession#onGenComplete 存进会话 extra。
+		// DeepSeek 官方顺带生成；其它提供商在轮末用该系列最便宜模型、关闭思维链、JSON 输出兜底生成
+		if (state.needsChatTitle())
+			builder.enableTitle();
+		String references = state instanceof PainterSession ? ((PainterSession) state).getReferencePrompt() : "";
+		builder.addHistoryItem(Role.SYSTEM, system + references);
+		boolean remind = !references.isEmpty();
 
 		// if (status != null&&!status.isEmpty())
 		// b.object().add("role", "system").add("content", "目前对话轮次："+row).end();
@@ -135,9 +142,16 @@ public class AIGroupApplication extends AIApplication {
 			Iterator<HistoryItem> it=history.validContextIterator();
 			while(it.hasNext()) {
 				HistoryItem hi=it.next();
+				// 提醒仅随本轮请求发送，不修改用户原文，也不进入历史压缩。
+				if (remind && !it.hasNext() && hi.getRole() == Role.USER) {
+					builder.addHistoryItem(Role.SYSTEM, PainterSession.REFERENCE_REMINDER);
+					remind = false;
+				}
 				builder.addHistoryItem(hi);
 			}
 		}
+		if (remind)
+			builder.addHistoryItem(Role.SYSTEM, PainterSession.REFERENCE_REMINDER);
 
 		// b.object().add("role", "assistant").add("content", "你选择：").add("prefix",
 		// true);

@@ -97,8 +97,8 @@ public final class TtsApiEndpoint implements CallBack {
 	/** 模型列表里使用的固定创建时间，避免每次请求都变化。 */
 	private static final long MODEL_CREATED = 1735689600L;
 
-	/** 计费时写入 {@code mcp_tool_call_log} 的工具名。 */
-	private static final String TOOL_NAME = "tts_speech";
+	/** 计费时写入 {@code mcp_tool_call_log} 的工具名；管理统计据此单独归为 TTS 语音渠道。 */
+	public static final String TOOL_NAME = "tts_speech";
 
 	private static final String CONTENT_TYPE_JSON = "application/json; charset=utf-8";
 

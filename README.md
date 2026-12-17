@@ -191,7 +191,15 @@ java -Ddeepseektoken=your_token -DlocalVoiceToken=voice_token -jar aichat.jar
 | `volces/pro` | `doubao-seed-2-1-pro-260915` |
 | `volces/code` | `doubao-seed-evolving` |
 | `volces/mini` | `doubao-seed-2-0-mini-260428` |
+| `volces/ds4.1flash` | `deepseek-v4.1-flash`（折扣见 `config/model-discounts.json`） |
+| `volces/ds4.1flash-economy` | `deepseek-v4.1-flash-economy`（折扣见配置文件） |
+| `volces/ds4pro` | `deepseek-v4-pro`（折扣见配置文件） |
 
+- **只保留 Seed 系列**：`save/config/agent-plan.json` 里写
+  `{"allowNonSeedModels": false}`（或 `{"seedOnly": true}`）后，套餐不再处理 DeepSeek 等
+  非 Seed 模型；这些模型提示会按路由器顺序交给其它已配置的提供商（例如火山按量调用），
+  没有其它提供商时按「找不到可用模型」失败，不会被套餐悄悄换成 Seed 模型。
+  文件不存在时保持原行为（允许非 Seed 模型）；改完 reload 或重启生效。
 - 计费按**模型公示原价**折算等效 token（不按订阅价、AFP 额度或活动折扣），见
   `AgentPlanPricing`；套餐内外、以及与按量提供商之间的扣费规则一致。
   默认单价取官方《模型价格》的“在线推理（常规）”公示价：
@@ -203,10 +211,49 @@ java -Ddeepseektoken=your_token -DlocalVoiceToken=voice_token -jar aichat.jar
   | `mini` | 0.2 / 0.04 / 2.0 | Seed 2.0 mini 分段：>32K 乘 2、>128K 乘 4 |
 
 - 需要换模型或单价时用系统属性覆盖：`-DagentPlanModelLite` / `-DagentPlanModelPro` /
-  `-DagentPlanModelCode` / `-DagentPlanModelMini`，以及 `-DagentPlanPriceLite` /
+  `-DagentPlanModelCode` / `-DagentPlanModelMini` / `-DagentPlanModelDsFlash` /
+  `-DagentPlanModelDsFlashEconomy` / `-DagentPlanModelDsPro`，以及 `-DagentPlanPriceLite` /
   `-DagentPlanPricePro` / `-DagentPlanPriceMini`（格式 `输入,缓存命中,输出`，元/百万 token）。
+- DeepSeek 系列（`ds4.1flash` / `ds4.1flash-economy` / `ds4pro`）不按方舟公示价，而是与按量调用
+  同口径：按 DeepSeek 官方价折算后再乘折扣系数；折扣**需要单独配置**在
+  `save/config/model-discounts.json`（未配置时按原价），见下一节。
 - 同时配置 `agentplantoken` 与 `volcmodeltoken` 时，`volces` 提示会优先落在套餐上
   （订阅额度先消耗）；要强制走按量调用时不配 `agentplantoken` 即可。
+
+#### 火山按量调用：DeepSeek V4 系列
+
+按量调用的火山提供商额外提供方舟托管的 DeepSeek V4 模型，计费按 DeepSeek 官方价乘以折扣系数
+（折扣是本站对用户的计价口径，与方舟公示价、活动价无关）：
+
+| 提示 | 默认模型 | 计费 |
+|---|---|---|
+| `volces/ds4.1flash` | `deepseek-v4-1-flash-261017` | 官方价 × 配置的折扣 |
+| `volces/ds4.1flash-economy` | `deepseek-v4-1-flash-economy-261017` | 官方价 × 配置的折扣 |
+| `volces/ds4pro` | `deepseek-v4-pro-ga-260813` | 官方价 × 配置的折扣 |
+
+**折扣需要额外配置**，写在 `save/config/model-discounts.json`（键是模型提示，值是系数，
+`(0,1]` 之间，1 或未配置 = 原价；也可以写 `"7折"` / `"70%"`）：
+
+```json
+{
+  "volces/ds4.1flash": 0.7,
+  "volces/ds4pro": 0.7,
+  "volces/ds4.1flash-economy": 0.6
+}
+```
+
+- 修改后执行一次应用 reload（或重启服务）即生效；前端模型选择器会在配置了折扣的模型名称后
+  显示「7折」这类小标签；
+- 折扣在生成时计入用量记录并随记录保存，之后再改配置不会改写历史账单；
+- 官方价基数与官方 DeepSeek 系列一致：Flash 缓存命中 0.01 / 未命中输入 0.5 / 输出 2，
+  Pro 为 0.075 / 2.25 / 6.75（每 token 等效配额），打折后计入配额消费明细；
+- 高峰时段（北京时间工作日 9:00-12:00、14:00-18:00）用量双倍，与官方系列口径一致；
+- 模型 ID 可覆盖：`-DvolcModelDsFlash` / `-DvolcModelDsFlashEconomy` / `-DvolcModelDsPro`；
+- 应用要出现在下拉里，需在 `save/apps/*/meta.json` 的 `models` 中加入对应提示
+  （例如 `"models": ["volces/ds4.1flash", "volces/ds4.1flash-economy", "volces/ds4pro"]`）。
+- 火山提供商（按量调用与 Agent Plan 共用同一套请求逻辑）支持 OpenAI 兼容的函数工具调用：
+  请求里会下发 `tools`，流式响应里的 `tool_calls` 由客户端执行并把结果回写给模型，
+  需要工具时自动改为流式、支持多轮工具续跑；输出流结束后再按 mini 档补生成会话标题。
 
 #### 站点域名：`save/site.json`
 
@@ -487,11 +534,16 @@ java -Ddeepseektoken=your_token -jar aichat.jar   # 同时启用 Deepseek 对话
 为视频 token 的 **35 倍**；输出尺寸默认从 `videoResolution` + `videoRatio` 推导，帧率默认 24，
 可用 `videoWidth` / `videoHeight` / `videoFps` 校准。
 
-绘画页的图片生成工具除 SDXL 系列外，还会自动注册 Qwen-Image 2.1 文生图 `qwen_gen_image`（支持中文
+本地绘画页（`/aichat/painter`）的图片生成工具除 SDXL 系列外，还会自动注册 Qwen-Image 2.1 文生图 `qwen_gen_image`（支持中文
 提示词与 8 步极速草稿，走本地模型通道）；它和 SDXL 图片工具共享**每轮最多 5 次**生成额度，生成的
 图片 id 可直接用于图生图 / 分区出图。
 
-**绘画页（`ui: "painter"`）也会自动获得视频能力**，不需要在 `tools` 里配置：本地 H3 直连生成
+**GPT 对话绘画**（`/aichat/painter-gpt`）复用绘画页的界面，独立保存对话。生图和改图走
+`gpt_edit_image`，与独立生图页 `/aichat/gptimage` 共用服务配置。启动参数可用
+`-DgptImageProvider=openai -DopenaiApiKey=KEY` 或 `-DgptImageProvider=openrouter -DopenrouterApiKey=KEY`。
+保留原有对话模型配置。无需启动本地生图服务或启用 MCP 服务端。详见[绘画页配置](docs/apps/configuration.md#绘画页图片paintersession)。
+
+**两版绘画页都会自动获得视频能力**，不需要在 `tools` 里配置：本地 H3 直连生成
 `h3_gen_video` / `h3_gen_anim` 始终注册（本地模型离线时调用会返回可读错误），即梦 `jimeng_video`
 在配置了 `apiKey` 时注册；绘画页不注册视频导演子 agent。两件本地 H3 工具在绘画页是**同步工具**：
 本轮内等待生成完成，只把视频 id 返回给模型，不把视频附件写进回复；两者共用**每轮最多 1 次**的额度。
@@ -657,14 +709,14 @@ java -Ddeepseektoken=your_token -jar aichat.jar   # 同时启用 Deepseek 对话
 | `/painter/uploadVideo` | POST | `conversation_id`, `video`（multipart） | 上传视频作为用户消息内容（只接受视频，≤200MB） |
 | `/resource/*`          | GET  | -                                | 静态资源文件（图片、CSS 等）            |
 | `/voice/*`             | GET  | -                                | 语音资源文件                       |
-| `/index`, `/aichat`, `/painter`, `/archive` 等 | GET  | -                    | 返回对应的 HTML 页面                |
+| `/index`, `/aichat`, `/painter`, `/painter-gpt`, `/archive` 等 | GET  | -                    | 返回对应的 HTML 页面                |
 | `/localmodel`          | GET  | -                                | 本地模型终端页面（浏览器接入本地服务）        |
 | `/painter-local`       | GET  | -                                | 用户本地绘画模型接入页（只做反向代理，无对话）   |
 
 #### 对话列表与"当前存档"约定
 
 - **各聊天页面只能拉取自己应用的对话**：页面调用 `/querychat?appid=<自己的应用>&uid=<用户>`，
-  不接受跨应用列表；通用页面（`custom.html`）只展示 `custom` 应用的对话，绘画页面只展示 `painterirc`。
+  不接受跨应用列表。通用页面只展示 `custom` 的对话，本地绘画和 GPT 对话绘画分别展示 `painterirc` 和 `gptpainter` 的对话。
 - `/querychat` 与 `/currentChat` 都只返回 `status='normal'` 的对话，因此**归档后界面不再可见**。
 - 页面用 `/currentChat` 决定进入时打开哪一个存档（存档管理页选中的优先，否则取最近一条），
   不再依赖列表顺序。
@@ -693,7 +745,7 @@ java -Ddeepseektoken=your_token -jar aichat.jar   # 同时启用 Deepseek 对话
 
 | `type` | 字段 | 说明 |
 |---|---|---|
-| `status` | `generating`, `time`, `tokens`, `price`, `conversation_id`, `isVoice*`, `models`, `modelTree`, `model`, `tasks[]`, `toolCalls[]` | 状态快照；`time` 为服务端当前时间，重连后据此纠正生成状态，并按真实开始时间恢复异步任务/工具进度 |
+| `status` | `generating`, `time`, `tokens`, `price`, `conversation_id`, `isVoice*`, `models`, `modelTree`, `model`, `defaultModel`, `defaultModelName`, `defaultModelDiscount`, `tasks[]`, `toolCalls[]` | 状态快照；`time` 为服务端当前时间，重连后据此纠正生成状态，并按真实开始时间恢复异步任务/工具进度。`model` 是会话显式选择（空 = 跟随应用默认），`defaultModel` / `defaultModelName` / `defaultModelDiscount` 是应用默认模型及其显示名、折扣标签（前端显示「默认模型（xxx）」+「7折」）；`models` / `modelTree` 条目配置了折扣时另带 `discountLabel` |
 | `message` | `id`, `role`, `title`, `content[]` | 整条消息（首次下发/历史重放） |
 | `content` | `id`, `content[]` | 流式追加内容 |
 | `remove` | `id` | 删除一条消息 |
@@ -1017,7 +1069,7 @@ Stable Diffusion WebUI 接入服务器的绘画会话。页面不向用户收集
 （反推则是 tag JSON）POST 到 `/painter/localModelResult?reqid=<请求ID>&format=png`，
 由服务器用 reqid 唤醒等待中的请求；这样大图不再受 WebSocket 帧大小或压缩链路影响。要点：
 
-- 该用户接入本地模型后，其**所有绘画会话**（包括已经打开的会话）都优先使用这台机器上的模型；
+- 该用户接入本地模型后，本地版绘画会话（包括已经打开的会话）优先使用这台机器上的模型，GPT 版仍使用 GPT-Image 生图；
 - 本地服务离线、断开本页或关闭浏览器时，服务器自动回退到共享的本地模型池，生成不中断；
 - 带真实 uid 的连接只进入该用户的连接池，不会被其他用户取用；`undefined` 占位连接按共享接入处理；
 - 接入页提供 **25%–125% 的生图尺寸比例**滑条：只在本页把发给本地模型的 `width` / `height`

@@ -63,6 +63,23 @@ public interface AIOutput {
     public MessageReader getReasoner();
 
     /**
+     * 本次生成里官方顺带生成的会话标题，没有时为 {@code null}。
+     * <p>
+     * 只有请求开启了 {@link AIRequest.Builder#title(boolean)} 时才会有值：DeepSeek 官方 API 中
+     * {@code deepseek-flash} 由模型顺带给出；其它提供商、以及不支持内置工具的
+     * {@code deepseek-v4-pro}，由各自的模型管理类在整轮结束时用该系列最便宜的模型、关闭思维链、
+     * JSON 输出补生成一次（见 {@code SessionTitleGenerator}）。标题在回答结束时才确定，调用方应在
+     * 读完整轮输出后再取；官方不保证一定有（被拒答或出错时可能缺失），拿不到时要自行兜底。
+     * 标题不计费，也不进入会话历史（兜底生成那次调用的用量会补记到本输出上）。
+     * </p>
+     *
+     * @return 会话标题，未请求或生成失败时为 {@code null}
+     */
+    public default String getTitle() {
+        return null;
+    }
+
+    /**
      * 获取最终输出内容的读取器。
      * <p>
      * 这是模型生成的最终回答或结果，通常直接呈现给用户。内容按段给出，纯文本段与图片等
@@ -211,8 +228,32 @@ public interface AIOutput {
 		private final List<UsageIntf<?>> usages = new ArrayList<>();
 		private final List<Consumer<UsageIntf<?>>> usageListener = new ArrayList<>();
 		private volatile boolean interrupted;
+		/**
+		 * 官方顺带生成的会话标题。
+		 * <p>
+		 * 流式响应通常只在最后一个 chunk 的 {@code delta.title} 里下发一次；多个 chunk 都带时以最后一个为准。
+		 * 读取方一般在读完整轮输出后调用 {@link #getTitle()}。
+		 * </p>
+		 */
+		private volatile String title;
 		/** 中断回调：模型请求被取消时执行一次（用于取消正在执行的工具/本地模型任务）。 */
 		private final List<Runnable> interruptListeners = new CopyOnWriteArrayList<>();
+		/**
+		 * 输出流结束时的回调，在标记流结束之前依次执行。
+		 * <p>
+		 * 供“只有整轮结束才能拿到结果”的附加产出使用（例如不支持官方标题能力的提供商在轮末
+		 * 用便宜模型补生成会话标题）。回调必须自己处理异常：这里只捕获并打印，绝不阻止流出结束。
+		 * </p>
+		 */
+		private final List<Runnable> endListeners = new CopyOnWriteArrayList<>();
+		/**
+		 * 结束回调只执行一次。
+		 */
+		private final AtomicBoolean endNotified = new AtomicBoolean();
+		/** 本轮正文的有限截断副本：轮末生成会话标题时用来回看这一轮到底回复了什么。 */
+		private final StringBuilder capturedText = new StringBuilder();
+		/** 正文副本的最大字符数，避免长回复长期占内存。 */
+		private static final int CAPTURE_LIMIT = 2000;
 		/** 保证中断回调只执行一次。 */
 		private final AtomicBoolean interruptNotified = new AtomicBoolean();
 		public StreamedAIOutput() {
@@ -244,11 +285,102 @@ public interface AIOutput {
 		public void putContent(MessageContent object) {
 			if (object == null)
 				return;
+			captureText(object);
 			content.putCh(object);
 		}
+		/**
+		 * 把一段正文收进有限副本（只收纯文本）。
+		 * <p>
+		 * 副本供轮末的附加产出使用，例如不支持官方标题能力的提供商在主轮次结束后，
+		 * 用“最近两轮 + 本轮正文”生成会话标题。思维链与工具内容不收。
+		 * </p>
+		 *
+		 * @param object 正文内容段
+		 */
+		private void captureText(MessageContent object) {
+			if (capturedText.length() >= CAPTURE_LIMIT || !object.isPlainText())
+				return;
+			String text = object.toText();
+			if (text == null || text.isEmpty())
+				return;
+			int room = CAPTURE_LIMIT - capturedText.length();
+			capturedText.append(text.length() <= room ? text : text.substring(0, room));
+		}
+		/**
+		 * 本轮正文的有限副本（最多 {@value #CAPTURE_LIMIT} 个字符）。
+		 *
+		 * @return 本轮已经产出的纯文本正文，未产出时为空字符串
+		 */
+		public String getCapturedText() {
+			return capturedText.toString();
+		}
 		public void endContent() {
+			// 结束回调先跑：读取方一旦看到流结束就会去取结果（例如会话标题），
+			// 因此这些“轮末才有”的附加产出必须在 setEnded 之前完成
+			Runnable[] listeners = null;
+			synchronized (endListeners) {
+				if (endNotified.compareAndSet(false, true)) {
+					listeners = endListeners.toArray(new Runnable[0]);
+				}
+			}
+			if (listeners != null) {
+				for (Runnable listener : listeners) {
+					try {
+						listener.run();
+					} catch (Throwable t) {
+						t.printStackTrace();
+					}
+				}
+			}
 			reasoner.setEnded();
 			content.setEnded();
+		}
+		/**
+		 * 注册输出流结束回调：在流被标记结束之前执行一次。
+		 * <p>
+		 * 典型用途是轮末兜底生成会话标题；回调在本轮读流线程上同步执行，耗时会影响
+		 * 调用方看到“流结束”的时间，因此只应做一次便宜的附加请求。
+		 * 流已经结束（例如极短的响应在注册前就收尾）时回调会立即执行一次。
+		 * </p>
+		 *
+		 * @param listener 回调，null 忽略
+		 */
+		public void addEndListener(Runnable listener) {
+			if (listener == null)
+				return;
+			boolean runNow;
+			synchronized (endListeners) {
+				runNow = endNotified.get();
+				if (!runNow) {
+					endListeners.add(listener);
+				}
+			}
+			if (runNow) {
+				try {
+					listener.run();
+				} catch (Throwable t) {
+					t.printStackTrace();
+				}
+			}
+		}
+		/**
+		 * 记录会话标题。
+		 * <p>
+		 * 空字符串与 null 忽略；后到的非空标题覆盖先前的值。官方顺带生成的标题不计费；
+		 * 不支持官方能力的提供商通过 {@code SessionTitleGenerator} 兜底生成，其用量会补记到本输出。
+		 * 标题不写入历史，只供调用方展示或落库。
+		 * </p>
+		 *
+		 * @param title 标题文本，可为 null
+		 */
+		public void putTitle(String title) {
+			if (title == null || title.trim().isEmpty())
+				return;
+			this.title = title.trim();
+		}
+		@Override
+		public String getTitle() {
+			return title;
 		}
 		public void exception(IOException ex) {
 			reasoner.putException(ex);
@@ -387,18 +519,76 @@ public interface AIOutput {
 		public final MessageReader content;
 		private final List<UsageIntf<?>> usages = new ArrayList<>();
 		private final List<Consumer<UsageIntf<?>>> usageListener = new ArrayList<>();
+		/** 官方顺带生成的会话标题，没有时为 null。 */
+		private volatile String title;
+		/** 本轮正文的有限副本：轮末生成会话标题时用来回看这一轮回复了什么。 */
+		private final String capturedText;
+		/** 正文副本的最大字符数。 */
+		private static final int CAPTURE_LIMIT = 2000;
 		public FilledAIOutput(MessageContents reasoning,String content,UsageIntf<?> usage) {
-			this(reasoning, new MutableMessageContents(content), usage);
+			this(reasoning, new MutableMessageContents(content), usage, null);
+		}
+		/**
+		 * @param reasoning 思维链内容
+		 * @param content   正文纯文本
+		 * @param usage     本次用量，可为 null
+		 * @param title     官方顺带生成的会话标题，可为 null
+		 */
+		public FilledAIOutput(MessageContents reasoning,String content,UsageIntf<?> usage,String title) {
+			this(reasoning, new MutableMessageContents(content), usage, title);
 		}
 		public FilledAIOutput(MessageContents reasoning,MessageContents content,UsageIntf<?> usage) {
+			this(reasoning, content, usage, null);
+		}
+		/**
+		 * @param reasoning 思维链内容
+		 * @param content   正文内容
+		 * @param usage     本次用量，可为 null
+		 * @param title     官方顺带生成的会话标题，可为 null
+		 */
+		public FilledAIOutput(MessageContents reasoning,MessageContents content,UsageIntf<?> usage,
+				String title) {
 			this.reasoner=new MessageReader(reasoning);
 			this.content=new MessageReader(content);
+			this.capturedText=capture(content);
+			setTitle(title);
 			// 内容在构造时就已经全部给出，直接标记结束，读取方读完后能正常收工
 			this.reasoner.setEnded();
 			this.content.setEnded();
 			if (usage != null) {
 				this.usages.add(usage);
 			}
+		}
+		/**
+		 * 写入会话标题（供不支持官方标题能力的提供商在非流式请求里补写）。
+		 *
+		 * @param title 标题文本；null 或空白表示没有标题
+		 */
+		public void setTitle(String title) {
+			this.title=title==null||title.trim().isEmpty()?null:title.trim();
+		}
+		/**
+		 * 本轮正文的有限副本（最多 {@value #CAPTURE_LIMIT} 个字符）。
+		 * <p>
+		 * 在构造时从原始内容集合里取一份纯文本：正文读取器只能读一次，轮末再读会把内容吞掉，
+		 * 因此这里提前留一份给会话标题兜底使用。
+		 * </p>
+		 *
+		 * @return 本轮正文的纯文本，可能为空字符串
+		 */
+		public String getCapturedText() {
+			return capturedText;
+		}
+		/** 截取内容集合里的纯文本。 */
+		private static String capture(MessageContents content) {
+			if (content == null)
+				return "";
+			String text = content.getPlainText();
+			return text.length() <= CAPTURE_LIMIT ? text : text.substring(0, CAPTURE_LIMIT);
+		}
+		@Override
+		public String getTitle() {
+			return title;
 		}
 		@Override
 		public MessageReader getReasoner() {

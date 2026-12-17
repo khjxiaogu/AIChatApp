@@ -219,6 +219,7 @@ public class H3VideoMcp implements ToolProvider {
 						"画面比例，必须是 16:9/9:16/1:1/4:3/3:4 之一；默认 16:9（横屏）。", "画面比例")
 				.putOptionalParam("duration",
 						"视频时长（秒），" + durationHint + "；代码会向上吸附到 H3 的 17k+5 帧格。", "时长（秒）")
+				.quotaEstimator(arguments -> estimateQuota(arguments, effectiveMode))
 				.presenter(ToolCallPresenter.ofArgument(effectiveMode.displayName(), "prompt"))
 				.tool((data, output, manager) -> {
 					// 先确认 H3 模型有可用节点：不在线时直接失败，不创建任务、不进入后台队列
@@ -693,6 +694,22 @@ public class H3VideoMcp implements ToolProvider {
 		String prompt = JsonConfig.getNonBlankString(jo, "prompt", "");
 		return new H3VideoUsage(size[0], size[1], seconds, effectiveMode.steps(), true,
 				effectiveMode.tier(), H3VideoUsage.textTokens(prompt));
+	}
+
+	/**
+	 * 额度预估：按工具入参估算本次视频生成需要的配额。
+	 *
+	 * @param arguments 工具完整入参 JSON
+	 * @param mode      视频模式
+	 * @return 预计配额；参数非法或无法预估时返回负数
+	 */
+	static double estimateQuota(String arguments, Mode mode) {
+		try {
+			JsonObject jo = JsonParser.parseString(arguments).getAsJsonObject();
+			return createUsage(jo, mode).getEquivantTokens();
+		} catch (Throwable ex) {
+			return -1d;
+		}
 	}
 
 	/**

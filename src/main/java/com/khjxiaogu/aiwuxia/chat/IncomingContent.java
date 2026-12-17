@@ -59,6 +59,24 @@ public interface IncomingContent {
 		}
 	}
 
+	/** 只在适配器与会话之间传递临时地址，聊天记录里仅保留随机引用。 */
+	final class VideoBlock implements IncomingContent {
+		private final String id = "video-" + java.util.UUID.randomUUID();
+		private final String url;
+
+		public VideoBlock(String url) {
+			this.url = url == null ? "" : url.trim();
+		}
+
+		public String getId() {
+			return id;
+		}
+
+		public String getUrl() {
+			return url;
+		}
+	}
+
 	/**
 	 * 文件块（群文件/普通附件）。
 	 * <p>

@@ -1,0 +1,4 @@
+{
+	"//": "Agent Plan 套餐开关：allowNonSeedModels=false 时只保留 Seed 系列（禁用套餐里的 DeepSeek V4 系列）；这些模型提示会交给其它已配置的提供商（例如火山按量调用）。也可以写 \"seedOnly\": true。改完执行应用 reload 或重启服务生效。",
+	"allowNonSeedModels": false
+}

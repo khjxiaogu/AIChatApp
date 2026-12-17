@@ -544,6 +544,32 @@ html.day-mode .setting-hint {
     word-break: break-word;
 }
 
+/* 应用默认模型角标：标在目录树里与应用默认一致的那个模型节点上 */
+.model-tree-default-badge {
+    flex: 0 0 auto;
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 0.7rem;
+    line-height: 1.6;
+    color: #cfe5ff;
+    background: rgba(42,127,255,0.35);
+    border: 1px solid rgba(120,180,255,0.5);
+}
+
+/* 模型折扣小标签：配置了折扣的模型在名称后显示“N折” */
+.model-tree-discount-badge {
+    flex: 0 0 auto;
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 0.7rem;
+    line-height: 1.6;
+    color: #ffe2b8;
+    background: rgba(255,150,40,0.3);
+    border: 1px solid rgba(255,190,120,0.45);
+}
+
 .model-tree-empty {
     padding: 8px;
     opacity: 0.6;
@@ -1009,6 +1035,18 @@ html.day-mode .model-tree-item.is-selected {
 
 html.day-mode .model-tree-children {
     border-left-color: rgba(0,0,0,0.12);
+}
+
+html.day-mode .model-tree-default-badge {
+    color: #1f5fbf;
+    background: rgba(42,127,255,0.14);
+    border-color: rgba(42,127,255,0.35);
+}
+
+html.day-mode .model-tree-discount-badge {
+    color: #a95900;
+    background: rgba(255,150,40,0.16);
+    border-color: rgba(255,150,40,0.4);
 }
 
 /* ---- 消息内操作（重说/撤回/朗读） ---- */

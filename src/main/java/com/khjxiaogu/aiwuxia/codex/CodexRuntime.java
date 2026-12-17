@@ -35,7 +35,7 @@ import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
  * <ul>
  *   <li>Codex 的线程（会话）可以同时存在很多个，一个进程足够服务所有群；</li>
  *   <li>每个群/每个 MCP 用户用自己的归属键隔离线程，互不串话；</li>
- *   <li>审批桥只需要装一次，按每次审批自带的管理员账号投递。</li>
+ *   <li>每个归属键绑定自己的审批发送器，避免多个机器人之间串发。</li>
  * </ul>
  * <p>
  * 线程安全：所有公开方法都是同步的，重复调用只会创建一次服务。
@@ -72,7 +72,6 @@ public final class CodexRuntime {
 
     private static volatile CodexService service;
     private static volatile CodexConfig config;
-    private static volatile boolean bridgeInstalled;
     /** 对话 AI 预审回调；服务启动前设置也会在创建时应用。 */
     private static volatile CodexReviewHandler reviewHandler;
 
@@ -136,7 +135,7 @@ public final class CodexRuntime {
     }
 
     /**
-     * 为一个归属键创建 MCP 工具集，并（首次调用时）安装 QQ 审批桥。
+     * 为一个归属键创建 MCP 工具集，并绑定对应的 QQ 审批桥。
      *
      * @param owner      归属键，例如 {@code qq:123:456}
      * @param cfg        配置，null 时使用已有配置；都没有则返回 null
@@ -156,7 +155,7 @@ public final class CodexRuntime {
     }
 
     /**
-     * 为一个归属键创建 MCP 工具集，并（首次调用时）安装 QQ 审批桥。
+     * 为一个归属键创建 MCP 工具集，并绑定对应的 QQ 审批桥。
      *
      * @param owner      归属键，例如 {@code qq:123:456}
      * @param cfg        配置，null 时使用已有配置；都没有则返回 null
@@ -177,7 +176,7 @@ public final class CodexRuntime {
     }
 
     /**
-     * 为一个归属键创建 MCP 工具集，并（首次调用时）安装 QQ 审批桥。
+     * 为一个归属键创建 MCP 工具集，并绑定对应的 QQ 审批桥。
      *
      * @param owner      归属键，例如 {@code qq:123:456}
      * @param cfg        配置，null 时使用已有配置；都没有则返回 null
@@ -194,14 +193,17 @@ public final class CodexRuntime {
             return null;
         }
         current.setOwnerAdmin(owner, adminId);
-        if (cfg != null && cfg.cwd != null) {
-            // 多 agent：每个用户可以有自己的一套 codex 配置/项目目录
+        if (cfg != null) {
+            // 多 agent：每个用户/会话可以有自己的一套 codex 配置（目录、项目、模型、推理强度）。
+            // 模型/effort 为空时传空串，表示清除该归属键的覆盖，由 Codex 默认（或全局 -D，已在会话配置解析时并入）决定。
             current.setOwnerCwd(owner, cfg.cwd);
             current.setOwnerProject(owner, cfg.project, cfg.projectId);
+            current.setOwnerModel(owner, cfg.model);
+            current.setOwnerEffort(owner, cfg.effort);
+            current.setOwnerAllowedModels(owner, cfg.models);
         }
-        if (sender != null && !bridgeInstalled) {
-            current.setApprovalBridge(new QqApprovalBridge(sender));
-            bridgeInstalled = true;
+        if (sender != null) {
+            current.setOwnerApprovalBridge(owner, new QqApprovalBridge(sender));
         }
         return new CodexMcp(current, owner, asyncSend);
     }
@@ -235,7 +237,6 @@ public final class CodexRuntime {
     public static synchronized void shutdown() {
         CodexService current = service;
         service = null;
-        bridgeInstalled = false;
         if (current != null) {
             current.close();
         }

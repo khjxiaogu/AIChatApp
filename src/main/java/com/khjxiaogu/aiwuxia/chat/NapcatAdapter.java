@@ -643,6 +643,10 @@ public class NapcatAdapter implements ChatAdapter {
 		if (!"group".equals(eventType)) {
 			return;
 		}
+		// 忽略机器人自己发出的群消息（message_sent 回显），避免被当成群友发言再次处理
+		if (isMessageSent(message)) {
+			return;
+		}
 		System.out.println("received group message: " + frame);
 		IncomingMessage parsed = parseGroupMessage(message);
 		if (parsed != null) {
@@ -734,6 +738,7 @@ public class NapcatAdapter implements ChatAdapter {
 		String replyTo = null;
 		Set<String> mentioned = new LinkedHashSet<>();
 		Map<String, String> imageUrls = new HashMap<>();
+		List<IncomingContent.VideoBlock> videos = new ArrayList<>();
 		if (segments != null) {
 			for (JsonElement element : segments) {
 				if (element == null || !element.isJsonObject()) {
@@ -750,6 +755,8 @@ public class NapcatAdapter implements ChatAdapter {
 					if (!file.isEmpty() && !imageUrl.isEmpty()) {
 						imageUrls.put(file, imageUrl);
 					}
+				} else if ("video".equals(type)) {
+					videos.add(videoBlock(data));
 				} else if ("at".equals(type)) {
 					String qq = JsonConfig.getStringOrEmpty(data, "qq");
 					// @全体（qq=all）不算 @ 机器人
@@ -773,12 +780,18 @@ public class NapcatAdapter implements ChatAdapter {
 				elements = raw.getAsJsonArray("elements");
 			}
 		}
+		int nextVideo = 0;
 		if (elements != null) {
 			for (JsonElement element : elements) {
 				if (element == null || !element.isJsonObject()) {
 					continue;
 				}
 				JsonObject melm = element.getAsJsonObject();
+				if (melm.has("videoElement") && melm.get("videoElement").isJsonObject()
+						&& nextVideo < videos.size()) {
+					contents.add(videos.get(nextVideo++));
+					continue;
+				}
 				JsonElement replyElement = melm.get("replyElement");
 				if (replyElement != null && replyElement.isJsonObject()) {
 					JsonObject reply = replyElement.getAsJsonObject();
@@ -815,6 +828,8 @@ public class NapcatAdapter implements ChatAdapter {
 						: new JsonObject();
 				if ("text".equals(type)) {
 					contents.add(new IncomingContent.TextBlock(JsonConfig.getStringOrEmpty(data, "text")));
+				} else if ("video".equals(type)) {
+					contents.add(videos.get(nextVideo++));
 				} else if ("image".equals(type)) {
 					String imageRef = JsonConfig.getStringOrEmpty(data, "url");
 					if (imageRef.isEmpty()) {
@@ -825,6 +840,8 @@ public class NapcatAdapter implements ChatAdapter {
 			}
 		}
 
+		// 部分版本只在标准消息段提供视频。
+		contents.addAll(videos.subList(nextVideo, videos.size()));
 		IncomingMessage.Builder builder = IncomingMessage.builder().chatId(chatId).selfId(selfId)
 				.senderId(senderId).senderName(senderName).senderRole(senderRole)
 				.messageId(messageId).replyToMessageId(replyTo)
@@ -856,7 +873,12 @@ public class NapcatAdapter implements ChatAdapter {
 		return builder.toString();
 	}
 
-	/** 解析私聊消息事件（只用来收集管理员答复）。 */
+	private static IncomingContent.VideoBlock videoBlock(JsonObject data) {
+		return new IncomingContent.VideoBlock(JsonConfig.getNonBlankString(data, "url",
+				JsonConfig.getStringOrEmpty(data, "file")));
+	}
+
+	/** 解析私聊消息事件。 */
 	private IncomingMessage parsePrivateMessage(JsonObject message) {
 		JsonObject sender = message.has("sender") && message.get("sender").isJsonObject()
 				? message.getAsJsonObject("sender")
@@ -877,6 +899,10 @@ public class NapcatAdapter implements ChatAdapter {
 					continue;
 				}
 				JsonObject segment = element.getAsJsonObject();
+				if ("video".equals(JsonConfig.getStringOrEmpty(segment, "type"))) {
+					contents.add(videoBlock(JsonConfig.getObject(segment, "data")));
+					continue;
+				}
 				if (!"text".equals(JsonConfig.getStringOrEmpty(segment, "type"))) {
 					continue;
 				}

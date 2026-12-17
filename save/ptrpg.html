@@ -167,7 +167,7 @@
 					<div class="model-selector" :class="{ 'is-disabled': !aiConnected }">
 						<label>选择模型</label>
 						<p v-if="!aiConnected" class="setting-hint">连接断开，暂时无法切换模型</p>
-						<model-tree v-model="aiModel" :nodes="aiModelTree" @change="aiSetModel"></model-tree>
+						<model-tree v-model="aiModel" :nodes="aiModelTree" :default-name="aiDefaultModelName" :default-key="aiDefaultModel" :default-discount="aiDefaultModelDiscount" @change="aiSetModel"></model-tree>
 					</div>
 					<!-- 导出按钮（原功能保留） -->
 					<button class="btn setting-export-btn" @click="exportHistory" :disabled="!aiConnected">

@@ -100,6 +100,13 @@ public class ToolData {
 	 * </p>
 	 */
 	public final boolean orderSensitive;
+	/**
+	 * 额度预估器：按工具完整入参估算本次调用需要的配额（等效 token）。
+	 * <p>
+	 * 为 {@code null} 或返回负数时，MCP 服务器不做前置额度检查，只在调用完成后按实际用量结算。
+	 * </p>
+	 */
+	public final QuotaEstimator quotaEstimator;
 
 	public ToolData(Tool tool, String name, String description, Map<String, String> params) {
 		this(tool, name, description, params, ToolCallPresenter.defaults());
@@ -158,6 +165,17 @@ public class ToolData {
 			ToolCallPresenter presenter, boolean async, int maxCalls, boolean sessionOnly, boolean orderSensitive,
 			Map<String, String> paramLabels, Set<String> optionalParams, Map<String, String> urlParams,
 			Set<String> deferredUrlParams) {
+		this(tool, name, description, params, presenter, async, maxCalls, sessionOnly, orderSensitive, paramLabels,
+				optionalParams, urlParams, deferredUrlParams, null);
+	}
+
+	/**
+	 * @param quotaEstimator 额度预估器，可为 null
+	 */
+	public ToolData(Tool tool, String name, String description, Map<String, String> params,
+			ToolCallPresenter presenter, boolean async, int maxCalls, boolean sessionOnly, boolean orderSensitive,
+			Map<String, String> paramLabels, Set<String> optionalParams, Map<String, String> urlParams,
+			Set<String> deferredUrlParams, QuotaEstimator quotaEstimator) {
 		super();
 		this.tool = tool;
 		this.name = name;
@@ -175,6 +193,7 @@ public class ToolData {
 		this.maxCalls = maxCalls;
 		this.sessionOnly = sessionOnly;
 		this.orderSensitive = orderSensitive;
+		this.quotaEstimator = quotaEstimator;
 	}
 
 	/**
@@ -245,7 +264,7 @@ public class ToolData {
 			urlDescriptions.put(entry.getKey(), base + "，内容为http或者https链接或文件id");
 		}
 		return new ToolData(tool, name, description, urlDescriptions, presenter, async, maxCalls, sessionOnly,
-				orderSensitive, paramLabels, optionalParams, urlParams, deferredUrlParams);
+				orderSensitive, paramLabels, optionalParams, urlParams, deferredUrlParams, quotaEstimator);
 	}
 
 	/**
@@ -346,6 +365,7 @@ public class ToolData {
 		private int maxCalls = -1;
 		private boolean sessionOnly;
 		private boolean orderSensitive;
+		private QuotaEstimator quotaEstimator;
 
 		public Builder tool(Tool tool) {
 			this.tool = tool;
@@ -483,6 +503,17 @@ public class ToolData {
 		 */
 		public Builder orderSensitive(boolean orderSensitive) {
 			this.orderSensitive = orderSensitive;
+			return this;
+		}
+
+		/**
+		 * 设置额度预估器：MCP 服务器会在调用前用它判断用户额度是否足够。
+		 *
+		 * @param quotaEstimator 预估器，可为 null
+		 * @return 当前 Builder
+		 */
+		public Builder quotaEstimator(QuotaEstimator quotaEstimator) {
+			this.quotaEstimator = quotaEstimator;
 			return this;
 		}
 
@@ -729,7 +760,8 @@ public class ToolData {
 			Map<String, String> immutableUrlParams = new HashMap<>(urlParams);
 			Set<String> immutableDeferredUrlParams = new HashSet<>(deferredUrlParams);
 			return new ToolData(tool, name, description, immutableParams, presenter, async, maxCalls, sessionOnly,
-					orderSensitive, immutableLabels, immutableOptional, immutableUrlParams, immutableDeferredUrlParams);
+					orderSensitive, immutableLabels, immutableOptional, immutableUrlParams, immutableDeferredUrlParams,
+					quotaEstimator);
 		}
 
 		public Builder(String name, String description) {

@@ -1,8 +1,8 @@
 package com.khjxiaogu.aiwuxia.mcp.server;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -73,7 +73,8 @@ import com.khjxiaogu.aiwuxia.utils.ToolProgress;
  *       {@value #TASK_RESULT_TOOL} 工具轮询结果。</li>
  *   <li>需要中止时用内置的 {@value #TASK_CANCEL_TOOL}：本地模型执行方按任务实际实现决定能否取消
  *       并回报未消费部分的返还比例；取消成功按该比例退还预扣的固定调用费，已消费部分仍然扣除，
- *       排队阶段取消固定全额返还。</li>
+ *       排队阶段取消固定全额返还。任务确实存在但执行方无法中止时直接返回
+ *       {@value #TASK_RUNNING_CANNOT_CANCEL}，任务不存在/已过期与任务已结束各有独立提示，三者不混用。</li>
  *   <li>声明为同步的工具也会在后台线程执行，但最多等待 {@link #SYNC_WAIT_MS}（20 秒）；
  *       到时仍未完成就立即转为异步任务、返回任务 id，任务在后台继续执行，
  *       计费同样在任务真正完成时结算。</li>
@@ -105,8 +106,15 @@ public class McpServer {
      * 实际实现决定。取消成功后按连接器返回的返还比例退还本次调用预扣的固定调用费，已经消费的
      * 部分仍然扣除；排队阶段取消固定全额返还。
      * </p>
+     * <p>
+     * 结果只有三种，互不混用：任务不存在或已过期时返回“任务不存在或已过期”；任务已经结束时返回
+     * “任务已经结束，无法取消”；任务确实存在、仍在执行、但执行方无法中止时直接返回
+     * {@value #TASK_RUNNING_CANNOT_CANCEL}，任务继续执行。
+     * </p>
      */
     public static final String TASK_CANCEL_TOOL = "mcp_task_cancel";
+    /** 任务确实存在且仍在执行、但执行方无法中止时的统一提示。 */
+    private static final String TASK_RUNNING_CANNOT_CANCEL = "任务已在执行，无法取消";
     /** 当前配额查询工具名。 */
     public static final String QUOTA_TOOL = "mcp_quota";
     /** 用户名下文件列表工具名。 */
@@ -117,14 +125,8 @@ public class McpServer {
     public static final String DEFAULT_TOOL_PREFIX = "k_mm_";
     /** 工具名前缀系统属性（未在 mcp.json 配置时使用）。 */
     public static final String TOOL_PREFIX_PROPERTY = "mcpToolPrefix";
-    /**
-     * 已完成的异步任务在内存中的保留时间：30 分钟。
-     * <p>
-     * 只用于清理“已经结算完成、但客户端一直没来取结果”的任务；<b>未完成</b>的任务
-     * （例如长视频生成还在跑）不设过期时间，永久保留，直到任务完成并结算。
-     * </p>
-     */
-    private static final long FINISHED_TASK_TTL_MS = 30L * 60L * 1000L;
+    /** 异步任务结果从任务完成时起保留 24 小时。 */
+    private static final long FINISHED_TASK_TTL_MS = TimeUnit.HOURS.toMillis(24);
     /** 单次查询异步任务最多等待时间，避免 MCP 客户端超时。 */
     private static final long TASK_WAIT_SECONDS = 20L;
     /**
@@ -371,6 +373,7 @@ public class McpServer {
             return t;
         });
         this.roundSweeper.scheduleWithFixedDelay(this::sweepDirectRounds, 1L, 1L, TimeUnit.SECONDS);
+        this.roundSweeper.scheduleWithFixedDelay(this::cleanupAsyncTasks, 5L, 5L, TimeUnit.MINUTES);
     }
 
     /**
@@ -503,7 +506,7 @@ public class McpServer {
                 "查询异步 MCP 工具的任务结果。传入 task_id（异步工具返回的任务 ID，"
                         + "只对提交任务的用户有效）；任务未完成时只返回状态：排队中会显示排队预计"
                         + "（还要多久开始）与任务预计完成；执行中会显示进度与任务预计完成。"
-                        + "传 immediate=true 不等待任务完成，直接返回当前状态。")
+                        + "传 immediate=true 不等待任务完成，直接返回当前状态。已完成的结果可在 24 小时内重复查询。")
                 .putParam("task_id", "异步工具返回的任务 ID。", "任务 ID")
                 .putOptionalParam("immediate", "是否立即返回。true 表示不等待任务完成，直接返回当前状态；默认 false，会短暂等待任务完成。",
                         "立即返回")
@@ -516,15 +519,19 @@ public class McpServer {
      * <p>
      * 取消是“请求中止”：本地模型连接器按任务的实际实现决定能否取消，排队阶段固定可以取消且
      * 全额返还。取消成功后按连接器返回的返还比例退还本次调用预扣的配额，已经消费的部分仍然
-     * 扣除；取消失败时任务继续执行，可以继续用 {@value #TASK_RESULT_TOOL} 查询结果。
+     * 扣除；任务确实存在但执行方无法中止时直接返回 {@value #TASK_RUNNING_CANNOT_CANCEL}，
+     * 任务继续执行，可以用 {@value #TASK_RESULT_TOOL} 查询结果。任务不存在/已过期与任务已结束
+     * 各有独立提示，不与“已在执行”混用。
      * </p>
      */
     private ToolData createTaskCancelTool() {
         return new ToolData.Builder(TASK_CANCEL_TOOL,
                 "取消一个仍在执行的异步 MCP 任务。传入 task_id（异步工具返回的任务 ID，只对提交任务的用户有效）。"
-                        + "是否取消成功由任务执行方（本地模型客户端）"
-                        + "按任务实际实现决定；取消成功后按执行方返回的返还比例退还本次调用预扣的配额"
-                        + "（已消费部分仍扣除，排队阶段取消固定全额返还），失败时任务继续执行。")
+                        + "任务不存在或已过期时返回“任务不存在或已过期”；任务已经结束时返回“任务已经结束，无法取消”；"
+                        + "任务已在执行且执行方无法中止时直接返回“任务已在执行，无法取消”，任务继续执行，"
+                        + "可以改用 " + exposedName(TASK_RESULT_TOOL) + " 查询结果。"
+                        + "取消成功后按执行方返回的返还比例退还本次调用预扣的配额"
+                        + "（已消费部分仍扣除，排队阶段取消固定全额返还）。")
                 .putParam("task_id", "异步工具返回的任务 ID。", "任务 ID")
                 .tool((data, output, manager) -> CompletableFuture.completedFuture(cancelTask(data, null)))
                 .build();
@@ -673,7 +680,6 @@ public class McpServer {
      * @return 工具结果
      */
     private ToolResult queryTask(String data, McpAccessTokenStore.Token token) {
-        cleanupAsyncTasks();
         String taskId;
         boolean immediate = false;
         JsonObject json;
@@ -702,12 +708,25 @@ public class McpServer {
         } catch (RuntimeException ignored) {
             // immediate 非法时按默认值 false 处理
         }
-        AsyncTask task = asyncTasks.get(taskKey(ownerUid(token), taskId));
+        String key = taskKey(ownerUid(token), taskId);
+        long now = System.currentTimeMillis();
+        AsyncTask task = findActiveTask(key, now);
         if (task == null) {
+            if (fileRegistry != null) {
+                try {
+                    ToolResult result = fileRegistry.findTaskResult(key, now);
+                    if (result != null) {
+                        return result;
+                    }
+                } catch (SQLException | RuntimeException ex) {
+                    System.err.println("[MCP] 读取任务结果失败：task_id=" + taskId + " " + ex);
+                    return ToolResult.failure("读取任务结果失败，请稍后重试：" + taskId);
+                }
+            }
             return ToolResult.failure("任务不存在或已过期：" + taskId);
         }
         if (immediate) {
-            if (!task.settled.get()) {
+            if (!task.processed.isDone()) {
                 return ToolResult.text(task.statusText());
             }
         } else {
@@ -724,13 +743,7 @@ public class McpServer {
                 return ToolResult.failure("任务查询失败：" + describe(cause));
             }
         }
-        if (!task.success) {
-            return ToolResult.failure(task.resultText);
-        }
-        if (task.result == null) {
-            return ToolResult.text(task.resultText);
-        }
-        return ToolResult.of(task.resultText, task.result.getAttachments());
+        return task.result;
     }
 
     /** 令牌所属用户；没有令牌时返回 null。 */
@@ -808,7 +821,7 @@ public class McpServer {
 
     /** 异步任务表的键：同一用户的 id 唯一，不同用户互不影响。 */
     private static String taskKey(String ownerUid, String code) {
-        return (ownerUid == null ? "anon" : ownerUid) + "|" + code;
+        return (ownerUid == null ? "0" : "1|" + ownerUid) + "|" + code;
     }
 
     /** 判断参数是否是合法的任务 id：4 位 base62。 */
@@ -838,8 +851,8 @@ public class McpServer {
      * 为新任务生成当前用户内唯一的任务 id，并登记到任务表。
      * <p>
      * id 只是随机数，与任务内容、提交顺序、内部对象都没有可推导的关联；同一用户并发提交时
-     * 通过 {@link Map#putIfAbsent} 保证不会拿到同一个 id。随机重试失败后按随机起点顺序扫描整个
-     * base62 空间，保证极端情况下也能登记。
+     * 通过 {@link Map#computeIfAbsent} 检查内存中的任务与持久化的结果。随机重试失败后按随机
+     * 起点顺序扫描整个 base62 空间，保证极端情况下也能登记。
      * </p>
      *
      * @param task 待登记任务
@@ -848,7 +861,7 @@ public class McpServer {
     private String registerTask(AsyncTask task) {
         for (int i = 0; i < TASK_CODE_RANDOM_ATTEMPTS; i++) {
             String code = randomTaskCode();
-            if (asyncTasks.putIfAbsent(taskKey(task.ownerUid, code), task) == null) {
+            if (reserveTaskCode(task, code)) {
                 return code;
             }
         }
@@ -859,11 +872,31 @@ public class McpServer {
         int start = ThreadLocalRandom.current().nextInt(space);
         for (int offset = 0; offset < space; offset++) {
             String code = taskCodeOf((start + offset) % space);
-            if (asyncTasks.putIfAbsent(taskKey(task.ownerUid, code), task) == null) {
+            if (reserveTaskCode(task, code)) {
                 return code;
             }
         }
         throw new IllegalStateException("任务 id 空间已满，无法登记新任务");
+    }
+
+    private boolean reserveTaskCode(AsyncTask task, String code) {
+        String key = taskKey(task.ownerUid, code);
+        return asyncTasks.computeIfAbsent(key, ignored -> {
+            try {
+                if (fileRegistry != null && fileRegistry.hasTaskResult(key, System.currentTimeMillis())) {
+                    return null;
+                }
+            } catch (SQLException ex) {
+                System.err.println("[MCP] 检查任务编号失败：" + ex);
+            }
+            return task;
+        }) == task;
+    }
+
+    /** 任务仍在执行时始终可查，内存中的完成结果与 SQLite 采用相同的过期规则。 */
+    private AsyncTask findActiveTask(String key, long now) {
+        AsyncTask task = asyncTasks.get(key);
+        return task == null || task.isExpired(now) ? null : task;
     }
 
     /** 把 {@code 0 ~ 62^4-1} 的下标写成 4 位 base62（只在随机重试全部撞车时使用）。 */
@@ -881,8 +914,13 @@ public class McpServer {
      * 取消一个仍在执行的异步任务。
      * <p>
      * 只有任务仍未结束、属于当前令牌用户、且能定位到本地模型请求（工具把 {@link ToolJob} 作为
-     * 进度接收方传给了 {@code LocalModel.send/require}）时才会真正下发取消；其余情况按“不能取消”
-     * 返回，任务继续执行。取消成功后不在这里直接退费：任务完成回调会收到
+     * 进度接收方传给了 {@code LocalModel.send/require}）时才会真正下发取消。结果按三种情况区分，
+     * 互不混用：任务不存在或已过期（含不属于当前用户）→“任务不存在或已过期”；任务已经结束→
+     * “任务已经结束，无法取消”；任务确实存在且仍在执行、但执行方无法中止（没有执行句柄、执行方
+     * 拒绝、回执超时或取消请求异常）→{@value #TASK_RUNNING_CANNOT_CANCEL}，任务继续执行。
+     * </p>
+     * <p>
+     * 取消成功后不在这里直接退费：任务完成回调会收到
      * {@link com.khjxiaogu.aiwuxia.modelproxy.LocalModelCancelledException}（或从 job 上取回取消
      * 结果），按其中的返还比例退还预扣配额并结算已经产生的用量。
      * </p>
@@ -892,7 +930,6 @@ public class McpServer {
      * @return 工具结果
      */
     private ToolResult cancelTask(String data, McpAccessTokenStore.Token token) {
-        cleanupAsyncTasks();
         String taskId;
         try {
             JsonObject json = JsonParser.parseString(data == null ? "{}" : data).getAsJsonObject();
@@ -907,13 +944,21 @@ public class McpServer {
         if (!isTaskCode(taskId)) {
             return ToolResult.failure("参数错误：task_id 必须是异步工具返回的任务 ID。");
         }
-        AsyncTask task = asyncTasks.get(taskKey(ownerUid(token), taskId));
-        if (task == null) {
-            return ToolResult.failure("任务不存在或已过期：" + taskId);
-        }
         String uid = ownerUid(token);
-        if (task.ownerUid != null && uid != null && !task.ownerUid.equals(uid)) {
-            // 不暴露别的用户的任务是否存在
+        String key = taskKey(uid, taskId);
+        long now = System.currentTimeMillis();
+        AsyncTask task = findActiveTask(key, now);
+        if (task == null) {
+            if (fileRegistry != null) {
+                try {
+                    if (fileRegistry.hasTaskResult(key, now)) {
+                        return ToolResult.failure("任务已经结束，无法取消：" + taskId);
+                    }
+                } catch (SQLException ex) {
+                    System.err.println("[MCP] 查询任务状态失败：task_id=" + taskId + " " + ex);
+                    return ToolResult.failure("查询任务状态失败，请稍后重试：" + taskId);
+                }
+            }
             return ToolResult.failure("任务不存在或已过期：" + taskId);
         }
         if (task.settled.get()) {
@@ -921,31 +966,57 @@ public class McpServer {
         }
         ToolJob<?> job = task.job;
         if (job == null) {
-            return ToolResult.failure("该任务不支持取消：没有可取消的本地模型执行句柄");
+            // 任务确实存在（不存在/不属于当前用户已在上面按“任务不存在或已过期”返回），
+            // 只是没有可下发取消的本地模型执行句柄：统一按“已在执行无法取消”直接提示
+            System.out.println("[MCP] 任务无法取消（没有本地模型执行句柄），任务继续执行：task_id=" + taskId);
+            return cannotCancel(taskId);
         }
         LocalModelHandshaker.CancelOutcome outcome;
         try {
             // 取消是“一问一答”：本地模型连接器按任务实际实现决定能否停并返回返还比例
             outcome = LocalModel.cancelTask(job, "MCP 客户端取消任务").get(TASK_WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException ex) {
-            return ToolResult.failure("取消请求超时，任务可能仍在执行：" + taskId);
+            System.out.println("[MCP] 取消请求超时，任务继续执行：task_id=" + taskId);
+            return cannotCancel(taskId);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             return ToolResult.failure("取消请求被中断：" + taskId);
         } catch (ExecutionException ex) {
             Throwable cause = ex.getCause() == null ? ex : ex.getCause();
-            return ToolResult.failure("取消请求失败：" + describe(cause));
+            System.out.println("[MCP] 取消请求失败，任务继续执行：task_id=" + taskId + "，原因："
+                    + describe(cause));
+            return cannotCancel(taskId);
         }
         if (outcome == null || !outcome.isCancelled()) {
+            // 取消是“请求中止”：执行方拒绝后任务已经在跑；执行方不再把内部细节透给模型，
+            // 只写日志便于排查。取消途中任务刚好结束时按“已经结束”返回，避免误报“仍在执行”
+            if (task.settled.get()) {
+                return ToolResult.failure("任务已经结束，无法取消：" + taskId);
+            }
             String detail = outcome == null || outcome.getDetail().isEmpty() ? "执行方无法取消该任务"
                     : outcome.getDetail();
-            return ToolResult.text("任务未取消（" + detail + "），任务继续执行，可用 " + exposedName(TASK_RESULT_TOOL)
-                    + " 查询结果：" + taskId);
+            System.out.println("[MCP] 任务无法取消（" + detail + "），任务继续执行：task_id=" + taskId);
+            return cannotCancel(taskId);
         }
         return ToolResult.text("任务已取消：task_id=" + taskId + "，返还比例 "
                 + Math.round(outcome.getRefundRatio() * 100d)
                 + "%（按该比例退还本次调用预扣的配额，已经消费的部分仍然扣除）"
                 + (outcome.getDetail().isEmpty() ? "" : "：" + outcome.getDetail()));
+    }
+
+    /**
+     * “任务已经在执行、无法取消”的统一提示。
+     * <p>
+     * 只在任务确实存在、属于当前用户且还没有结束时使用：任务不存在、已过期或不属于当前用户时
+     * 仍按“任务不存在或已过期”返回，两者不混用。执行方给出的内部细节只写日志，不透给模型。
+     * </p>
+     *
+     * @param taskId 任务 id
+     * @return 失败结果：直接提示无法取消，并给出继续查询结果的方式
+     */
+    private ToolResult cannotCancel(String taskId) {
+        return ToolResult.failure(TASK_RUNNING_CANNOT_CANCEL + "：" + taskId + "。任务继续执行，可用 "
+                + exposedName(TASK_RESULT_TOOL) + " 查询结果。");
     }
 
     /**
@@ -955,7 +1026,7 @@ public class McpServer {
      * 简单失败只免基础调用费，任务内部已经产生的用量仍然扣除。
      * </p>
      */
-    private void finishTask(AsyncTask task, ToolResult result, Throwable error) {
+    private void finishTask(String taskCode, AsyncTask task, ToolResult result, Throwable error) {
         boolean success;
         String text;
         // 本地模型执行方确认取消：按它给出的未消费比例退还预扣费用，已经产生的用量照常结算
@@ -972,7 +1043,6 @@ public class McpServer {
             if (error != null) {
                 success = false;
                 text = wasCancelled ? "任务已取消：" + cancelDetail : "任务执行失败：" + describe(error);
-                task.result = null;
             } else {
                 success = result == null || result.isSuccess();
                 MessageContents content = result == null ? MessageContents.EMPTY : result.getContent();
@@ -984,21 +1054,19 @@ public class McpServer {
                 if (text == null) {
                     text = "";
                 }
-                task.result = result;
                 if (!success && wasCancelled) {
                     // 被取消的任务即使工具返回了失败结果，也按取消处理（不退还已消费部分）
                     text = "任务已取消：" + (cancelDetail.isEmpty() ? text : cancelDetail);
-                    task.result = null;
                 }
             }
         } catch (Throwable ex) {
             ex.printStackTrace();
             success = false;
             text = "任务执行失败：" + describe(ex);
-            task.result = null;
         }
-        task.resultText = text;
-        task.success = success;
+        task.result = success
+                ? ToolResult.of(text, result == null ? null : result.getAttachments())
+                : ToolResult.failure(text);
         // 记录完成时间：保留期从“完成”开始算，而不是从提交开始算，
         // 否则耗时超过保留期的长任务一完成就会被立刻清掉。
         task.finishedAt = System.currentTimeMillis();
@@ -1019,33 +1087,41 @@ public class McpServer {
                 }
             }
         }
+        String key = taskKey(task.ownerUid, taskCode);
+        if (persistTaskResult(key, task)) {
+            asyncTasks.remove(key, task);
+        }
         task.processed.complete(null);
     }
 
-    /**
-     * 清理已经完成并结算、但完成后超过保留期仍未被客户端取走的异步任务。
-     * <p>
-     * 未完成的任务（{@link AsyncTask#settled} 仍为 false）永久保留：既不按时间退款，也不从
-     * {@link #asyncTasks} 移除，避免长视频生成这类耗时超过保留期的任务被误判为过期而丢失结果。
-     * 任务完成后由 {@link #finishTask} 正常结算，之后从完成时间起算 {@link #FINISHED_TASK_TTL_MS} 再清理。
-     * </p>
-     */
+    private boolean persistTaskResult(String key, AsyncTask task) {
+        if (fileRegistry == null) {
+            return false;
+        }
+        try {
+            return fileRegistry.saveTaskResult(key, task.result, task.finishedAt + FINISHED_TASK_TTL_MS);
+        } catch (SQLException | RuntimeException ex) {
+            System.err.println("[MCP] 持久化任务结果失败，暂存于内存：" + ex);
+            return false;
+        }
+    }
+
+    /** 清理过期结果，并重试暂存在内存中的完成结果。 */
     private void cleanupAsyncTasks() {
         long now = System.currentTimeMillis();
-        Iterator<Entry<String, AsyncTask>> iterator = asyncTasks.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Entry<String, AsyncTask> entry = iterator.next();
+        for (Entry<String, AsyncTask> entry : asyncTasks.entrySet()) {
             AsyncTask task = entry.getValue();
-            if (!task.settled.get()) {
-                // 未完成的任务永久保留，等待它真正结束；只有已完成的任务才按保留期回收
-                continue;
+            if (task.processed.isDone()
+                    && (task.isExpired(now) || persistTaskResult(entry.getKey(), task))) {
+                asyncTasks.remove(entry.getKey(), task);
             }
-            long finishedAt = task.finishedAt;
-            if (finishedAt <= 0 || now - finishedAt <= FINISHED_TASK_TTL_MS) {
-                continue;
+        }
+        if (fileRegistry != null) {
+            try {
+                fileRegistry.cleanupTaskResults(now);
+            } catch (SQLException ex) {
+                System.err.println("[MCP] 清理已过期的任务结果失败：" + ex);
             }
-            iterator.remove();
-            task.processed.complete(null);
         }
     }
 
@@ -1067,8 +1143,6 @@ public class McpServer {
         private volatile long finishedAt;
         private final AtomicBoolean settled = new AtomicBoolean(false);
         private volatile ToolResult result;
-        private volatile String resultText = "";
-        private volatile boolean success = true;
         /** 当前阶段：queued / running；默认按执行中，收到 queued 上报后回退为排队。 */
         private volatile String phase = ToolProgress.STATUS_RUNNING;
         /** 排队预计时长（毫秒，入队时按队列里前面所有任务的预计耗时累加）；没有时为 null。 */
@@ -1089,6 +1163,11 @@ public class McpServer {
             this.charge = charge;
             this.startedAt = startedAt;
             this.ownerUid = ownerUid;
+        }
+
+        boolean isExpired(long now) {
+            long completedAt = finishedAt;
+            return completedAt > 0L && now - completedAt >= FINISHED_TASK_TTL_MS;
         }
 
         /** 接收工具 job 上报的排队/执行进度。 */
@@ -1337,9 +1416,11 @@ public class McpServer {
                 + "任何工具执行超过 " + (SYNC_WAIT_MS / 1000L) + " 秒会自动转为异步任务并返回 task_id"
                 + "（仅当前用户可见、与任务本身无关），"
                 + "此时请调用 " + exposedName(TASK_RESULT_TOOL) + " 并传入该 task_id 查询结果（不要重复提交）。"
-                + "需要中止时调用 " + exposedName(TASK_CANCEL_TOOL) + "：取消是否成功由任务执行方（本地模型客户端）"
-                + "按任务实际实现决定；排队阶段取消固定全额返还，执行中取消按执行方给出的返还比例退还本次"
-                + "调用预扣的配额，已经消费的部分仍然扣除。"
+                + "需要中止时调用 " + exposedName(TASK_CANCEL_TOOL) + "：排队阶段取消固定全额返还，执行中取消按执行方"
+                + "给出的返还比例退还本次调用预扣的配额，已经消费的部分仍然扣除。任务不存在或已过期时返回"
+                + "“任务不存在或已过期”；任务已经结束时返回“任务已经结束，无法取消”；任务已在执行且执行方"
+                + "无法中止时直接返回“任务已在执行，无法取消”，此时任务会继续执行，改用 "
+                + exposedName(TASK_RESULT_TOOL) + " 查询结果即可。"
                 + (uploadTokens == null ? ""
                         : "上传文件：先调用 " + exposedName(UPLOAD_TOKEN_TOOL) + "，再 POST " + uploadUrl()
                                 + "；下载 " + mediaUrlTemplate() + "；可用 " + exposedName(FILES_TOOL) + " 查看文件。"));
@@ -1458,11 +1539,7 @@ public class McpServer {
             // 任务查询由服务端直接处理：只在当前令牌用户的任务 id 空间内查找，
             // 不预扣费用、不写消费记录；查询本身也不会再被转成新任务。
             ToolResult queryOutcome = queryTask(arguments.toString(), token);
-            String queryText = resolveMedia(queryOutcome.getContent(), usage -> {
-            }, ownerUid(token)).toText();
-            if (queryText == null) {
-                queryText = "";
-            }
+            String queryText = queryOutcome.getText();
             Integer queryBalance = store == null || token == null ? null
                     : Integer.valueOf(store.getPaidBalance(token.getUid()));
             return successResult(queryText, 0, 0, Integer.valueOf(0), queryBalance,
@@ -1475,6 +1552,35 @@ public class McpServer {
                     : Integer.valueOf(store.getPaidBalance(token.getUid()));
             return successResult(cancelOutcome.getText(), 0, 0, Integer.valueOf(0), cancelBalance,
                     cancelOutcome.isSuccess());
+        }
+        // 前置额度检查：工具声明了预估器时，先按本次完整入参估算；
+        // 用户可用额度不足就不预扣、不执行，直接返回额度不足。
+        if (!free && store != null && token != null && tool.quotaEstimator != null) {
+            double estimated = -1d;
+            try {
+                estimated = tool.quotaEstimator.estimate(arguments.toString());
+            } catch (Throwable ex) {
+                // 预估失败不阻断调用：交给工具自己校验参数并返回明确错误
+                ex.printStackTrace();
+            }
+            if (estimated >= 0d && !Double.isNaN(estimated)) {
+                long estimateCost = (long) Math.ceil(estimated);
+                long needed = Math.max(0L, estimateCost) + Math.max(0, callCost);
+                int balance = store.getPaidBalance(token.getUid());
+                int remaining = token.getRemainingQuota();
+                if (balance < needed || (remaining >= 0 && remaining < needed)) {
+                    JsonObject data = new JsonObject();
+                    data.addProperty("estimated", needed);
+                    data.addProperty("balance", balance);
+                    data.addProperty("callCost", Math.max(0, callCost));
+                    if (remaining >= 0) {
+                        data.addProperty("remainingQuota", remaining);
+                    }
+                    throw McpException.quotaExceeded("预计额度不足：本次调用预计需要 " + needed
+                            + "，当前余额 " + balance
+                            + (remaining >= 0 ? "，令牌剩余额度 " + remaining : ""), data);
+                }
+            }
         }
         McpAccessTokenStore.Charge charge = null;
         if (store != null) {
@@ -1497,17 +1603,35 @@ public class McpServer {
             } catch (Throwable ex) {
                 round.inflight.decrementAndGet();
                 ex.printStackTrace();
+                int failUsage = free ? 0 : usageCostOf(taskOutput);
+                String failText = "工具执行失败：" + describe(ex);
                 if (store != null && charge != null) {
-                    store.refund(charge, ex.toString());
+                    if (failUsage > 0) {
+                        store.commit(charge, failUsage, System.currentTimeMillis() - start, failText.length(), false,
+                                false);
+                    } else {
+                        store.refund(charge, ex.toString());
+                    }
                 }
-                return errorResult("工具执行失败：" + describe(ex), callCost);
+                Integer failBalance = store == null || token == null || free ? null
+                        : Integer.valueOf(store.getPaidBalance(token.getUid()));
+                return successResult(failText, 0, failUsage, Integer.valueOf(failUsage), failBalance, false);
             }
             if (future == null) {
                 round.inflight.decrementAndGet();
+                int failUsage = free ? 0 : usageCostOf(taskOutput);
+                String failText = "工具执行失败：异步工具没有返回任务。";
                 if (store != null && charge != null) {
-                    store.refund(charge, "async tool returned null future");
+                    if (failUsage > 0) {
+                        store.commit(charge, failUsage, System.currentTimeMillis() - start, failText.length(), false,
+                                false);
+                    } else {
+                        store.refund(charge, "async tool returned null future");
+                    }
                 }
-                return errorResult("工具执行失败：异步工具没有返回任务。", callCost);
+                Integer failBalance = store == null || token == null || free ? null
+                        : Integer.valueOf(store.getPaidBalance(token.getUid()));
+                return successResult(failText, 0, failUsage, Integer.valueOf(failUsage), failBalance, false);
             }
             // 调用结束只减计数；本轮由空闲清扫统一提交
             future.whenComplete((ignored, error) -> round.inflight.decrementAndGet());
@@ -1567,8 +1691,7 @@ public class McpServer {
             // 登记时生成随机任务 id：同一用户内唯一，与其他用户互不影响
             String taskCode = registerTask(task);
             // 完成时立即结算：并发查询不再承担任务用量，避免重复扣费
-            future.whenComplete((result, error) -> finishTask(task, result, error));
-            cleanupAsyncTasks();
+            future.whenComplete((result, error) -> finishTask(taskCode, task, result, error));
             text = pendingTaskText(taskCode, false);
         } else {
             // 同步工具也放到后台线程执行：请求线程最多等待 SYNC_WAIT_MS，
@@ -1603,22 +1726,26 @@ public class McpServer {
                 if (failure != null) {
                     failure.printStackTrace();
                     LocalModelCancelledException cancelled = LocalModelCancelledException.find(failure);
+                    // 工具即使抛异常，已经产生的内部用量（例如参考图选择 agent）仍要结算；
+                    // 固定调用费照旧退回。
+                    int failUsage = free ? 0 : usageCostOf(output);
+                    String failText = cancelled != null ? "任务已取消：" + describe(failure)
+                            : "工具执行失败：" + describe(failure);
                     if (store != null && charge != null) {
                         if (cancelled != null) {
                             // 同步路径上被取消：预扣费用按执行方给出的比例退还，已消费部分照常扣除
-                            store.refundPartial(charge, cancelled.getRefundRatio(), 0,
+                            store.refundPartial(charge, cancelled.getRefundRatio(), failUsage,
                                     "任务已取消：返还比例 " + Math.round(cancelled.getRefundRatio() * 100d) + "%");
+                        } else if (failUsage > 0) {
+                            store.commit(charge, failUsage, System.currentTimeMillis() - start,
+                                    failText.length(), false, false);
                         } else {
                             store.refund(charge, failure.toString());
                         }
                     }
-                    if (cancelled != null) {
-                        return successResult("任务已取消：" + describe(failure), 0, 0, Integer.valueOf(0),
-                                store == null || token == null || free ? null
-                                        : Integer.valueOf(store.getPaidBalance(token.getUid())),
-                                false);
-                    }
-                    return errorResult("工具执行失败：" + describe(failure), callCost);
+                    Integer failBalance = store == null || token == null || free ? null
+                            : Integer.valueOf(store.getPaidBalance(token.getUid()));
+                    return successResult(failText, 0, failUsage, Integer.valueOf(failUsage), failBalance, false);
                 }
                 success = result == null || result.isSuccess();
                 // 固定处理：多媒体内容里的 id 统一通过 TOS 换成可访问链接，不再把内部 id 直接返回给客户端
@@ -1654,8 +1781,10 @@ public class McpServer {
         }
         // 已转异步任务的调用不动 output 里的用量：任务还在后台写，完成时由 finishTask 统一结算
         int usagePrice = free || deferredCommit ? 0 : usageCostOf(output);
+        // 成功结果可能很长（图片链接、列表等），控制台只截断成功结果；失败时完整打印错误
+        String loggedText = success && text.length() > 500 ? text.substring(0, 500) + "..." : text;
         System.out.println("[MCP] tools/call result name=" + name + " success=" + success + " usagePrice=" + usagePrice
-                + " text=" + (text.length() > 500 ? text.substring(0, 500) + "..." : text));
+                + " text=" + loggedText);
         if (store != null && charge != null && !deferredCommit) {
             // 简单失败不扣基础调用费，但工具内部已经产生的用量照常扣费
             store.commit(charge, usagePrice, System.currentTimeMillis() - start, text.length(), success, success);
@@ -1739,8 +1868,7 @@ public class McpServer {
         }
         // 转异步时同样生成随机任务 id：只有提交任务的用户能用它查询结果
         String taskCode = registerTask(task);
-        future.whenComplete((result, error) -> finishTask(task, result, error));
-        cleanupAsyncTasks();
+        future.whenComplete((result, error) -> finishTask(taskCode, task, result, error));
         System.out.println("[MCP] 调用超过 " + (SYNC_WAIT_MS / 1000L) + " 秒，已转为异步任务 task_id=" + taskCode);
         return pendingTaskText(taskCode, true);
     }

@@ -25,10 +25,10 @@
 | `enabled` | 布尔 | `true` | `false` 则完全停用（日志："忽视AI：X 出于配置原因"）。写 `"true"`/`"false"` 字符串也生效 |
 | `access` | 字符串 | `permission` | 可见性，见 [§3](#sec-access) |
 | `models` | 字符串数组 | 空 = 不限 | 允许使用的模型白名单，如 `["deepseek/pro","deepseek/flash"]`；网页上只能在这些里选 |
-| `defaultModel` | 字符串 | 白名单第一个 | 新对话默认模型 |
+| `defaultModel` | 字符串 | 白名单第一个 | 应用默认模型：新会话不显式选模型时用它。必须写在 `models` 里，不在白名单时启动告警并回退到第一个；前端模型选择器顶部显示「默认模型（<显示名>）」，选中该项即跟随应用默认 |
 | `paidOnly` | 布尔 | `false` | 只扣付费余额；余额不足不能新建对话 |
 | `freeNow` | 布尔 | `false` | 完全不扣额度（体验/内部用） |
-| `ui` | 字符串 | 无 | 填 `painter` 时该应用走**绘画页**形态（图片会话），一般应用不填 |
+| `ui` | 字符串 | 无 | 本地绘画填 `painter`，GPT 对话绘画填 `painter-gpt`，一般应用不填 |
 | `url` | 字符串 | 无 | 存档管理页"进入应用"的跳转地址；配置型智能体会自动写成对话页地址 |
 
 **计费三态**：
@@ -169,6 +169,8 @@ save/config/
 ├─ volcano-voice.json       火山语音音色映射 {角色名: voice_type}
 ├─ agents.json              群聊机器人清单（含 tools / adminId，接群时用）
 ├─ crontab.json             定时任务
+├─ model-discounts.json     模型折扣 {模型提示: 折扣系数}，前端显示“N折”小标签；未配置 = 原价
+├─ agent-plan.json          Agent Plan 套餐开关：allowNonSeedModels=false 只保留 Seed 系列
 └─ sdxl/
    ├─ character-tags.txt    角色 tag 库（一行一个，生成绘图提示词时按关键词检索）
    ├─ loras.json            LoRA 配置 {触发词: {key, weight}}
@@ -237,7 +239,7 @@ save/config/
 
 #### 绘画页图片（`PainterSession`）
 
-绘画会话（`ui: "painter"` 的应用）默认注册图片工具，不需要在 `tools` 里勾选：
+本地绘画会话（`ui: "painter"`）默认注册以下图片工具。
 
 - SDXL 系列：`sdxl_gen_image`、`regional_image`、`image_to_image`、`image_interrogate`，
   优先使用该用户通过 `/painter-local` 接入的本地模型，未接入或离线时回退共享模型池；
@@ -245,9 +247,30 @@ save/config/
   8 步极速草稿；结果写入绘画图片存储，返回的图片 id 可直接作为图生图/分区出图的参考图；
 - 以上图片生成工具共享**每轮最多 5 次**调用额度。
 
+GPT 对话绘画（`/aichat/painter-gpt`）使用 `save/apps/gptpainter/` 下的独立应用，配置为
+`type: "group"`、`ui: "painter-gpt"`。文生图、参考图编辑和多人构图都由 `gpt_edit_image` 完成。
+生成结果写入绘画存储，助手通过 `send_image` 发送，也可以把图片 id 用于下一次改图。
+GPT 版每轮最多调用 5 次生图工具，默认画质为 `low`，用户可指定其他画质。GPT 版不注册提示词反推工具。
+提示词注明画风，用角色原名和简短情节表达用户意图。除非用户要求，助手不查设定或补写外观细节。
+GPT 绘画助手的系统提示词会附上 `save/config/sdxl/reference-images.json` 中的参考图名称，工具参数中不列出清单。
+有可用清单时，每轮请求额外提醒助手逐一核对出镜角色并选图，用户图排在内置图之前。提醒不写入聊天记录，也无需额外调用选图模型。
+`reference` 可按图号顺序混填内置图完整名称和已有图片 id，用英文逗号分隔，合计最多 16 张。
+图片地址只在服务端解析。没有参考图时直接文生图。独立生图页和外部 MCP 的选图方式保持不变。
+识图、搜索、视频、历史检索及其限制均与本地版一致。
+
+部署时同步更新服务端、`save/painter.html` 和 `save/apps/gptpainter/`。服务端按入口为页面指定应用。
+GPT 入口只恢复当前用户的 GPT 绘画存档。链接带有本地绘画存档号时，优先打开当前 GPT 存档，没有则新建。
+GPT 页的 WebSocket 默认跟随页面的域名、端口和协议，单独部署 WebSocket 时通过 `site.json` 的 `ws_host` 指定。
+网关应将会话查询、新建和 `/aichat/chatsocket` 转发到同一套服务，并为三者注入一致的用户身份。
+
+保留对话模型的启动参数，并沿用 GPT 生图页的服务配置。直连 OpenAI 可用
+`-DgptImageProvider=openai -DopenaiApiKey=KEY -DopenaiProxyHost=none`。
+使用 OpenRouter 可用 `-DgptImageProvider=openrouter -DopenrouterApiKey=KEY -DopenrouterProxyHost=none`。
+已部署代理时沿用原代理配置。GPT 服务未配置时仍可查看历史，不会回退到本地生图。
+
 #### 绘画页视频（`PainterSession`，无需额外开关）
 
-绘画会话（`ui: "painter"` 的应用）默认注册视频工具，不需要像群聊那样在 `tools` 里勾选：
+本地版与 GPT 版绘画会话均默认注册视频工具，不需要像群聊那样在 `tools` 里勾选：
 
 - `h3_gen_video`：本地 H3 直连生成（int8，完整视频，1~15 秒，默认 5），**同步**；
 - `h3_gen_anim`：本地 H3 直连生成（NVFP4，简单动图，1~8 秒，默认 3），**同步**；
@@ -384,8 +407,9 @@ POST /aichat/painter/uploadVideo      multipart/form-data
 | `deepseektoken` | 启用 Deepseek（最常用），同时启用联网搜索：`deepseek-flash` 走官方服务端工具 `deepseek_web_search`（不按次计费），`deepseek-v4-pro` 与其它模型走 MCP 工具 `web_search` |
 | `volcmodeltoken` | 启用火山引擎 |
 | `agentplantoken` | 启用方舟 Agent Plan 订阅：与火山共用 `volces` 提示，数据面换成 `/api/plan/v3`，配置后 `volces` 提示优先走套餐额度 |
-| `agentPlanModelLite` / `agentPlanModelPro` / `agentPlanModelCode` / `agentPlanModelMini` | 覆盖 Agent Plan 四个档位的模型 ID（默认 Seed 2.1 lite/pro、Seed-Evolving、Seed 2.0 mini） |
+| `agentPlanModelLite` / `agentPlanModelPro` / `agentPlanModelCode` / `agentPlanModelMini` / `agentPlanModelDsFlash` / `agentPlanModelDsFlashEconomy` / `agentPlanModelDsPro` | 覆盖 Agent Plan 各档模型 ID（默认 Seed 2.1 lite/pro、Seed-Evolving、Seed 2.0 mini；DeepSeek 系列默认 `deepseek-v4.1-flash` / `deepseek-v4.1-flash-economy` / `deepseek-v4-pro`） |
 | `agentPlanPriceLite` / `agentPlanPricePro` / `agentPlanPriceMini` | 覆盖 Agent Plan 各档单价，格式 `输入,缓存命中,输出`（元/百万 token），默认取官方《模型价格》公示价：lite 0.8/0.16/2.7、pro 与 evolving 6/1.2/30、mini 0.2/0.04/2 |
+| `volcModelDsFlash` / `volcModelDsFlashEconomy` / `volcModelDsPro` | 覆盖火山按量调用的 DeepSeek V4.1 Flash / V4.1 Flash 经济版 / V4 Pro 模型 ID，默认 `deepseek-v4-1-flash-261017` / `deepseek-v4-1-flash-economy-261017` / `deepseek-v4-pro-ga-260813`；折扣在 `config/model-discounts.json` 里单独配置（未配置 = 原价），详见根 [README.md](../../README.md) |
 | `mimotoken` | 启用 Mimo（也用于 Mimo 语音） |
 | `groktoken` / `silicontoken` | 启用 Grok / 硅基流动 |
 | `localVoiceToken` | 本地语音模型的鉴权 token |
@@ -435,6 +459,6 @@ Agent Plan 订阅模型只按**模型公示原价**折算等效 token（不按�
 - [ ] `access` 设对；`permission` 的话已往 `permission` 表加过授权
 - [ ] `models` 里的模型确实有可用提供商（对应 token 已配）
 - [ ] 想清楚计费口径（`freeNow` / `paidOnly` / 默认免费额度）
-- [ ] `ui` 只在要用绘画页时才填 `painter`
+- [ ] 绘画页按生图方式选择 `ui` 为 `painter` 或 `painter-gpt`
 - [ ] 重启后日志有 `AI加载成功：<应用ID>`
 - [ ] 用**新对话**验证过一轮完整流程

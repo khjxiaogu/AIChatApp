@@ -35,6 +35,7 @@ import java.util.function.Supplier;
 import com.google.gson.JsonObject;
 import com.khjxiaogu.aiwuxia.apps.AICodexAgentMain;
 import com.khjxiaogu.aiwuxia.apps.AIApplication;
+import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolTask;
 import com.khjxiaogu.aiwuxia.mcp.AgentPingMcp;
 import com.khjxiaogu.aiwuxia.mcp.CrontabMcp;
@@ -48,6 +49,8 @@ import com.khjxiaogu.aiwuxia.state.history.message.PlainText;
 import com.khjxiaogu.aiwuxia.state.history.message.ToolCallContent;
 
 public class AIGroupSession extends AISession {
+	/** 会话标题在会话 extra 里的键。 */
+	private static final String TITLE_KEY = "chatTitle";
 	/** 待写入对话历史的一条群消息批次。 */
 	private static class QueuedMessage {
 		final boolean important;
@@ -327,6 +330,67 @@ public class AIGroupSession extends AISession {
 	@Override
 	public void onToolcall(ToolCallContent content) {
 		printReasoning();
+	}
+
+	/**
+	 * 会话是否还没有标题（群聊会话没有 {@code chats.brief}，标题存在会话 extra 里）。
+	 * <p>
+	 * 人格会话是内部中间层，不单独生成标题：它们与所属 agent 共享群/私聊标识，
+	 * 多一次廉价调用没有展示价值。
+	 * </p>
+	 */
+	@Override
+	public boolean needsChatTitle() {
+		if (isPersonaSession()) {
+			return false;
+		}
+		String title = getChatTitle();
+		return title == null || title.trim().isEmpty();
+	}
+
+	/**
+	 * 会话标题。
+	 * <p>
+	 * 与 {@code chats.brief} 无关：群聊会话不在聊天库里，标题只随会话存档持久化，
+	 * 不会进入模型上下文、历史或摘要。
+	 * </p>
+	 *
+	 * @return 已生成的标题；没有时返回 null
+	 */
+	public String getChatTitle() {
+		return getExtra().get(TITLE_KEY);
+	}
+
+	/**
+	 * 写入会话标题（随会话存档一起保存）。
+	 *
+	 * @param title 标题文本；null 或空白忽略
+	 */
+	public void setChatTitle(String title) {
+		if (title == null || title.trim().isEmpty()) {
+			return;
+		}
+		getExtra().put(TITLE_KEY, title.trim());
+	}
+
+	/**
+	 * 轮末收尾：本轮顺带生成的标题写进会话存档。
+	 * <p>
+	 * 必须在父类把 {@code currentOutput} 清空之前读：标题在流结束时（{@code endContent}）
+	 * 才写好，所以这里是最早能拿到完整标题的时机。
+	 * </p>
+	 */
+	@Override
+	public void onGenComplete() {
+		if (needsChatTitle()) {
+			AIOutput output = getCurrentOutput();
+			String title = output == null ? null : output.getTitle();
+			if (title != null && !title.trim().isEmpty()) {
+				setChatTitle(title);
+				System.out.println("[聊天] 会话标题已生成：" + title.trim());
+			}
+		}
+		super.onGenComplete();
 	}
 
 	@Override

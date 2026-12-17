@@ -25,8 +25,12 @@ package com.khjxiaogu.aiwuxia.llm.providers.arkplan;
 
 import com.khjxiaogu.aiwuxia.llm.AIRequest;
 import com.khjxiaogu.aiwuxia.llm.ModelBudget;
+import com.khjxiaogu.aiwuxia.llm.ModelDiscounts;
 import com.khjxiaogu.aiwuxia.llm.providers.volcano.VolcanoModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.volcano.VolcanoUsage;
+import com.khjxiaogu.aiwuxia.llm.providers.volcano.VolcanoUsageDsFlash;
+import com.khjxiaogu.aiwuxia.llm.providers.volcano.VolcanoUsageDsFlashEconomy;
+import com.khjxiaogu.aiwuxia.llm.providers.volcano.VolcanoUsageDsPro;
 
 /**
  * 火山方舟 Agent Plan 订阅模型提供商。
@@ -37,7 +41,11 @@ import com.khjxiaogu.aiwuxia.llm.providers.volcano.VolcanoUsage;
  * <ul>
  *   <li>认证用套餐专属 Key：系统属性 {@value #TOKEN_PROPERTY}；</li>
  *   <li>数据面走套餐路径 {@code https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions}，
- *       底层模型换成套餐目录中的 Seed 2.1 / Seed-Evolving / Seed 2.0-mini。</li>
+ *       底层模型换成套餐目录中的 Seed 2.1 / Seed-Evolving / Seed 2.0-mini，以及
+ *       DeepSeek V4.1 Flash / V4 Pro（提示 {@code volces/ds4.1flash|ds4.1flash-economy|ds4pro}，
+ *       计费按 DeepSeek 官方价 × {@code config/model-discounts.json} 里配置的折扣）。</li>
+ *   <li>非 Seed 模型（目前的 DeepSeek V4 系列）可以在 {@code config/agent-plan.json} 里关掉：
+ *       关掉后这些模型提示不再由套餐处理，按路由器顺序交给其它提供商（例如火山按量调用）。</li>
  * </ul>
  * <p>
  * <b>计费：</b>按模型公示原价折算等效 token（{@link AgentPlanPricing}），
@@ -62,6 +70,12 @@ public class AgentPlanModelProvider extends VolcanoModelProvider {
 	private static final String DEFAULT_CODE_MODEL = "doubao-seed-evolving";
 	/** 默认迷你档：套餐中的 Seed 2.0 mini。 */
 	private static final String DEFAULT_MINI_MODEL = "doubao-seed-2-0-mini-260428";
+	/** 套餐中的 DeepSeek V4.1 Flash（提示 {@code volces/ds4.1flash}），折扣见 {@code config/model-discounts.json}。 */
+	private static final String DEFAULT_DS_FLASH_MODEL = "deepseek-v4.1-flash";
+	/** 套餐中的 DeepSeek V4.1 Flash 经济版（提示 {@code volces/ds4.1flash-economy}），折扣单独配置。 */
+	private static final String DEFAULT_DS_FLASH_ECONOMY_MODEL = "deepseek-v4.1-flash-economy";
+	/** 套餐中的 DeepSeek V4 Pro（提示 {@code volces/ds4pro}），折扣单独配置。 */
+	private static final String DEFAULT_DS_PRO_MODEL = "deepseek-v4-pro";
 
 	@Override
 	protected String getTokenProperty() {
@@ -76,9 +90,14 @@ public class AgentPlanModelProvider extends VolcanoModelProvider {
 
 	/**
 	 * 模型提示沿用现有火山提供商的前缀，前端与协议书不需要改动。
+	 * <p>
+	 * {@code config/agent-plan.json} 里禁用非 Seed 模型时，对这些提示返回 false：
+	 * 路由器会跳过本提供商，把请求交给其它已配置的提供商（例如火山按量调用），
+	 * 而不是让套餐悄悄换成 Seed 模型。
+	 * </p>
 	 *
 	 * @param request 待检查的请求
-	 * @return 提示以 {@code volces} 开头时返回 true
+	 * @return 提示以 {@code volces} 开头、且未被配置禁用时返回 true
 	 */
 	@Override
 	public boolean supportsHinted(AIRequest request) {
@@ -86,14 +105,56 @@ public class AgentPlanModelProvider extends VolcanoModelProvider {
 	}
 
 	/**
+	 * 本提供商能否处理该请求；禁用非 Seed 模型时，这类请求整体不给套餐处理。
+	 * <p>
+	 * 只看 {@link #supportsHinted(AIRequest)} 不够：模型提示没命中时路由器还会按预算选择，
+	 * 这里一并排除，保证 DeepSeek 等非 Seed 提示不会因为预算接近又落回套餐。
+	 * </p>
+	 *
+	 * @param request 请求
+	 * @return 可处理时返回 true
+	 */
+	@Override
+	public boolean supports(AIRequest request) {
+		if (!AgentPlanConfig.allowsNonSeedModels() && isNonSeedHint(request))
+			return false;
+		return super.supports(request);
+	}
+
+	/**
+	 * 是否套餐里的 Seed 系列以外模型提示（目前是 DeepSeek V4 系列）。
+	 *
+	 * @param request 请求
+	 * @return 命中非 Seed 提示时返回 true
+	 */
+	private static boolean isNonSeedHint(AIRequest request) {
+		return request.hasModelProperty("ds4.1flash")
+				|| request.hasModelProperty("ds4.1flash-economy")
+				|| request.hasModelProperty("ds4pro");
+	}
+
+	/**
 	 * 按提示档位选择套餐模型；未给提示时按任务类型兜底，与原火山提供商一致。
+	 * <p>
+	 * 配置禁用了非 Seed 模型时，非 Seed 提示本应在路由阶段被排除；这里仍按专业档兜底，
+	 * 避免直接调用提供商（例如工具内部单独调用）时把请求发到不在套餐目录里的模型。
+	 * </p>
 	 *
 	 * @param request 请求
 	 * @return 可直接写入 {@code model} 字段的套餐模型名
 	 */
 	@Override
 	public String getModelType(AIRequest request) {
-		if (request.hasModelProperty("lite"))
+		if (!AgentPlanConfig.allowsNonSeedModels() && isNonSeedHint(request))
+			return modelProperty("agentPlanModelPro", DEFAULT_PRO_MODEL);
+		// DeepSeek 系列：套餐同样提供，折扣口径与按量调用一致（都读 config/model-discounts.json）
+		if (request.hasModelProperty("ds4.1flash-economy"))
+			return modelProperty("agentPlanModelDsFlashEconomy", DEFAULT_DS_FLASH_ECONOMY_MODEL);
+		else if (request.hasModelProperty("ds4.1flash"))
+			return modelProperty("agentPlanModelDsFlash", DEFAULT_DS_FLASH_MODEL);
+		else if (request.hasModelProperty("ds4pro"))
+			return modelProperty("agentPlanModelDsPro", DEFAULT_DS_PRO_MODEL);
+		else if (request.hasModelProperty("lite"))
 			return modelProperty("agentPlanModelLite", DEFAULT_LITE_MODEL);
 		else if (request.hasModelProperty("pro"))
 			return modelProperty("agentPlanModelPro", DEFAULT_PRO_MODEL);
@@ -121,7 +182,17 @@ public class AgentPlanModelProvider extends VolcanoModelProvider {
 	 */
 	@Override
 	public VolcanoUsage getModelUsage(AIRequest request) {
-		if (request.hasModelProperty("mini"))
+		// 禁用非 Seed 模型后不应再走到这里；直接调用时按专业档兜底，与 getModelType 保持一致
+		if (!AgentPlanConfig.allowsNonSeedModels() && isNonSeedHint(request))
+			return new AgentPlanUsagePro();
+		// DeepSeek 系列与按量调用共用同一套折扣用量记录
+		if (request.hasModelProperty("ds4.1flash-economy"))
+			return new VolcanoUsageDsFlashEconomy();
+		else if (request.hasModelProperty("ds4.1flash"))
+			return new VolcanoUsageDsFlash();
+		else if (request.hasModelProperty("ds4pro"))
+			return new VolcanoUsageDsPro();
+		else if (request.hasModelProperty("mini"))
 			return new AgentPlanUsageMini();
 		else if (request.hasModelProperty("lite"))
 			return new AgentPlanUsageLite();
@@ -146,6 +217,23 @@ public class AgentPlanModelProvider extends VolcanoModelProvider {
 	 */
 	@Override
 	public double budget(AIRequest request) {
+		// 禁用非 Seed 模型后按专业档价格估算，与 getModelType / getModelUsage 的兜底一致
+		if (!AgentPlanConfig.allowsNonSeedModels() && isNonSeedHint(request))
+			return ModelBudget.ratio(request, AgentPlanPricing.pro().inputCoef(),
+					AgentPlanPricing.pro().outputCoef());
+		// DeepSeek 系列与按量调用同价（官方价 × 配置里的折扣），其余档位按套餐模型公示原价
+		if (request.hasModelProperty("ds4.1flash-economy")) {
+			double discount = ModelDiscounts.factor(VolcanoUsageDsFlashEconomy.MODEL_HINT);
+			return ModelBudget.ratio(request, 0.5d * discount, 2d * discount);
+		}
+		if (request.hasModelProperty("ds4.1flash")) {
+			double discount = ModelDiscounts.factor(VolcanoUsageDsFlash.MODEL_HINT);
+			return ModelBudget.ratio(request, 0.5d * discount, 2d * discount);
+		}
+		if (request.hasModelProperty("ds4pro")) {
+			double discount = ModelDiscounts.factor(VolcanoUsageDsPro.MODEL_HINT);
+			return ModelBudget.ratio(request, 2.25d * discount, 6.75d * discount);
+		}
 		AgentPlanPricing.Price price = priceFor(request);
 		return ModelBudget.ratio(request, price.inputCoef(), price.outputCoef());
 	}

@@ -111,7 +111,8 @@ MCP 服务端由 `AIChatService#mcp` 转发到 `/aichat/mcp`（不再在 `AIServ
 - 会话：`initialize` 下发 `Mcp-Session-Id`，后续请求可回传；服务端无状态，不强制校验
 - `GET /aichat/mcp` 返回 405（不支持服务端主动推送），`DELETE /aichat/mcp` 返回 200（结束会话）
 - 异步工具：凡是 `ToolData.async()` 的工具，`tools/call` 都立即返回 `task_id`（任务 ID，仅提交任务的
-  用户可用），随后用内置的 `mcp_task_result`（参数 `task_id`）查询结果；任务保留 30 分钟，
+  用户可用），随后用内置的 `mcp_task_result`（参数 `task_id`）查询结果。已完成的任务结果写入
+  SQLite，从任务完成时起保留 24 小时，服务重启后仍可查询。查询可重复进行，不延长有效期。
   单次查询最多等待 20 秒。
   任务 ID 随机生成，与任务本身没有任何关联；**按用户独立**，
   同一用户内唯一、不同用户可以重复，只有提交任务的用户能查到对应任务。
@@ -129,11 +130,14 @@ MCP 服务端由 `AIChatService#mcp` 转发到 `/aichat/mcp`（不再在 `AIServ
 
 - **临时上传令牌**：调用 MCP 工具 `mcp_upload_token`（免费）签发，返回 `token`、`expires_at`、
   `upload_url`。令牌只保存在内存、6 小时有效、仅用于上传接口，不能调用 MCP 工具；同一用户可并存多个。
-- **上传接口**：`POST /aichat/mcp/upload`（MultiAgent 为 `{MCP 基址}/upload`），请求头
-  `Authorization: Bearer <临时令牌>`，请求体为文件**原始字节**（不是 multipart）；可选查询参数
-  `filename=文件名`。上传大小上限默认 64 MiB（`-DmcpUploadMaxMb` 可调）。
-- **保留期**：默认 6 小时（`-DmcpFileRetentionMs` 可调）；到期后 `/media` 拒绝访问、`mcp_files`
-  不再列出，后台清扫在无其它登记引用时尝试物理删除本地文件。
+- **上传接口**使用 `POST /aichat/mcp/upload`（MultiAgent 为 `{MCP 基址}/upload`）和请求头
+  `Authorization: Bearer <临时令牌>`。可以直接发送文件原始字节，也可以用 `multipart/form-data`
+  发送单个文件（例如 `curl -F "file=@example.png"`），文件字段名不限。查询参数 `filename` 可指定
+  文件名，省略时使用 multipart 文件字段自带的文件名。文件大小上限默认 64 MiB
+  （`-DmcpUploadMaxMb` 可调），multipart 请求体可在该上限之外携带最多 1 MiB 的表单开销。
+- **保留期**：上传文件和 MCP 本地生成文件默认保留 24 小时（`-DmcpFileRetentionMs` 可调）。
+  到期后 `/media` 拒绝访问、`mcp_files` 不再列出，后台清扫在无其它登记引用时尝试删除本地文件。
+  本地模型客户端直接上传到对象存储并回传 URL 的产物，保留时间由对应存储桶的生命周期规则决定。
 - **返回**（示例）：
 
   ```json

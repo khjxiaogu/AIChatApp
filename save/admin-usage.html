@@ -1,0 +1,1056 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=yes, viewport-fit=cover">
+    <title>全渠道 Token 消费统计</title>
+    <script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
+    <script src="../theme.js"></script>
+    <link rel="stylesheet" href="../page-common.css">
+    <script src="../feather.min.js"></script>
+    <script src="../echarts.min.js"></script>
+    <style>
+        .admin-sub {
+            margin: 6px 0 0 22px;
+            color: var(--ui-muted);
+            font-size: 0.86rem;
+            line-height: 1.5;
+        }
+
+        .admin-toolbar {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            padding: 12px 14px;
+            margin-bottom: 18px;
+            background: var(--ui-surface-2);
+            border: 1px solid var(--ui-border);
+            border-radius: var(--ui-radius-md);
+        }
+
+        .admin-toolbar .toolbar-label {
+            color: var(--ui-muted);
+            font-size: 0.82rem;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .admin-toolbar input[type="date"] {
+            width: auto;
+            min-width: 142px;
+            padding: 8px 10px;
+            font-size: 0.9rem;
+        }
+
+        .admin-toolbar .presets {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        .admin-toolbar .preset {
+            min-height: 34px;
+            padding: 5px 12px;
+            border: 1px solid var(--ui-border-strong);
+            border-radius: var(--ui-radius-pill);
+            background: transparent;
+            color: var(--ui-text-2);
+            font: inherit;
+            font-size: 0.82rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+        }
+
+        .admin-toolbar .preset:hover {
+            border-color: var(--ui-accent);
+            color: var(--ui-accent);
+            background: var(--ui-accent-soft);
+        }
+
+        .admin-status {
+            margin-left: auto;
+            color: var(--ui-muted);
+            font-size: 0.8rem;
+            line-height: 1.5;
+        }
+
+        .stat-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(178px, 1fr));
+            gap: 14px;
+            margin-bottom: 18px;
+        }
+
+        .stat-card {
+            padding: 16px 16px 14px;
+            background: var(--ui-surface-2);
+            border: 1px solid var(--ui-border);
+            border-radius: var(--ui-radius-md);
+            min-width: 0;
+        }
+
+        .stat-card.accent {
+            border-color: var(--ui-accent);
+            background: linear-gradient(150deg, var(--ui-accent-soft), transparent 70%);
+        }
+
+        .stat-label {
+            color: var(--ui-muted);
+            font-size: 0.8rem;
+            font-weight: 600;
+            letter-spacing: .3px;
+            margin-bottom: 8px;
+        }
+
+        .stat-value {
+            color: var(--ui-text);
+            font-size: 1.5rem;
+            font-weight: 700;
+            line-height: 1.25;
+            overflow-wrap: anywhere;
+        }
+
+        .stat-sub {
+            margin-top: 6px;
+            color: var(--ui-muted);
+            font-size: 0.8rem;
+            line-height: 1.5;
+        }
+
+        .stat-sub strong {
+            color: var(--ui-text-2);
+            font-weight: 600;
+        }
+
+        .chart-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+            gap: 16px;
+            margin-bottom: 18px;
+        }
+
+        .chart-card {
+            padding: 16px;
+            background: var(--ui-surface-2);
+            border: 1px solid var(--ui-border);
+            border-radius: var(--ui-radius-md);
+            min-width: 0;
+        }
+
+        .chart-title {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 10px;
+            color: var(--ui-text);
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        .chart-title::before {
+            content: "";
+            width: 4px;
+            height: 16px;
+            border-radius: 2px;
+            background: var(--ui-accent);
+        }
+
+        .chart-box {
+            width: 100%;
+            height: 320px;
+        }
+
+        .table-card {
+            padding: 16px;
+            margin-bottom: 18px;
+            background: var(--ui-surface-2);
+            border: 1px solid var(--ui-border);
+            border-radius: var(--ui-radius-md);
+            overflow: hidden;
+        }
+
+        .table-title {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 10px;
+            color: var(--ui-text);
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        .table-title small {
+            color: var(--ui-muted);
+            font-size: 0.78rem;
+            font-weight: 400;
+        }
+
+        .table-wrap {
+            overflow-x: auto;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.86rem;
+        }
+
+        thead th {
+            padding: 8px 10px;
+            color: var(--ui-muted);
+            font-weight: 600;
+            text-align: right;
+            white-space: nowrap;
+            border-bottom: 1px solid var(--ui-border-strong);
+        }
+
+        thead th:first-child {
+            text-align: left;
+        }
+
+        tbody td {
+            padding: 9px 10px;
+            color: var(--ui-text-2);
+            text-align: right;
+            white-space: nowrap;
+            border-bottom: 1px solid var(--ui-border);
+            font-variant-numeric: tabular-nums;
+        }
+
+        tbody td:first-child {
+            max-width: 260px;
+            color: var(--ui-text);
+            text-align: left;
+            white-space: normal;
+            overflow-wrap: anywhere;
+        }
+
+        tbody tr:last-child td {
+            border-bottom: none;
+        }
+
+        tbody tr:hover td {
+            background: var(--ui-accent-soft);
+        }
+
+        .empty-tip {
+            display: none;
+            padding: 12px 14px;
+            margin-bottom: 16px;
+            color: var(--ui-muted);
+            background: var(--ui-surface-2);
+            border: 1px dashed var(--ui-border-strong);
+            border-radius: var(--ui-radius-md);
+            font-size: 0.86rem;
+            line-height: 1.6;
+        }
+
+        .extra-block {
+            border-left: 4px solid #a855f7;
+        }
+
+        .free-now-summary {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 12px;
+        }
+
+        .free-chip {
+            flex: 1 1 150px;
+            min-width: 130px;
+            padding: 10px 12px;
+            background: var(--ui-surface);
+            border: 1px solid var(--ui-border);
+            border-radius: var(--ui-radius-md);
+        }
+
+        .free-chip span {
+            display: block;
+            margin-bottom: 4px;
+            color: var(--ui-muted);
+            font-size: 0.76rem;
+        }
+
+        .free-chip strong {
+            color: var(--ui-text);
+            font-size: 1.05rem;
+        }
+
+        .extra-tables {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 14px;
+            margin-top: 12px;
+        }
+
+        @media (max-width: 860px) {
+            .extra-tables {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .notice {
+            padding: 18px 20px;
+            margin-bottom: 18px;
+            border-radius: var(--ui-radius-md);
+            font-size: 0.9rem;
+            line-height: 1.7;
+        }
+
+        .notice-error {
+            color: var(--ui-danger);
+            background: color-mix(in srgb, var(--ui-danger) 10%, transparent);
+            border: 1px solid color-mix(in srgb, var(--ui-danger) 38%, transparent);
+        }
+
+        .notice-info {
+            margin: 0;
+            padding: 12px 14px;
+            color: var(--ui-muted);
+            background: var(--ui-surface-2);
+            border: 1px dashed var(--ui-border-strong);
+            font-size: 0.82rem;
+            line-height: 1.7;
+        }
+
+        @media (max-width: 860px) {
+            .chart-grid {
+                grid-template-columns: 1fr;
+            }
+            .admin-status {
+                margin-left: 0;
+                width: 100%;
+            }
+        }
+    </style>
+</head>
+<body class="ui-body">
+<div class="ui-page">
+    <div class="ui-shell">
+        <div class="ui-head">
+            <div>
+                <h1 class="ui-title">全渠道 Token 消费统计</h1>
+                <div class="admin-sub">网页对话、MCP 工具、TTS 语音与免费体验（freeNow）的 token 用量与使用成本总览</div>
+            </div>
+            <div class="ui-head-actions">
+                <a class="ui-back" href="../index">← 返回主页</a>
+                <button class="ui-theme-toggle" type="button" id="themeToggle">切换主题</button>
+            </div>
+        </div>
+        <div class="ui-content">
+            <div class="admin-toolbar">
+                <span class="toolbar-label">统计区间</span>
+                <div class="presets">
+                    <button type="button" class="preset" data-days="7">近 7 天</button>
+                    <button type="button" class="preset" data-days="30">近 30 天</button>
+                    <button type="button" class="preset" data-month="1">本月</button>
+                    <button type="button" class="preset" data-year="1">本年</button>
+                </div>
+                <label class="toolbar-label" for="start">开始</label>
+                <input type="date" class="ui-input" id="start">
+                <label class="toolbar-label" for="end">结束</label>
+                <input type="date" class="ui-input" id="end">
+                <button type="button" class="ui-btn ui-btn--primary" id="refresh">刷新</button>
+                <span class="admin-status" id="statusText"></span>
+            </div>
+
+            <div class="notice notice-error" id="denied" hidden></div>
+            <div class="empty-tip" id="emptyTip">所选区间内暂无消费记录。请检查统计区间，或确认这段时间是否产生过对话 / MCP / TTS 调用。</div>
+
+            <div id="content">
+                <div class="stat-grid">
+                    <div class="stat-card accent">
+                        <div class="stat-label">总用量（含免费体验）</div>
+                        <div class="stat-value" id="cardTokens">--</div>
+                        <div class="stat-sub">折合总成本：<strong id="cardCost">--</strong> · 免费体验 <strong id="cardFreeNowSub">--</strong> token</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">网页对话</div>
+                        <div class="stat-value" id="cardWeb">--</div>
+                        <div class="stat-sub">免费额度 + 网页补充配额</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">MCP 工具</div>
+                        <div class="stat-value" id="cardMcp">--</div>
+                        <div class="stat-sub">调用 <strong id="cardMcpCalls">--</strong> 次</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">TTS 语音</div>
+                        <div class="stat-value" id="cardTts">--</div>
+                        <div class="stat-sub">调用 <strong id="cardTtsCalls">--</strong> 次</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">免费体验（freeNow）</div>
+                        <div class="stat-value" id="cardFreeNow">--</div>
+                        <div class="stat-sub"><strong id="cardFreeNowCost">--</strong> · <span id="cardFreeNowUsers">--</span> 人 · <span id="cardFreeNowEvents">--</span> 条</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">免费额度</div>
+                        <div class="stat-value" id="cardFree">--</div>
+                        <div class="stat-sub">占已计费用量 <strong id="cardFreeShare">--</strong></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">补充配额</div>
+                        <div class="stat-value" id="cardPaid">--</div>
+                        <div class="stat-sub">占已计费用量 <strong id="cardPaidShare">--</strong></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">活跃用户</div>
+                        <div class="stat-value" id="cardUsers">--</div>
+                        <div class="stat-sub">产生过消费的账号数</div>
+                    </div>
+                </div>
+
+                <div class="chart-grid">
+                    <div class="chart-card">
+                        <div class="chart-title">每日消耗（按渠道堆叠）</div>
+                        <div class="chart-box" id="dailyChart"></div>
+                    </div>
+                    <div class="chart-card">
+                        <div class="chart-title">渠道消费占比</div>
+                        <div class="chart-box" id="channelChart"></div>
+                    </div>
+                </div>
+
+                <div class="table-card">
+                    <div class="table-title">
+                        <span>用户消费排行</span>
+                        <small>按区间内总消耗从高到低，最多显示 50 人</small>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                            <tr>
+                                <th>用户</th>
+                                <th>网页对话</th>
+                                <th>MCP 工具</th>
+                                <th>TTS 语音</th>
+                                <th>合计</th>
+                                <th>成本</th>
+                                <th>MCP 调用</th>
+                                <th>TTS 调用</th>
+                            </tr>
+                            </thead>
+                            <tbody id="usersBody">
+                            <tr><td colspan="8">暂无数据</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="table-card">
+                    <div class="table-title">
+                        <span>用量类型明细</span>
+                        <small>仅统计补充配额（免费额度不按类型拆分）</small>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                            <tr>
+                                <th>用量类型</th>
+                                <th>消耗 token</th>
+                                <th>记录条数</th>
+                                <th>折合成本</th>
+                            </tr>
+                            </thead>
+                            <tbody id="typesBody">
+                            <tr><td colspan="4">暂无数据</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="table-card extra-block">
+                    <div class="table-title">
+                        <span>额外板块 · 免费体验（freeNow）用量</span>
+                        <small>不扣任何额度，但真实产生模型成本；已计入上方总用量与总成本</small>
+                    </div>
+                    <div class="free-now-summary">
+                        <div class="free-chip"><span>用量（token）</span><strong id="freeNowTokens">--</strong></div>
+                        <div class="free-chip"><span>折合成本</span><strong id="freeNowCost">--</strong></div>
+                        <div class="free-chip"><span>用户数</span><strong id="freeNowUsers">--</strong></div>
+                        <div class="free-chip"><span>记录条数</span><strong id="freeNowEvents">--</strong></div>
+                    </div>
+                    <div class="chart-box" id="freeNowChart" style="height: 220px;"></div>
+                    <div class="extra-tables">
+                        <div>
+                            <div class="table-title"><span>用量类型</span><small>按 token 降序</small></div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                    <tr>
+                                        <th>类型</th>
+                                        <th>token</th>
+                                        <th>记录</th>
+                                        <th>成本</th>
+                                    </tr>
+                                    </thead>
+                                    <tbody id="freeNowTypesBody">
+                                    <tr><td colspan="4">暂无数据</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div>
+                            <div class="table-title"><span>用户排行</span><small>最多 50 人</small></div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                    <tr>
+                                        <th>用户</th>
+                                        <th>token</th>
+                                        <th>记录</th>
+                                        <th>成本</th>
+                                    </tr>
+                                    </thead>
+                                    <tbody id="freeNowUsersBody">
+                                    <tr><td colspan="4">暂无数据</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="notice notice-info" id="footNote">
+                    成本按现有计费换算：<span id="ratioText">500,000</span> 配额 token = 1 元（即 2 元/百万 token）。
+                    统计口径：网页对话取自 <code>daily_usage</code> 的免费额度与补充配额，MCP/TTS 取自
+                    <code>mcp_tool_call_log</code>；免费体验（<code>freeNow</code>）单独记在
+                    <code>free_now_usage_record</code>，已计入总用量与总成本，并在上方额外板块展示明细。
+                    QQ / 多 agent 等非本进程渠道不写网页用量表，因此不在本页统计范围内。
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+<script>
+    (function () {
+        'use strict';
+
+        var query = parseQuery();
+        var uid = query.uid || query.userId || '';
+        var apiUrl = location.pathname.replace(/\/+$/, '') + '/summary';
+        var charts = {};
+        var lastData = null;
+
+        function parseQuery() {
+            var result = {};
+            var raw = location.search.replace(/^\?/, '');
+            if (!raw) {
+                return result;
+            }
+            raw.split('&').forEach(function (pair) {
+                if (!pair) {
+                    return;
+                }
+                var index = pair.indexOf('=');
+                var key = index >= 0 ? pair.substring(0, index) : pair;
+                var value = index >= 0 ? pair.substring(index + 1) : '';
+                try {
+                    key = decodeURIComponent(key.replace(/\+/g, ' '));
+                    value = decodeURIComponent(value.replace(/\+/g, ' '));
+                } catch (e) {
+                    // 保留原值
+                }
+                result[key] = value;
+            });
+            return result;
+        }
+
+        function $(id) {
+            return document.getElementById(id);
+        }
+
+        function fmtNum(value) {
+            var number = Number(value);
+            if (!isFinite(number)) {
+                return '0';
+            }
+            return number.toLocaleString('zh-CN');
+        }
+
+        function fmtCost(value) {
+            var number = Number(value);
+            if (!isFinite(number) || number <= 0) {
+                return '¥0.00';
+            }
+            if (number >= 100) {
+                return '¥' + number.toFixed(1);
+            }
+            if (number >= 1) {
+                return '¥' + number.toFixed(2);
+            }
+            return '¥' + number.toFixed(4);
+        }
+
+        function fmtShare(value, total) {
+            if (!total) {
+                return '0.0%';
+            }
+            return (value * 100 / total).toFixed(1) + '%';
+        }
+
+        function pad2(value) {
+            return value < 10 ? '0' + value : '' + value;
+        }
+
+        function dateValue(date) {
+            return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate());
+        }
+
+        function shiftDate(base, days) {
+            var date = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+            date.setDate(date.getDate() + days);
+            return date;
+        }
+
+        function escapeHtml(value) {
+            return String(value == null ? '' : value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function cssVar(name, fallback) {
+            var value = getComputedStyle(document.documentElement).getPropertyValue(name);
+            value = value ? value.trim() : '';
+            return value || fallback;
+        }
+
+        function setStatus(text) {
+            $('statusText').textContent = text || '';
+        }
+
+        function showDenied(message) {
+            var box = $('denied');
+            box.textContent = message;
+            box.hidden = false;
+            $('content').hidden = true;
+            setStatus('');
+        }
+
+        function hideDenied() {
+            $('denied').hidden = true;
+            $('content').hidden = false;
+        }
+
+        async function load() {
+            if (!uid) {
+                showDenied('未识别到用户身份。请通过后台入口打开本页（地址需要带 uid 参数），并确认该 uid 在管理员名单内。');
+                return;
+            }
+            var start = $('start').value;
+            var end = $('end').value;
+            if (!start || !end) {
+                showDenied('请选择统计的开始与结束日期。');
+                return;
+            }
+            var refresh = $('refresh');
+            refresh.disabled = true;
+            setStatus('正在加载…');
+            try {
+                var url = apiUrl + '?uid=' + encodeURIComponent(uid)
+                    + '&start=' + encodeURIComponent(start)
+                    + '&end=' + encodeURIComponent(end);
+                var response = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+                var text = await response.text();
+                var data = null;
+                try {
+                    data = JSON.parse(text);
+                } catch (e) {
+                    data = null;
+                }
+                if (!response.ok || !data || data.ok === false) {
+                    showDenied((data && data.error) || ('请求失败：HTTP ' + response.status));
+                    return;
+                }
+                hideDenied();
+                lastData = data;
+                render(data);
+                setStatus('更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false })
+                    + ' · ' + data.start + ' ~ ' + data.end + '（' + data.days + ' 天）');
+            } catch (error) {
+                showDenied('无法加载统计：' + (error && error.message ? error.message : error));
+            } finally {
+                refresh.disabled = false;
+            }
+        }
+
+        function render(data) {
+            var totals = data.totals || {};
+            var tokens = Number(totals.tokens) || 0;
+            var charged = Number(totals.chargedTokens) || 0;
+            $('cardTokens').textContent = fmtNum(totals.tokens);
+            $('cardCost').textContent = fmtCost(totals.cost);
+            $('cardFreeNowSub').textContent = fmtNum(totals.freeNowTokens);
+            $('cardWeb').textContent = fmtNum(totals.webTokens);
+            $('cardMcp').textContent = fmtNum(totals.mcpTokens);
+            $('cardMcpCalls').textContent = fmtNum(totals.mcpCalls);
+            $('cardTts').textContent = fmtNum(totals.ttsTokens);
+            $('cardTtsCalls').textContent = fmtNum(totals.ttsCalls);
+            $('cardFreeNow').textContent = fmtNum(totals.freeNowTokens);
+            $('cardFreeNowCost').textContent = fmtCost(totals.freeNowCost);
+            $('cardFreeNowUsers').textContent = fmtNum(totals.freeNowUsers);
+            $('cardFreeNowEvents').textContent = fmtNum(totals.freeNowEvents);
+            $('cardFree').textContent = fmtNum(totals.freeTokens);
+            $('cardFreeShare').textContent = fmtShare(Number(totals.freeTokens) || 0, charged);
+            $('cardPaid').textContent = fmtNum(totals.paidTokens);
+            $('cardPaidShare').textContent = fmtShare(Number(totals.paidTokens) || 0, charged);
+            $('cardUsers').textContent = fmtNum(totals.users);
+            $('ratioText').textContent = fmtNum(data.tokensPerYuan || 500000);
+            $('emptyTip').style.display = tokens > 0 ? 'none' : 'block';
+            renderUsers(data.users || []);
+            renderTypes(data.types || []);
+            renderFreeNow(data.freeNow || {});
+            renderDailyChart(data.daily || []);
+            renderChannelChart(data.channels || []);
+        }
+
+        function renderUsers(rows) {
+            var body = $('usersBody');
+            if (!rows.length) {
+                body.innerHTML = '<tr><td colspan="8">暂无数据</td></tr>';
+                return;
+            }
+            var html = '';
+            rows.forEach(function (row) {
+                html += '<tr>'
+                    + '<td>' + escapeHtml(row.uid) + '</td>'
+                    + '<td>' + fmtNum(row.webTokens) + '</td>'
+                    + '<td>' + fmtNum(row.mcpTokens) + '</td>'
+                    + '<td>' + fmtNum(row.ttsTokens) + '</td>'
+                    + '<td>' + fmtNum(row.tokens) + '</td>'
+                    + '<td>' + fmtCost(row.cost) + '</td>'
+                    + '<td>' + fmtNum(row.mcpCalls) + '</td>'
+                    + '<td>' + fmtNum(row.ttsCalls) + '</td>'
+                    + '</tr>';
+            });
+            body.innerHTML = html;
+        }
+
+        function renderTypes(rows) {
+            var body = $('typesBody');
+            if (!rows.length) {
+                body.innerHTML = '<tr><td colspan="4">暂无数据</td></tr>';
+                return;
+            }
+            var html = '';
+            rows.forEach(function (row) {
+                html += '<tr>'
+                    + '<td>' + escapeHtml(row.type) + '</td>'
+                    + '<td>' + fmtNum(row.tokens) + '</td>'
+                    + '<td>' + fmtNum(row.count) + '</td>'
+                    + '<td>' + fmtCost(row.cost) + '</td>'
+                    + '</tr>';
+            });
+            body.innerHTML = html;
+        }
+
+        function renderFreeNowTypes(rows) {
+            var body = $('freeNowTypesBody');
+            if (!rows.length) {
+                body.innerHTML = '<tr><td colspan="4">暂无数据</td></tr>';
+                return;
+            }
+            var html = '';
+            rows.forEach(function (row) {
+                html += '<tr>'
+                    + '<td>' + escapeHtml(row.type) + '</td>'
+                    + '<td>' + fmtNum(row.tokens) + '</td>'
+                    + '<td>' + fmtNum(row.count) + '</td>'
+                    + '<td>' + fmtCost(row.cost) + '</td>'
+                    + '</tr>';
+            });
+            body.innerHTML = html;
+        }
+
+        function renderFreeNowUsers(rows) {
+            var body = $('freeNowUsersBody');
+            if (!rows.length) {
+                body.innerHTML = '<tr><td colspan="4">暂无数据</td></tr>';
+                return;
+            }
+            var html = '';
+            rows.forEach(function (row) {
+                html += '<tr>'
+                    + '<td>' + escapeHtml(row.uid) + '</td>'
+                    + '<td>' + fmtNum(row.tokens) + '</td>'
+                    + '<td>' + fmtNum(row.events) + '</td>'
+                    + '<td>' + fmtCost(row.cost) + '</td>'
+                    + '</tr>';
+            });
+            body.innerHTML = html;
+        }
+
+        function renderFreeNow(data) {
+            data = data || {};
+            $('freeNowTokens').textContent = fmtNum(data.tokens);
+            $('freeNowCost').textContent = fmtCost(data.cost);
+            $('freeNowUsers').textContent = fmtNum(data.userCount);
+            $('freeNowEvents').textContent = fmtNum(data.eventCount);
+            renderFreeNowTypes(data.types || []);
+            renderFreeNowUsers(data.users || []);
+            renderFreeNowChart(data.daily || []);
+        }
+
+        function chartTextColor() {
+            return cssVar('--ui-text', '#1e293b');
+        }
+
+        function chartMutedColor() {
+            return cssVar('--ui-muted', '#64748b');
+        }
+
+        function chartBorderColor() {
+            return cssVar('--ui-border', '#e2e8f0');
+        }
+
+        function chartSeriesColor() {
+            return cssVar('--ui-surface-2', '#f8fafc');
+        }
+
+        function ensureChart(id) {
+            if (!charts[id]) {
+                charts[id] = echarts.init($(id));
+            }
+            return charts[id];
+        }
+
+        function formatAxisNumber(value) {
+            var number = Number(value) || 0;
+            if (number >= 100000000) {
+                return (number / 100000000).toFixed(number >= 1000000000 ? 0 : 1) + '亿';
+            }
+            if (number >= 10000) {
+                return (number / 10000).toFixed(number >= 100000 ? 0 : 1) + '万';
+            }
+            return '' + number;
+        }
+
+        function tooltipTokens(params) {
+            var lines = [String(params[0] ? params[0].axisValue : '')];
+            params.forEach(function (item) {
+                lines.push(item.marker + item.seriesName + '：' + fmtNum(item.value) + ' token');
+            });
+            return lines.join('<br>');
+        }
+
+        function renderDailyChart(rows) {
+            var chart = ensureChart('dailyChart');
+            var textColor = chartTextColor();
+            var muted = chartMutedColor();
+            var border = chartBorderColor();
+            chart.setOption({
+                backgroundColor: 'transparent',
+                color: ['#4f8ef7', '#f59e0b', '#10b981', '#a855f7'],
+                tooltip: {
+                    trigger: 'axis',
+                    axisPointer: { type: 'shadow' },
+                    formatter: tooltipTokens
+                },
+                legend: {
+                    top: 0,
+                    icon: 'roundRect',
+                    itemWidth: 10,
+                    itemHeight: 10,
+                    textStyle: { color: muted, fontSize: 12 }
+                },
+                grid: { left: 58, right: 18, top: 38, bottom: 32 },
+                xAxis: {
+                    type: 'category',
+                    data: rows.map(function (row) { return row.date; }),
+                    axisLabel: { color: muted, fontSize: 11, hideOverlap: true },
+                    axisLine: { lineStyle: { color: border } },
+                    axisTick: { lineStyle: { color: border } }
+                },
+                yAxis: {
+                    type: 'value',
+                    name: 'token',
+                    nameTextStyle: { color: muted, fontSize: 11 },
+                    axisLabel: { color: muted, fontSize: 11, formatter: formatAxisNumber },
+                    splitLine: { lineStyle: { color: border, type: 'dashed' } }
+                },
+                series: [
+                    {
+                        name: '网页对话',
+                        type: 'bar',
+                        stack: 'total',
+                        barMaxWidth: 26,
+                        data: rows.map(function (row) { return row.web; })
+                    },
+                    {
+                        name: 'MCP 工具',
+                        type: 'bar',
+                        stack: 'total',
+                        barMaxWidth: 26,
+                        data: rows.map(function (row) { return row.mcp; })
+                    },
+                    {
+                        name: 'TTS 语音',
+                        type: 'bar',
+                        stack: 'total',
+                        barMaxWidth: 26,
+                        data: rows.map(function (row) { return row.tts; })
+                    },
+                    {
+                        name: '免费体验',
+                        type: 'bar',
+                        stack: 'total',
+                        barMaxWidth: 26,
+                        itemStyle: { color: '#a855f7' },
+                        data: rows.map(function (row) { return row.freeNow; })
+                    }
+                ]
+            }, true);
+        }
+
+        function tooltipFreeNow(params) {
+            var item = params && params[0];
+            if (!item) {
+                return '';
+            }
+            return String(item.axisValue) + '<br>' + item.marker + '免费体验：' + fmtNum(item.value) + ' token';
+        }
+
+        function renderFreeNowChart(rows) {
+            var chart = ensureChart('freeNowChart');
+            var muted = chartMutedColor();
+            var border = chartBorderColor();
+            chart.setOption({
+                backgroundColor: 'transparent',
+                color: ['#a855f7'],
+                tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: tooltipFreeNow },
+                grid: { left: 58, right: 18, top: 22, bottom: 28 },
+                xAxis: {
+                    type: 'category',
+                    data: rows.map(function (row) { return row.date; }),
+                    axisLabel: { color: muted, fontSize: 11, hideOverlap: true },
+                    axisLine: { lineStyle: { color: border } },
+                    axisTick: { lineStyle: { color: border } }
+                },
+                yAxis: {
+                    type: 'value',
+                    name: 'token',
+                    nameTextStyle: { color: muted, fontSize: 11 },
+                    axisLabel: { color: muted, fontSize: 11, formatter: formatAxisNumber },
+                    splitLine: { lineStyle: { color: border, type: 'dashed' } }
+                },
+                series: [{
+                    name: '免费体验',
+                    type: 'bar',
+                    barMaxWidth: 26,
+                    data: rows.map(function (row) { return row.tokens; })
+                }]
+            }, true);
+        }
+
+        function channelTooltip(params) {
+            var item = params && params[0];
+            if (!item) {
+                return '';
+            }
+            var node = item.data || {};
+            return item.marker + escapeHtml(item.name) + '<br>token：' + fmtNum(item.value)
+                + '<br>成本：' + fmtCost(node.cost || 0);
+        }
+
+        function renderChannelChart(channels) {
+            var chart = ensureChart('channelChart');
+            var textColor = chartTextColor();
+            var muted = chartMutedColor();
+            var rows = channels.map(function (row) {
+                return { name: row.channel, value: Number(row.tokens) || 0, cost: Number(row.cost) || 0 };
+            });
+            chart.setOption({
+                backgroundColor: 'transparent',
+                color: ['#4f8ef7', '#f59e0b', '#10b981', '#a855f7'],
+                tooltip: { trigger: 'item', formatter: channelTooltip },
+                legend: {
+                    bottom: 4,
+                    icon: 'roundRect',
+                    itemWidth: 10,
+                    itemHeight: 10,
+                    textStyle: { color: muted, fontSize: 12 }
+                },
+                series: [{
+                    type: 'pie',
+                    radius: ['42%', '70%'],
+                    center: ['50%', '46%'],
+                    itemStyle: {
+                        borderRadius: 8,
+                        borderColor: chartSeriesColor(),
+                        borderWidth: 2
+                    },
+                    label: {
+                        color: textColor,
+                        fontSize: 11,
+                        formatter: '{b}\n{d}%'
+                    },
+                    labelLine: { length: 10, length2: 8 },
+                    data: rows
+                }]
+            }, true);
+        }
+
+        function refreshCharts() {
+            if (lastData) {
+                renderDailyChart(lastData.daily || []);
+                renderChannelChart(lastData.channels || []);
+                renderFreeNowChart((lastData.freeNow && lastData.freeNow.daily) || []);
+            }
+        }
+
+        function bindEvents() {
+            $('refresh').addEventListener('click', load);
+            document.querySelectorAll('.preset').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    var today = new Date();
+                    if (button.dataset.days) {
+                        $('start').value = dateValue(shiftDate(today, -(parseInt(button.dataset.days, 10) - 1)));
+                        $('end').value = dateValue(today);
+                    } else if (button.dataset.month) {
+                        $('start').value = dateValue(new Date(today.getFullYear(), today.getMonth(), 1));
+                        $('end').value = dateValue(today);
+                    } else if (button.dataset.year) {
+                        $('start').value = dateValue(new Date(today.getFullYear(), 0, 1));
+                        $('end').value = dateValue(today);
+                    }
+                    load();
+                });
+            });
+            $('themeToggle').addEventListener('click', function () {
+                if (window.AIWuxiaTheme) {
+                    window.AIWuxiaTheme.toggle();
+                }
+                refreshCharts();
+            });
+            window.addEventListener('resize', function () {
+                Object.keys(charts).forEach(function (key) {
+                    charts[key].resize();
+                });
+            });
+        }
+
+        function initDates() {
+            var today = new Date();
+            $('end').value = dateValue(today);
+            $('start').value = dateValue(shiftDate(today, -29));
+        }
+
+        if (window.feather) {
+            window.feather.replace();
+        }
+        initDates();
+        bindEvents();
+        load();
+    })();
+</script>
+</body>
+</html>

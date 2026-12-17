@@ -37,6 +37,11 @@ public class ApplicationAttributes {
 		return app.getName();
 	}
 
+	/** GPT 绘画复用绘画会话协议，仅替换图片生成工具。 */
+	public boolean isGptPainter() {
+		return "painter-gpt".equals(ui);
+	}
+
 	/** 是否对所有用户公开可见 */
 	public boolean isPublic() {
 		return ACCESS_PUBLIC.equals(access);
@@ -88,16 +93,31 @@ public class ApplicationAttributes {
 	/**
 	 * 获取本应用的默认模型标识。
 	 * <p>
-	 * 未在 meta.json 中配置 {@code defaultModel} 时取 {@link #models} 的第一项，
-	 * 即模型清单中排在最前面的模型。会话未显式指定模型时会使用该值。
+	 * 优先取 {@code meta.json} 的 {@code defaultModel}；未配置、为空或该标识不在
+	 * {@link #models} 白名单里时回退到白名单第一项。会话未显式选择模型时使用该值，
+	 * 前端模型选择器顶部的“默认模型”一项即指向它。
 	 * </p>
 	 *
-	 * @return 默认模型标识，没有可用模型时返回空字符串
+	 * @return 默认模型标识，应用没有配置模型时返回空字符串
 	 */
 	public String getDefaultModelHint() {
-		if(defaultModel!=null&&!defaultModel.isEmpty())
+		if(models==null||models.isEmpty())
+			return "";
+		if(defaultModel!=null&&!defaultModel.isEmpty()&&models.contains(defaultModel))
 			return defaultModel;
-		return models==null||models.isEmpty()?"":models.get(0);
+		return models.get(0);
+	}
+
+	/**
+	 * {@code defaultModel} 是否配置了但不在 {@link #models} 白名单内。
+	 * <p>加载配置时用它决定是否打印告警（不合法时按 {@link #getDefaultModelHint()} 回退）。</p>
+	 *
+	 * @return 配置不合法时返回 true
+	 */
+	public boolean hasInvalidDefaultModel() {
+		return models!=null&&!models.isEmpty()
+				&&defaultModel!=null&&!defaultModel.isEmpty()
+				&&!models.contains(defaultModel);
 	}
 
 }

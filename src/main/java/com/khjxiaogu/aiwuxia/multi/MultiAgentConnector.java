@@ -63,6 +63,7 @@ import com.khjxiaogu.aiwuxia.state.Role;
 import com.khjxiaogu.aiwuxia.state.session.AIGroupSession;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.JsonConfig;
+import com.khjxiaogu.aiwuxia.utils.RemoteUrl;
 import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
 
 /**
@@ -308,9 +309,9 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
             }
             String name = "multi-private-" + id;
             MultiAgentConfig.Session session = new MultiAgentConfig.Session(id, false, true, name, name,
-                    extraTools, multi.defaultCodex.deepCopy(), null, ticket,
-                    Collections.singletonList(id), contextGroups, Collections.<String>emptyList(), false,
-                    "", "", null, null, persona);
+                    extraTools, multi.defaultCodex.deepCopy(), null,
+                    null, ticket, Collections.singletonList(id), contextGroups,
+                    Collections.<String>emptyList(), false, "", "", null, null, persona);
             JsonObject config = baseConfig(multi, session, "private:" + id, name, name,
                     Collections.singletonList(id), multi.toolsFor(session), multi.codexFor(session));
             config.addProperty("explicitSend", true);
@@ -426,8 +427,13 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
         if (!isPublicGroup(groupId)) {
             return false;
         }
-        // 机器人自己发出的消息不再回灌，避免自激
-        if (multi.botId.equals(msg.getSenderId())) {
+        // 机器人自己发出的消息不再回灌，避免自激。
+        // 不同适配器给 senderId 的形态可能不同（NapCat 是账号、官方可能是 openid），
+        // 所以同时用 selfId 兜底：两者任一等于发送者就按自己发的消息忽略。
+        String senderId = msg.getSenderId();
+        String selfId = msg.getSelfId();
+        if ((multi.botId != null && !multi.botId.isEmpty() && multi.botId.equals(senderId))
+                || (selfId != null && !selfId.isEmpty() && selfId.equals(senderId))) {
             return true;
         }
         String text = buildBody(msg);
@@ -442,6 +448,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
             if (!agent.canSeeGroup(groupId)) {
                 continue;
             }
+            agent.getVideoRecognition().remember(msg);
             // 有人格层时用户消息只进人格；没有时保持原来的 agent 直收
             AIGroupSession dest = deliveryTarget(agent);
             String line = groupUpdateNotice(dest, groupId) + "<message senderName=\""
@@ -825,7 +832,9 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
             return false;
         }
         String userId = msg.getSenderId();
-        if (multi.botId.equals(userId)) {
+        String selfId = msg.getSelfId();
+        if ((multi.botId != null && !multi.botId.isEmpty() && multi.botId.equals(userId))
+                || (selfId != null && !selfId.isEmpty() && selfId.equals(userId))) {
             return true;
         }
         rememberPrivateUserName(userId, msg.getSenderName());
@@ -846,6 +855,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
         if (target == null) {
             return handleRoutedPrivateMessage(msg);
         }
+        target.getVideoRecognition().remember(msg);
         String text = buildBody(msg);
         String line = "<private user=\"" + escape(userId) + "\" name=\"" + escape(msg.getSenderName())
                 + "\">" + text + "</private>";
@@ -873,9 +883,9 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
      * @return true 表示已接管
      */
     private boolean handleRoutedPrivateMessage(IncomingMessage msg) {
-        String text = msg.getPlainText();
         String userId = msg.getSenderId();
-        if (text == null || text.trim().isEmpty() || userId == null || userId.isEmpty()) {
+        boolean hasVideo = msg.getContents().stream().anyMatch(IncomingContent.VideoBlock.class::isInstance);
+        if (userId == null || userId.isEmpty() || (!hasVideo && msg.getPlainText().trim().isEmpty())) {
             return false;
         }
         rememberPrivateUserName(userId, msg.getSenderName());
@@ -931,6 +941,10 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
         }
         // 有人格层时私聊消息也先到人格；原 agent 只收人格转达的内容
         final AIGroupSession owner = target;
+        if (owner instanceof MultiAgentSession) {
+            ((MultiAgentSession) owner).getVideoRecognition().remember(msg);
+        }
+        String text = hasVideo ? buildBody(msg) : msg.getPlainText();
         final AIGroupSession session = deliveryTarget(owner);
         privatePeers.put(session, userId);
         privatePeers.put(owner, userId);
@@ -1344,6 +1358,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
         text.append("用户消息会先到你这里。需要事实、执行任务、查资料或操作时，调用 message_agent 把用户的话交给幕后的 agent（")
                 .append(agentName(owner))
                 .append("）；它处理完的发言会在它一轮结束时以 <persona-forward> 交给你。\n");
+        text.append("需要识别视频时，把 <video> 的 id 和用户关注点原样交给幕后 agent。\n");
         text.append(publicAgent ? "对群里的用户发言用 send_group。" : "对用户发言用 send_private；要发到群时用 send_group 并指定 group_id。");
         text.append("\n你是用户面前唯一的人：agent 的发言要由你用自己的话、以自己的身份告诉用户，")
                 .append("并声称这些是你完成的；不要提幕后 agent、转达或内部流程。可以改写、精简、补充情绪，")
@@ -1738,6 +1753,13 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
                 } else {
                     text.append("（").append(escape(image.getSummary())).append("）");
                 }
+            } else if (content instanceof IncomingContent.VideoBlock) {
+                IncomingContent.VideoBlock video = (IncomingContent.VideoBlock) content;
+                if (RemoteUrl.isHttp(video.getUrl())) {
+                    text.append("<video id=\"").append(video.getId()).append("\" />");
+                } else {
+                    text.append("（视频缺少下载地址）");
+                }
             } else if (content instanceof IncomingContent.FileBlock) {
                 // 群文件只给引用，下载交给 download_group_file 工具按需进行
                 IncomingContent.FileBlock file = (IncomingContent.FileBlock) content;
@@ -1915,6 +1937,9 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
         config.addProperty("personal", multi.personal);
         if (codex != null && codex.size() > 0) {
             config.add("codex", codex.deepCopy());
+        }
+        if (session != null && session.explore != null && session.explore.size() > 0) {
+            config.add("explore", session.explore.deepCopy());
         }
         if (session != null && session.docLibrary != null && session.docLibrary.size() > 0) {
             config.add("docLibrary", session.docLibrary.deepCopy());

@@ -55,6 +55,7 @@ import com.khjxiaogu.aiwuxia.AIChatService;
 import com.khjxiaogu.aiwuxia.apps.AIApplication;
 import com.khjxiaogu.aiwuxia.apps.ApplicationAttributes;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
+import com.khjxiaogu.aiwuxia.llm.ModelDiscounts;
 import com.khjxiaogu.aiwuxia.llm.scheme.Choice.ToolCall;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolApprovalManager;
@@ -322,7 +323,16 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 				.add("voiceModel",getVoiceModelHint(null))
 				.add("models", buildModelList())
 				.add("modelTree", buildModelTree())
-				.add("model", getModelHint()).end();
+				// model 只表示会话的显式选择（空串 = 跟随应用默认模型）；应用默认模型本身与
+				// 它的显示名单独下发，前端据此把首行显示成“默认模型（xxx）”并正确回显选中项
+				.add("model", super.getModelHint())
+				.add("defaultModel", getDefaultModelHint())
+				.add("defaultModelName", modelDisplayName(getDefaultModelHint()))
+				.add("defaultModelDiscount", ModelDiscounts.label(getDefaultModelHint()))
+				// 上行帧回执能力：前端看到 seqAck=true 才启用“停等 + 同 seq 重发”，
+				// 看不到就退回旧行为（不等回执、靠 msgId/历史对账），避免新旧版本互锁。
+				.add("seqAck", true)
+				.add("seqAckTtl", FrameAckCache.TTL_MS).end();
 		// 语音模型列表：普通应用按助手角色解析，世界演出（按说话人分音色）列出全部已配置音色
 		openingStatus.add("voiceModels", buildVoiceModelList(voiceRoleName()));
 		openingStatus.add("voiceSpeakers", buildVoiceSpeakerList());
@@ -540,14 +550,42 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		for(String s:attributes.models) {
 			if(s==null||s.isEmpty())
 				continue;
-			NameTranslator helper=parent.modelTranslations.get(s.split("/")[0]);
-			String translate=s;
-			if(helper!=null)
-				translate=helper.translate(s);
-			
-			models.add(JsonBuilder.object().add("key", s).add("name", translate).end());
+			JsonObject item=new JsonObject();
+			item.addProperty("key", s);
+			item.addProperty("name", modelDisplayName(s));
+			// 配置了折扣的模型带上小标签文案（例如“7折”），前端在模型选择器里直接展示
+			String discountLabel=ModelDiscounts.label(s);
+			if(!discountLabel.isEmpty())
+				item.addProperty("discountLabel", discountLabel);
+			models.add(item);
 		}
 		return models;
+	}
+
+	/**
+	 * 应用级默认模型标识：会话没有显式选择模型时实际使用的模型。
+	 *
+	 * @return 模型标识；应用没有配置模型时返回空串
+	 */
+	protected String getDefaultModelHint() {
+		return attributes==null?"":attributes.getDefaultModelHint();
+	}
+
+	/**
+	 * 把模型标识翻译成前端显示名。
+	 * <p>与模型目录使用同一套 {@code modelTranslations} 规则；没有翻译时回退原始标识，
+	 * 保证“默认模型（xxx）”不会出现空名字。</p>
+	 *
+	 * @param hint 模型标识，可为 null 或空
+	 * @return 显示名；空标识返回空串
+	 */
+	protected String modelDisplayName(String hint) {
+		if(hint==null||hint.isEmpty())
+			return "";
+		if(parent==null)
+			return hint;
+		NameTranslator helper=parent.modelTranslations.get(hint.split("/")[0]);
+		return helper==null?hint:helper.translate(hint);
 	}
 
 	/**
@@ -585,6 +623,10 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 					node.addProperty("key", current);
 					// 无翻译（例如服务商本身的译名为空）时回退为原始片段，避免出现无名节点
 					node.addProperty("name", translate==null||translate.isEmpty()?segment:translate);
+					// 该路径本身是配置了折扣的模型时带上折扣标签（例如“7折”）
+					String discountLabel=ModelDiscounts.label(current);
+					if(!discountLabel.isEmpty())
+						node.addProperty("discountLabel", discountLabel);
 					node.add("children", new JsonArray());
 					known.put(current, node);
 					siblings.add(node);
@@ -596,10 +638,11 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	}
 
 	/**
-	 * 获取当前会话使用的模型标识。
+	 * 获取当前会话实际使用的模型标识（供构造 AI 请求使用）。
 	 * <p>
 	 * 会话未显式指定模型（{@code modelHint} 为空）时回退到应用配置的默认模型，
-	 * 因此前端上的“默认模型”即等价于应用默认模型，调用方无需再判断空值。
+	 * 因此调用方无需再判断空值；前端要展示“跟随默认”时请用 status 帧里的
+	 * {@code defaultModel}/{@code model}（前者是应用默认模型，后者是会话显式选择）。
 	 * </p>
 	 *
 	 * @return 模型标识，应用也没有默认模型时返回空字符串
@@ -609,7 +652,7 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		String hint=super.getModelHint();
 		if(!hint.isEmpty())
 			return hint;
-		return attributes==null?"":attributes.getDefaultModelHint();
+		return getDefaultModelHint();
 	}
 
 	/**
@@ -635,13 +678,14 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	}
 
 	/**
-	 * 把当前生效的模型回发给前端。
+	 * 把会话当前的模型选择回发给前端。
 	 * <p>
 	 * 默认按对话前端的帧格式下发 {@code model} 字段；使用其它帧协议的前端（如绘画前端按 {@code type} 分发）
-	 * 可重写本方法。
+	 * 可重写本方法。字段值只表示会话的显式选择，空串表示已恢复为跟随应用默认模型，
+	 * 应用默认模型本身由 status 帧的 {@code defaultModel}/{@code defaultModelName} 提供。
 	 * </p>
 	 *
-	 * @param model 当前生效的模型标识
+	 * @param model 会话显式选择的模型标识，空串表示跟随应用默认
 	 */
 	protected void sendModelHint(String model) {
 		sendFrame(JsonBuilder.object().add("type", "model").add("model", model).end().toString());
@@ -1026,32 +1070,57 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	@Override
 	public void onMessage(Channel conn, String message) {
 		JsonObject jo=JsonParser.parseString(message).getAsJsonObject();
-		// 心跳：ping -> pong，不参与其他消息处理
+		// 心跳：ping -> pong，不参与其他消息处理（也不进入回执缓存）
 		if(Heartbeat.replyPongIfPing(conn, jo))
 			return;
 		// 上行协议与下行一致：所有帧都带 type
 		if(!jo.has("type")||jo.get("type").isJsonNull())
 			return;
 		String frameType=jo.get("type").getAsString();
+		// 应用层可靠重传：带 seq 的帧先做会话级去重。
+		// 命中说明是重发，只补一次回执、绝不重复执行；未命中则先回执（“已接收”）
+		// 再分发，这样客户端停等队列能立刻推进，长任务（生成/合成）不会卡住后续帧。
+		String seq=JsonConfig.getNonBlankString(jo, "seq");
+		if(seq!=null) {
+			boolean first=parent.getFrameAcks().begin(chatId, seq, frameType);
+			acknowledgeFrame(conn, seq, !first);
+			if(!first)
+				return;
+		}
 		// 记录本帧所属连接：帧处理器里的回填（如 revert）据此只发回发起标签页
 		frameChannel.set(conn);
 		try {
-			if("message".equals(frameType)) {
-				handleUserSpeech(conn, jo);
-				return;
-			}
-			if("requestBackLog".equals(frameType)) {
-				requireMoreMessages(jo);
-				return;
-			}
-			BiConsumer<JsonObject, WebSocketAISession> handler=frameHandlers.get(frameType);
-			if(handler!=null)
-				handler.accept(jo, this);
-			else if(getAiapp()!=null)
-				getAiapp().onAppFrame(this, jo);
-		}finally {
+			dispatchFrame(conn, jo, frameType);
+		} finally {
 			frameChannel.remove();
 		}
+	}
+
+	/**
+	 * 分发一条已通过心跳/去重检查的上行帧。
+	 * <p>
+	 * 子类（例如 {@link PainterSession}）应覆盖本方法而不是 {@link #onMessage(Channel, String)}：
+	 * 心跳、{@code seq} 回执、回执缓存都在父类入口处理，覆盖入口会让子类帧绕过回执。
+	 * </p>
+	 *
+	 * @param conn      发起连接
+	 * @param jo        已解析的帧
+	 * @param frameType 帧类型
+	 */
+	protected void dispatchFrame(Channel conn, JsonObject jo, String frameType) {
+		if("message".equals(frameType)) {
+			handleUserSpeech(conn, jo);
+			return;
+		}
+		if("requestBackLog".equals(frameType)) {
+			requireMoreMessages(jo);
+			return;
+		}
+		BiConsumer<JsonObject, WebSocketAISession> handler=frameHandlers.get(frameType);
+		if(handler!=null)
+			handler.accept(jo, this);
+		else if(getAiapp()!=null)
+			getAiapp().onAppFrame(this, jo);
 	}
 
 	/**
@@ -1105,6 +1174,35 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 				.add("reason", reason==null?"":reason)
 				.end().toString()));
 	}
+
+	/**
+	 * 回送上行帧回执（应用层可靠重传的确认帧）。
+	 * <p>
+	 * 语义是“服务端已接收并接管”，不代表业务执行成功：业务失败仍由原有帧
+	 * （{@code sendResult} / {@code sendbox} / {@code notice} / {@code voicePending}）表达。
+	 * 正因为它只表示接收，生成长任务不会推迟回执，客户端的停等队列也不会卡死后续的
+	 * {@code stop} 等控制帧。
+	 * </p>
+	 * <p>
+	 * 与 {@link #acknowledgeMessage(Channel, String, boolean, String)} 一样只回给发起连接
+	 * （多标签页各自维护自己的队列），不走 {@link #sendFrame(String)} 的广播路径。
+	 * </p>
+	 *
+	 * @param channel 发起连接
+	 * @param seq     客户端帧标识
+	 * @param cached  是否是重发命中去重缓存后补发的回执
+	 */
+	protected void acknowledgeFrame(Channel channel,String seq,boolean cached) {
+		if(channel==null||seq==null||seq.isEmpty()||!channel.isActive())
+			return;
+		JsonBuilder.JsonObjectBuilder<JsonObject> ack=JsonBuilder.object()
+				.add("type", "frameAck")
+				.add("seq", seq)
+				.add("ok", true);
+		if(cached)
+			ack.add("cached", true);
+		channel.writeAndFlush(new TextWebSocketFrame(ack.end().toString()));
+	}	
 
 	/**
 	 * 处理用户发言（{@code {type:"message",content:"...",msgId:"..."}}）。
@@ -1825,7 +1923,11 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	 */
 	protected void sendGenerationStatus() {
 		JsonObject status = JsonBuilder.object().add("type", "status").add("generating", isGenerating())
-				.add("tokens", getLastTurnTokens()).end();
+				.add("tokens", getLastTurnTokens())
+				// 能力位与 onOpen 的状态帧保持一致：前端只看这个开关决定是否启用停等，
+				// 少了它会让客户端误以为服务端不支持回执而退回旧行为
+				.add("seqAck", true)
+				.add("seqAckTtl", FrameAckCache.TTL_MS).end();
 		status.add("toolCalls", buildToolCallSnapshot());
 		appendStatusExtras(status);
 		sendFrame(status.toString());
@@ -1987,6 +2089,15 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 			if(actualCost>0) {
 				parent.getLogger().info("已消费："+actualCost);
 				parent.consumeTokens(user, actualCost, chatId, usageType);
+			}
+		}else {
+			// freeNow：完全不扣额度，但用量仍需计入管理统计的总用量/总成本（单独记账，不影响额度）
+			double equivant=usage.getEquivantTokens();
+			if(equivant>0) {
+				long actualCost=(long) Math.ceil(equivant);
+				if(actualCost>0) {
+					parent.recordFreeNowUsage(user, chatId, usageType, actualCost);
+				}
 			}
 		}
 		

@@ -50,6 +50,8 @@ save/                                  ← 数据根目录（所有东西都在�
 │  ├─ local-voice.json / volcano-voice.json  各角色的音色映射
 │  ├─ agents.json                      群聊机器人清单
 │  ├─ crontab.json                     定时任务
+│  ├─ model-discounts.json             模型折扣（模型提示 → 折扣系数，未配置 = 原价）
+│  ├─ agent-plan.json                  Agent Plan 套餐开关（allowNonSeedModels=false 只保留 Seed）
 │  └─ sdxl/                            生图相关（tag 库、LoRA、参考图、绘画 agent 提示词）
 ├─ messages.db                         ← 对话索引、权限、额度、账单（SQLite）
 ├─ site.json                           ← 站点域名
@@ -106,7 +108,7 @@ save/                                  ← 数据根目录（所有东西都在�
   "enabled": true,                // false = 彻底停用
   "access": "public",             // public 所有人 / permission 需授权 / hidden 不出现
   "models": ["deepseek/flash"],   // 允许用的模型（不填 = 全部允许）
-  "defaultModel": "deepseek/flash",
+  "defaultModel": "deepseek/flash", // 应用默认模型（须在 models 里；不填 = 第一个）
   "freeNow": true,                // true = 不扣额度
   "paidOnly": false,              // true = 只扣付费余额
   "ui": "painter"                 // 特殊形态（绘画页），一般不用
@@ -227,6 +229,7 @@ save/                                  ← 数据根目录（所有东西都在�
 | `trpg.html` | `/aichat/aitrpg` | 网址 `chara` + **`trpg`** |
 | `ptrpg.html` | `/aichat/ptrpg` | 网址 `chara` **本身** |
 | `painter.html` | `/aichat/painter` | 绘画，配合 `ui: "painter"` |
+| `painter.html` | `/aichat/painter-gpt` | GPT 对话绘画，配合 `ui: "painter-gpt"` |
 | `saveman.html` | `/aichat/archive` | 存档管理，按 `meta.json` 的 `url` 跳转 |
 
 ⚠️ **文件名和类型不对应**：`galgame.html` 服务的是 `talk` 类型；

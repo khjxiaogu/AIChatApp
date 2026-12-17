@@ -1983,7 +1983,7 @@ public class QqOfficialAdapter implements ChatAdapter {
 	}
 
 	/**
-	 * 附件 → 内容块：图片进入图片块；语音/视频保留占位文本；其它文件（{@code content_type=file}
+	 * 附件 → 内容块：图片和视频保留媒体引用；语音保留占位文本；其它文件（{@code content_type=file}
 	 * 或普通 MIME）进入文件块并记录，供下载工具按文件名/消息 id 定位。
 	 */
 	private IncomingContent attachmentContent(JsonObject attachment, String chatId, String messageId) {
@@ -2003,8 +2003,8 @@ public class QqOfficialAdapter implements ChatAdapter {
 			text.append("）");
 			return new IncomingContent.TextBlock(text.toString());
 		}
-		if (contentType.startsWith("video/")) {
-			return new IncomingContent.TextBlock("（视频：" + (filename.isEmpty() ? "视频" : filename) + "）");
+		if (contentType.startsWith("video/") || "video".equals(contentType)) {
+			return new IncomingContent.VideoBlock(url);
 		}
 		rememberIncomingFile(chatId, messageId, filename, url, size);
 		System.out.println("[QQ官方] 收到群文件：" + (filename.isEmpty() ? "未命名" : filename)

@@ -34,6 +34,7 @@ import com.google.gson.JsonObject;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.AIOutput.StreamedAIOutput;
 import com.khjxiaogu.aiwuxia.llm.AIRequest;
+import com.khjxiaogu.aiwuxia.llm.SessionTitleGenerator;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.ModelCategory;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.ResponseFormat;
 import com.khjxiaogu.aiwuxia.llm.HistoryRequestBuilder;
@@ -107,7 +108,10 @@ public class MimoModelProvider implements ModelProvider{
 	public AIOutput execute(ExecutorService exec,AIRequest request) throws IOException {
 		//if(request.stream) {
 		//deepseek:总是使用流式来加速网络
-		return sendAIStreamedRequest(exec,request);
+		AIOutput output = sendAIStreamedRequest(exec,request);
+		// MiMo 没有官方 title 能力：需要时用 flash 档（最便宜）、关闭思维链补生成
+		SessionTitleGenerator.attach(output, request, this, "mimo");
+		return output;
 		//}
 		//return sendAIRequest(request).toOutput();
 	}

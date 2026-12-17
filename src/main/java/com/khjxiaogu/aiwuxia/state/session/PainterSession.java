@@ -28,6 +28,7 @@ import com.khjxiaogu.aiwuxia.mcp.SDXLMcp;
 import com.khjxiaogu.aiwuxia.modelproxy.LocalModel;
 import com.khjxiaogu.aiwuxia.modelproxy.ModelType;
 import com.khjxiaogu.aiwuxia.state.ISaveData;
+import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallDisplay;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallManager;
 import com.khjxiaogu.aiwuxia.state.Role;
@@ -158,6 +159,17 @@ public class PainterSession extends WebSocketAISession {
         par.registerPainterTools(this);
     }
 
+    public boolean isGptPainter() {
+        return attributes.isGptPainter();
+    }
+
+    public String getReferencePrompt() {
+        return isGptPainter() ? parent.getGptPainterReferencePrompt() : "";
+    }
+
+    public static final String REFERENCE_REMINDER = "【本轮绘图提醒】生图前逐一核对出镜角色与内置参考图清单。"
+            + "有匹配图就把完整图名加入 reference，用户图在前，内置图在后。用户要求不用参考图或仅用指定图时遵照要求。";
+
     /**
      * 写入绘画会话的工具调用规则：搜索参考、抓取素材与下发结果的工具不受调用次数限制，
      * 既不参与工具调用轮次计数，也不会因为轮次或次数超限而被拒绝执行。
@@ -182,42 +194,83 @@ public class PainterSession extends WebSocketAISession {
         return true;
     }
 
+    /**
+     * 绘画页特有的指令分发。
+     * <p>
+     * 心跳、{@code seq} 回执与回执缓存都在父类 {@link #onMessage(Channel, String)} 里处理，
+     * 因此这里只覆盖 {@link WebSocketAISession#dispatchFrame(Channel, JsonObject, String)}；
+     * 未特殊处理的帧（语音开关、工具许可、世界演出等）交给父类分发。
+     * </p>
+     *
+     * @param conn      发起连接
+     * @param jo        已解析的帧
+     * @param frameType 帧类型
+     */
     @Override
-    public void onMessage(Channel conn, String message) {
-        JsonObject jo = JsonParser.parseString(message).getAsJsonObject();
-        // 心跳：ping -> pong，与对话前端共用实现，不参与指令分发
-        if (Heartbeat.replyPongIfPing(conn, jo)) {
-            return;
-        }
-        if (!jo.has("type")) {
-            return;
-        }
-        String frameType = jo.get("type").getAsString();
+    protected void dispatchFrame(Channel conn, JsonObject jo, String frameType) {
         PainterOperation operation = PAINTER_OPERATIONS.get(frameType);
         if (operation != null) {
             operation.accept(jo, this, conn);
             return;
         }
-        // 绘画前端未特殊处理的通用指令（语音开关、工具许可等）交给父类的公共帧处理器
-        super.onMessage(conn, message);
+        super.dispatchFrame(conn, jo, frameType);
     }
 
     /**
      * 绘画会话是否可用。
      * <p>
-     * 用户通过 {@code /painter-local} 页面接入了自己的本地绘画模型时，即使服务器没有共享的
+     * GPT 版只校验 GPT 生图配置。本地版用户通过 {@code /painter-local} 页面接入了自己的本地绘画模型时，即使服务器没有共享的
      * SDXL 服务，该用户的绘画会话也可用；两者都没有时才判定为不可用。这与工具执行时的
      * 取用顺序一致（用户模型优先，离线回退共享模型）。
      * </p>
      */
     @Override
 	public boolean isAvailable() {
+		if (isGptPainter())
+			return parent.isGptPainterConfigured();
 		boolean available = LocalModel.hasOnlineService(user, ModelType.SDXL);
 		if (!available) {
 			// 打印 session 所属用户，便于和本地模型接入日志里的 uid 对比
 			System.err.println("[Painter] local SDXL unavailable for session user=" + user);
 		}
 		return available;
+	}
+
+	/**
+	 * 绘画存档是否还没有标题。
+	 * <p>
+	 * 缺标题时由 {@code AIPainterApplication#constructAIrequest} 打开请求的标题能力
+	 * （DeepSeek 官方顺带生成；其它提供商轮末用该系列最便宜模型兜底生成），
+	 * 本轮结束后再把 {@link com.khjxiaogu.aiwuxia.llm.AIOutput#getTitle()} 写成存档名，
+	 * 见 {@link #persistChatMeta(String)}。
+	 * </p>
+	 */
+	@Override
+	public boolean needsChatTitle() {
+		// 旧版基类把“应用默认名”写进了存档名：这里用应用名识别这种旧值。
+		// 不再借用 getBrief——它的语义是“对话显示标题”，不该被当成默认名使用。
+		return parent.chatTitleMissing(getChatId(), getAiapp().getName());
+	}
+
+	/**
+	 * 绘画存档名的维护：存档还没有标题时，用本轮生成的标题补上；其余情况保持原样。
+	 * <p>
+	 * 与基类不同，这里不再把应用默认名写进存档名：同一应用下所有绘画存档会因此重名，
+	 * 也无法判断“这个存档到底起过名没有”。用户手动改过的名字
+	 * （{@code chats.name_fixed=1}）也由 {@code AIChatService#updateBrief} 保护，不会被覆盖。
+	 * </p>
+	 *
+	 * @param price 本轮费用
+	 */
+	@Override
+	protected void persistChatMeta(String price) {
+		if (needsChatTitle()) {
+			AIOutput output = getCurrentOutput();
+			String title = output == null ? null : output.getTitle();
+			if (title != null && !title.trim().isEmpty())
+				parent.updateBrief(getChatId(), title.trim());
+		}
+		parent.setPrice(getChatId(), price);
 	}
 
 	/**
@@ -717,6 +770,8 @@ public class PainterSession extends WebSocketAISession {
             }
         }
         JsonObject extras = new JsonObject();
+        if (isGptPainter())
+            extras.addProperty("gptImageConfigured", parent.isGptPainterConfigured());
         extras.add("tasks", tasks);
         return extras;
     }

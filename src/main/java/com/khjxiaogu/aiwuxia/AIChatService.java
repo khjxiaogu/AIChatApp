@@ -40,6 +40,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -76,6 +77,8 @@ import com.khjxiaogu.aiwuxia.apps.AIWorldMain;
 import com.khjxiaogu.aiwuxia.apps.ApplicationAttributes;
 import com.khjxiaogu.aiwuxia.apps.WorldSaveCache;
 import com.khjxiaogu.aiwuxia.llm.LLMConnector;
+import com.khjxiaogu.aiwuxia.llm.ModelDiscounts;
+import com.khjxiaogu.aiwuxia.llm.providers.arkplan.AgentPlanConfig;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolResult;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
@@ -83,6 +86,7 @@ import com.khjxiaogu.aiwuxia.mcp.CharacterSettingMcp;
 import com.khjxiaogu.aiwuxia.mcp.CodexMcp;
 import com.khjxiaogu.aiwuxia.mcp.DeepseekSearchMcp;
 import com.khjxiaogu.aiwuxia.mcp.FetchMcp;
+import com.khjxiaogu.aiwuxia.mcp.GptImageMcp;
 import com.khjxiaogu.aiwuxia.mcp.H3VideoMcp;
 import com.khjxiaogu.aiwuxia.mcp.HistorySearchMcp;
 import com.khjxiaogu.aiwuxia.mcp.SeedreamMcp;
@@ -123,11 +127,13 @@ import com.khjxiaogu.aiwuxia.state.history.message.VideoContent;
 import com.khjxiaogu.aiwuxia.state.session.AISession;
 import com.khjxiaogu.aiwuxia.state.session.AISession.ExtraData;
 import com.khjxiaogu.aiwuxia.state.session.ChatIdentity;
+import com.khjxiaogu.aiwuxia.state.session.FrameAckCache;
 import com.khjxiaogu.aiwuxia.state.session.PainterSession;
 import com.khjxiaogu.aiwuxia.state.session.WebSocketAISession;
 import com.khjxiaogu.aiwuxia.state.session.WorldSession;
 import com.khjxiaogu.aiwuxia.tools.NameTranslator;
 import com.khjxiaogu.aiwuxia.tts.TtsApiEndpoint;
+import com.khjxiaogu.aiwuxia.utils.AdminConfig;
 import com.khjxiaogu.aiwuxia.utils.ConfigPaths;
 import com.khjxiaogu.aiwuxia.utils.FileUtil;
 import com.khjxiaogu.aiwuxia.utils.HttpRequestBuilder;
@@ -135,6 +141,7 @@ import com.khjxiaogu.aiwuxia.utils.JsonBuilder;
 import com.khjxiaogu.aiwuxia.utils.JsonBuilder.JsonObjectBuilder;
 import com.khjxiaogu.aiwuxia.utils.ObjectId;
 import com.khjxiaogu.aiwuxia.utils.SiteConfig;
+import com.khjxiaogu.aiwuxia.vision.GptImageGenerator;
 import com.khjxiaogu.aiwuxia.voice.VoiceModelHandler;
 import com.khjxiaogu.webserver.annotations.Adapter;
 import com.khjxiaogu.webserver.annotations.GetBy;
@@ -235,6 +242,15 @@ public class AIChatService implements ServiceClass, CommandHandler {
 
 	/** chatId → 待执行的卸载任务；同一个会话只保留一个计时器，重连时取消。 */
 	private final Map<String, ScheduledFuture<?>> pendingReleases = new ConcurrentHashMap<>();
+
+	/**
+	 * 上行帧回执缓存：按 {@code chatId + seq} 去重，重发命中时只补回执、不重复执行。
+	 * <p>
+	 * 放在服务级而不是会话级，是为了让会话卸载（默认 10 秒）后重连补发仍然安全；
+	 * 有效期见 {@link FrameAckCache#TTL_MS}。
+	 * </p>
+	 */
+	private final FrameAckCache frameAcks = new FrameAckCache();
 	/** 绘画师图片存储，使用DelegatingStorage（本地+TOS）持久化存储 */
 	protected ObjectStorageProvider painterStorage;
 	/** MCP 生成内容统一使用的本地存储（save/mcp_files），图片、语音等都放在这里 */
@@ -256,11 +272,15 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	 * </p>
 	 */
 	private ToolData painterQwenTextToImageTool;
+	/** 绘画页专用的同步 GPT 工具，使用绘画存储，独立于外部 MCP 服务开关。 */
+	private GptImageMcp painterGptImage;
+	/** 与生图工具共用同一次加载的配置，提示词中只保留名称。 */
+	private String gptPainterReferencePrompt = "";
 	/**
 	 * 按用户缓存的 SDXL 图片生成工具集（文生图/图生图/分区/反推）。
 	 * <p>
 	 * 工具与用户的本地模型绑定：用户通过 {@code /painter-local} 页面接入自己的 SD WebUI 后，
-	 * 该用户的绘画会话优先使用用户自己的模型，未接入或离线时回退到服务器共享模型。
+	 * 该用户的本地版绘画会话优先使用用户自己的模型，未接入或离线时回退到服务器共享模型。
 	 * 同一用户的多个会话共用同一份工具定义，因此模型切换对已打开的会话同样立即生效。
 	 * </p>
 	 */
@@ -340,7 +360,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	/** OpenAI 兼容 TTS 接口套件（挂在 /aichat/tts 上，令牌延迟取自 mcpTokenStore） */
 	private final TtsApiEndpoint ttsApi = new TtsApiEndpoint(() -> mcpTokenStore);
 	// 默认每个用户每天的免费token额度
-	private static final int DEFAULT_FREE_DAILY_LIMIT = 500_000;
+	private static final int DEFAULT_FREE_DAILY_LIMIT = 400_000;
 	/** 每日签到一次可获得的补充额度（token） */
 	public static final int DAILY_CHECKIN_REWARD = 50_000;
 	/** 新用户首次获取今日配额时赠送的补充额度（token），赠送不做任何提示 */
@@ -440,6 +460,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		modelTranslations.put("volces",new NameTranslator().add("volces", "火山").add("seed2.0", "豆包Seed2.0")
 				.add("reasoning", "推理型").add("non-reasoning", "对话型")
 				.add("pro", "专业").add("lite", "普通").add("code", "代码").add("mini", "轻量")
+				.add("ds4.1flash", "DeepSeek V4.1 Flash")
+				.add("ds4.1flash-economy", "DeepSeek V4.1 Flash 经济版")
+				.add("ds4pro", "DeepSeek V4 Pro")
 				.add("none-strength", "（最简推理）").add("weak-strength", "（轻度推理）").add("medium-strength", "（中度推理）").add("strong-strength", "（重度推理）")
 				);
 	}
@@ -554,6 +577,22 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		        String createPaidUsageIndex = "CREATE INDEX IF NOT EXISTS idx_paid_usage_user_date"
 		        		+ " ON paid_usage_record(user_id, date)";
 
+		        /**
+		         * 免费体验（freeNow）用量表：应用配置 freeNow 时完全不扣额度，但真实产生了模型成本，
+		         * 因此单独记账，只用于管理页的“总用量/总成本”统计，不参与免费额度或补充配额的扣减。
+		         */
+		        String createFreeNowUsageTable = "CREATE TABLE IF NOT EXISTS free_now_usage_record ("
+		        		+ "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+		        		+ "user_id TEXT NOT NULL,"
+		        		+ "chat_id TEXT,"
+		        		+ "usage_type TEXT NOT NULL DEFAULT '其他',"
+		        		+ "date TEXT NOT NULL,"
+		        		+ "tokens INTEGER NOT NULL DEFAULT 0,"
+		        		+ "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)";
+		        /** 免费体验用量按用户+日期查询的索引 */
+		        String createFreeNowUsageIndex = "CREATE INDEX IF NOT EXISTS idx_free_now_usage_user_date"
+		        		+ " ON free_now_usage_record(user_id, date)";
+
 		        /** 配额增加记录表：记录补充配额的每一次增加及其来源（充值/签到获取/兑换码获取/新用户赠送） */
 		        String createQuotaIncreaseTable = "CREATE TABLE IF NOT EXISTS quota_increase_record ("
 		        		+ "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -589,6 +628,20 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		        /** 按 DeepSeek 支付订单号查询的索引 */
 		        String createPaymentOrderPidIndex = "CREATE INDEX IF NOT EXISTS idx_payment_order_pid"
 		        		+ " ON payment_order(payment_order_id)";
+		        /** GPT 图像生成记录：只保存页面生成的结果与用户参数，不保存接口来源 */
+		        String createGptImageRecordTable = "CREATE TABLE IF NOT EXISTS gpt_image_record ("
+		        		+ "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+		        		+ "user_id TEXT NOT NULL,"
+		        		+ "prompt TEXT,"
+		        		+ "images TEXT,"
+		        		+ "charged INTEGER NOT NULL DEFAULT 0,"
+		        		+ "options TEXT,"
+		        		+ "status TEXT NOT NULL DEFAULT 'pending',"
+		        		+ "error TEXT,"
+		        		+ "created_at INTEGER NOT NULL,"
+		        		+ "updated_at INTEGER)";
+		        String createGptImageRecordIndex = "CREATE INDEX IF NOT EXISTS idx_gpt_image_record_user_time"
+		        		+ " ON gpt_image_record(user_id, created_at DESC)";
 				stmt.execute(createMsg);
 				stmt.execute(createPerm);
 				stmt.execute(createRemark);
@@ -600,12 +653,17 @@ public class AIChatService implements ServiceClass, CommandHandler {
 				stmt.execute(createCheckinTable);
 				stmt.execute(createPaidUsageTable);
 				stmt.execute(createPaidUsageIndex);
+				stmt.execute(createFreeNowUsageTable);
+				stmt.execute(createFreeNowUsageIndex);
 				stmt.execute(createQuotaIncreaseTable);
 				stmt.execute(createQuotaIncreaseIndex);
 				stmt.execute(createPaymentOrderTable);
 				stmt.execute(createPaymentOrderUserIndex);
 				stmt.execute(createPaymentOrderStatusIndex);
 				stmt.execute(createPaymentOrderPidIndex);
+				stmt.execute(createGptImageRecordTable);
+				stmt.execute(createGptImageRecordIndex);
+				ensureGptImageRecordColumns();
 			}
 			migrateChatsSchema();
 			worldSaveCache = new WorldSaveCache(database);
@@ -663,6 +721,17 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		// Qwen 文生图与 SDXL 共用同一套图片存储，生成结果可直接作为后续图生图的参考图
 		painterQwenTextToImageTool = asPainterImageTool(
 				QwenLocalModelMcp.createTextToImageTool(painterStorage));
+		try {
+			GptImageGenerator generator = new GptImageGenerator();
+			if (generator.isConfigured()) {
+				Map<String, String> references = loadPainterReferenceImages();
+				painterGptImage = GptImageMcp.createPainter(generator, painterStorage, references);
+				if (!references.isEmpty())
+					gptPainterReferencePrompt = "\n\n【内置参考图清单】\n" + String.join("\n", references.keySet());
+			}
+		} catch (IllegalArgumentException ex) {
+			logger.warning("GPT 绘画配置无效：" + ex.getMessage());
+		}
 		// SDXL 图片工具按用户创建（见 painterImageGeneratorFor），这里不再创建全局实例：
 		// 图片 id 直接通过 /painter/image 取图，与具体会话无关，URL 构造器在各用户的工具里共用
 		painterSearchCharacterTool = chara == null ? null : SDXLMcp.createSearchCharacter(chara);
@@ -851,7 +920,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	}
 
 	/**
-	 * 读取即梦生成用的内置参考图（{@code config/sdxl/reference-images.json}）。
+	 * 读取 GPT 绘画与即梦视频共用的内置参考图（{@code config/sdxl/reference-images.json}）。
 	 * <p>
 	 * 与群聊侧使用同一份配置：键是参考图名称，值是可直接访问的图片地址。
 	 * 文件缺失或格式错误时返回空表。
@@ -948,14 +1017,21 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		}
 	}
 
+	public boolean isGptPainterConfigured() {
+		return painterGptImage != null;
+	}
+
+	public String getGptPainterReferencePrompt() {
+		return gptPainterReferencePrompt;
+	}
+
 	/**
 	 * 把绘画会话的共享工具注册到指定会话。
 	 * <p>
 	 * 除 SDXL 图片工具外的工具定义由 {@link #initPainterTools()} 在服务启动时创建一次；
 	 * SDXL 图片工具按会话所属用户取用（见 {@link #painterImageGeneratorFor(String)}），
-	 * 这样用户接入自己的本地绘画模型后，其所有绘画会话都会改用用户的模型。
-	 * 调用次数规则沿用原有设置：图片识别单次最多 5 次，SDXL 图片生成工具与 Qwen 文生图
-	 * （{@code qwen_gen_image}）共享 5 次，其余工具使用默认规则。本地 H3 视频（两件直连生成工具）
+	 * 本地版的 SDXL、提示词反推和 Qwen 共享每轮 5 次限制。GPT 版只注册 GPT-Image 生图，
+	 * 每轮最多 5 次。图片识别另计 5 次。本地 H3 视频（两件直连生成工具）
 	 * 是同步工具：本轮内等待生成完成，只把视频 id 返回给模型，不把视频附件写进回复；需要展示视频时
 	 * 由模型调用 {@code send_video}。即梦视频仍是异步长任务，由 {@link PainterSession} 在完成后作为新的
 	 * 助手消息下发。本地 H3 视频**每轮最多生成 1 段**。
@@ -969,12 +1045,15 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		}
 		session.registerTool(painterImageRecognitionTool, 5);
 		session.registerTool(painterSendImageTool);
-		// 图片生成工具：SDXL（文生图/图生图/分区/反推）与 Qwen 文生图共享每轮 5 次额度
-		List<ToolData> imageTools = new ArrayList<>(painterImageGeneratorFor(session.user).getTools());
-		if (painterQwenTextToImageTool != null) {
-			imageTools.add(painterQwenTextToImageTool);
+		if (session instanceof PainterSession && ((PainterSession) session).isGptPainter()) {
+			if (painterGptImage != null)
+				session.registerTools(painterGptImage, 5);
+		} else {
+			List<ToolData> imageTools = new ArrayList<>(painterImageGeneratorFor(session.user).getTools());
+			if (painterQwenTextToImageTool != null)
+				imageTools.add(painterQwenTextToImageTool);
+			session.registerTools(imageTools, 5);
 		}
-		session.registerTools(imageTools, 5);
 		session.registerTool(painterSearchCharacterTool);
 		session.registerTool(painterWebViewTool);
 		session.registerTool(painterMoegirlSearchTool);
@@ -1090,8 +1169,13 @@ public class AIChatService implements ServiceClass, CommandHandler {
 
 						@Override
 						public Collection<ToolData> getTools(String uid) {
-							return new CodexMcp(codexService,
-									"mcp:" + (uid == null ? "anonymous" : uid)).getTools();
+							String codexOwner = "mcp:" + (uid == null ? "anonymous" : uid);
+							// 外部 MCP 没有按用户配置模型的位置：把 mcp.json / -Dcodex_model 的模型
+							// 按归属键下发，保证每个 MCP 用户都用这套配置里的模型
+							codexService.setOwnerModel(codexOwner, codexConfig.model);
+							codexService.setOwnerEffort(codexOwner, codexConfig.effort);
+							codexService.setOwnerAllowedModels(codexOwner, codexConfig.models);
+							return new CodexMcp(codexService, codexOwner).getTools();
 						}
 					});
 					logger.info("Codex MCP 已启用：工作目录 " + codexConfig.cwd.getPath()
@@ -1114,6 +1198,31 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		// 生成类工具是异步的：MCP 端返回 task_id，由 mcp_task_result 查询；结果视频写入
 		// mcpStorage，文本里的“视频id为：...”会被 MCP 服务端统一转换成 /mcp/media 链接。
 		registry.registerAll(new H3VideoMcp(mcpStorage).getTools());
+		// GPT-Image（带自动参考图 agent）：provider、凭据、代理与模型来自
+		// -DgptImageProvider=openrouter|openai|relay、-DopenrouterApiKey / -DopenaiApiKey、
+		// -DopenrouterBaseUrl / -DopenaiBaseUrl、-DopenrouterProxy* / -DopenaiProxy*；
+		// 内置参考图沿用生图配置 config/sdxl/reference-images.json。未配置对应 key 时不注册。
+		try {
+			GptImageGenerator gptImage = new GptImageGenerator();
+			if (gptImage.isConfigured()) {
+				Map<String, String> refs = loadPainterReferenceImages();
+				GptImageMcp gpt = new GptImageMcp(gptImage, mcpStorage, refs, true, true, true);
+				registry.registerAll(gpt.getTools());
+				logger.info("GPT-Image MCP 工具已注册：provider=" + gptImage.getProvider()
+						+ "，模型 " + gptImage.getQualityModel()
+						+ "，接口 " + gptImage.getBaseUrl()
+						+ "，图生图=" + (gptImage.isOpenAiProvider() && !gptImage.isOpenAiEditJson() ? "multipart"
+								: "json")
+						+ (refs.isEmpty() ? "（无内置参考图，退回直接版）" : "，内置参考图 " + refs.size() + " 张"));
+			} else {
+				logger.info("未配置 GPT-Image API Key（provider=" + gptImage.getProvider() + "，需要 -D"
+						+ (gptImage.isOpenAiProvider() ? "openaiApiKey" : "openrouterApiKey")
+						+ "），跳过 GPT-Image MCP 工具");
+			}
+		} catch (Throwable ex) {
+			logger.printStackTrace(ex);
+			logger.warning("GPT-Image MCP 工具初始化失败：" + ex.getMessage());
+		}
 		// 把 AIChatService 中按用户创建的 SDXL 图片工具暴露给 MCP：
 		// 外部调用与绘画会话使用同一套工具，用户接入自己的本地绘画模型时同样优先使用该用户的模型。
 		registry.addSource(new McpToolSource() {
@@ -1171,7 +1280,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		mcpEndpoint = new McpServerEndpoint(registry, mcpTokenStore, "MCP", "0.0.1",
 				this::resolveMcpMediaUrl, mcpStorage, true, openMcpFileRegistry(path), urlbase + "/mcp", toolPrefix);
 		logger.info("MCP 服务端已启用：/aichat/mcp，固定调用费 " + McpServer.CALL_COST + " 额外配额 + 工具内部用量"
-				+ "，已暴露 SDXL 图片工具、本地语音工具与 H3 视频工具"
+				+ "，已暴露 SDXL 图片工具、本地语音工具、H3 视频工具与 GPT-Image 工具"
 				+ (exposeSessionTools ? "，并暴露在线会话工具" : ""));
 	}
 
@@ -1427,6 +1536,11 @@ public class AIChatService implements ServiceClass, CommandHandler {
 								attr.models=gson.fromJson(meta.get("models"), List.class);
 							if(meta.has("defaultModel"))
 								attr.defaultModel=meta.get("defaultModel").getAsString();
+							// 应用默认模型必须在模型白名单里：不在时告警并回退到第一个模型，
+							// 避免前端“默认模型”指向一个选不到的标识
+							if(attr.hasInvalidDefaultModel())
+								getLogger().warning("AI " + name + " 的 defaultModel「" + attr.defaultModel
+									+ "」不在 models 列表中，已回退到「" + attr.getDefaultModelHint() + "」");
 							if(meta.has("url"))
 								attr.url=meta.get("url").getAsString();
 							if(meta.has("freeNow"))
@@ -1451,6 +1565,10 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		// 充值凭据属于运行期配置，reload 命令同时刷新，修改文件后无需重启服务。
 		if (parent != null) {
 			loadPaymentConfig(parent);
+			// 模型折扣与 Agent Plan 套餐开关同样属于运行期配置：
+			// 改 config/model-discounts.json / config/agent-plan.json 后 reload 即生效
+			ModelDiscounts.load(parent);
+			AgentPlanConfig.load(parent);
 		}
 	}
 
@@ -1643,13 +1761,19 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	 * @return 当前存档信息，没有可用存档时返回null
 	 */
 	public JsonObject findCurrentChat(String uid, String app) {
+		return findCurrentChat(uid, app, null);
+	}
+
+	/** 深链接中的存档号只在当前用户、当前应用内优先，比对失败时仍按当前存档规则选择。 */
+	private JsonObject findCurrentChat(String uid, String app, String preferredChatId) {
 		String sql = "SELECT c.chatid,c.brief,c.time,c.app FROM chats c LEFT JOIN chatdata cd ON c.chatid=cd.chatid"
 			+ " WHERE c.uid = ? AND c.app = ? AND c.status = ?"
-			+ " ORDER BY (CASE WHEN cd.selected='1' THEN 0 ELSE 1 END), c.time DESC LIMIT 1";
+			+ " ORDER BY CASE WHEN c.chatid = ? THEN 0 WHEN cd.selected='1' THEN 1 ELSE 2 END, c.time DESC LIMIT 1";
 		try (PreparedStatement ps = database.prepareStatement(sql)) {
 			ps.setString(1, uid);
 			ps.setString(2, app);
 			ps.setString(3, STATUS_NORMAL);
+			ps.setString(4, preferredChatId);
 			try (ResultSet rs = ps.executeQuery()) {
 				if (rs.next()) {
 					String appid = rs.getString(4);
@@ -1807,7 +1931,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	@HttpMethod("GET")
 	@HttpPath("/currentChat")
 	@Adapter
-	public ResultDTO currentChat(@Query("uid") String uid, @Query("appid") String app) {
+	public ResultDTO currentChat(@Query("uid") String uid, @Query("appid") String app, @Query("chatid") String chatId) {
 		if (uid == null || uid.isEmpty())
 			return new ResultDTO(400, "缺少用户ID");
 		if (app == null || app.isEmpty())
@@ -1815,7 +1939,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		ApplicationAttributes attr = apps.get(app);
 		if (attr == null || attr.isHidden())
 			return new ResultDTO(400, "应用不存在");
-		JsonObject current = findCurrentChat(uid, app);
+		JsonObject current = findCurrentChat(uid, app, chatId);
 		return new ResultDTO(200, current == null ? new JsonObject() : current);
 	}
 
@@ -1839,8 +1963,18 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	@HttpMethod("GET")
 	@HttpPath("/createid")
 	@Adapter
-	public ResultDTO createid() {
-		return new ResultDTO(200, getAvailableId());
+	public ResultDTO createid(@Query("appid") String app, @Query("uid") String uid) {
+		// GPT 新会话在握手前检查应用是否已加载，避免给出一个永远无法连接的会话号。
+		if ("gptpainter".equals(app)) {
+			ApplicationAttributes attr = apps.get(app);
+			if (attr == null || !attr.isGptPainter())
+				return new ResultDTO(503, "GPT 绘画应用未加载");
+			if (!isChatAllow(uid, app))
+				return new ResultDTO(403, "无权创建绘画会话");
+		}
+		ResultDTO result = new ResultDTO(200, getAvailableId());
+		result.setHeader(HttpHeaderNames.CACHE_CONTROL, "no-store");
+		return result;
 	}
 
 	/**
@@ -2175,6 +2309,500 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	public ResultDTO usage() throws IOException {
 		return new ResultDTO(200, new File(parent, "usage.html"));
 	}
+
+	/**
+	 * HTTP GET端点：全渠道 Token 消费统计管理页。
+	 * <p>
+	 * 只对管理员开放，名单由 {@link AdminConfig} 从 {@code -DadminUid=...} 与
+	 * {@code save/config/admin.json} 读取。页面本身不访问数据库，数据由
+	 * {@code GET /aichat/admin/usage/summary} 提供。
+	 * </p>
+	 *
+	 * @param uid    外部框架注入的用户 ID
+	 * @param userId 备用用户 ID 参数（部分部署使用该键名）
+	 * @return 管理页文件；非管理员返回 403
+	 * @throws IOException 页面文件读取失败
+	 */
+	@HttpMethod("GET")
+	@HttpPath("/admin/usage")
+	@Adapter
+	public ResultDTO adminUsagePage(@Query("uid") String uid, @Query("userId") String userId) throws IOException {
+		String admin = resolveAdminUid(uid, userId);
+		if (!AdminConfig.isAdmin(parent, admin)) {
+			return new ResultDTO(403,
+				"无权限访问：请使用管理员账号打开本页。管理员名单可在 save/config/admin.json 或启动参数 -DadminUid=... 中配置。");
+		}
+		return new ResultDTO(200, new File(parent, "admin-usage.html"));
+	}
+
+	/**
+	 * HTTP GET端点：全渠道 Token 消费统计聚合接口。
+	 * <p>
+	 * 数据全部来自 {@code messages.db}：{@code daily_usage} 给出免费额度与补充配额总量，
+	 * {@code paid_usage_record} 给出补充配额的用量类型明细，{@code mcp_tool_call_log}
+	 * 按工具名区分 MCP 工具与 TTS 语音两个付费渠道，{@code free_now_usage_record}
+	 * 给出免费体验（freeNow）用量。成本按现有换算
+	 * （{@link #TOKENS_PER_YUAN} 个 token = 1 元，即 2 元/百万 token）折算。
+	 * </p>
+	 * <p>
+	 * {@code freeNow} 用量单独记账、不参与额度扣减，但会并入总用量与总成本，
+	 * 并在返回结果的 {@code freeNow} 段提供明细。
+	 * </p>
+	 *
+	 * @param uid       外部框架注入的用户 ID（仅管理员可用）
+	 * @param userId    备用用户 ID 参数
+	 * @param startDate 起始日期（yyyy-MM-dd，缺省为最近 30 天前）
+	 * @param endDate   结束日期（yyyy-MM-dd，缺省为今天）
+	 * @return 统计结果 JSON；非管理员返回 403
+	 */
+	@HttpMethod("GET")
+	@HttpPath("/admin/usage/summary")
+	@Adapter
+	public ResultDTO adminUsageSummary(@Query("uid") String uid, @Query("userId") String userId,
+			@Query("start") String startDate, @Query("end") String endDate) {
+		String admin = resolveAdminUid(uid, userId);
+		if (!AdminConfig.isAdmin(parent, admin)) {
+			return new ResultDTO(403, adminError("无权限访问：需要管理员账号"));
+		}
+		LocalDate today = LocalDate.now();
+		LocalDate start = parseDateOrDefault(startDate, today.minusDays(29));
+		LocalDate end = parseDateOrDefault(endDate, today);
+		if (start == null || end == null) {
+			return new ResultDTO(400, adminError("日期格式错误，应为 yyyy-MM-dd"));
+		}
+		if (start.isAfter(end)) {
+			return new ResultDTO(400, adminError("起始日期不能晚于结束日期"));
+		}
+		// 防止一次查询跨度过大：超过 366 天时只统计最近 366 天
+		if (end.toEpochDay() - start.toEpochDay() >= 366) {
+			start = end.minusDays(365);
+		}
+		try {
+			return new ResultDTO(200, buildAdminUsageSummary(start, end));
+		} catch (Throwable t) {
+			getLogger().printStackTrace(t);
+			return new ResultDTO(500, adminError("统计查询失败：" + t));
+		}
+	}
+
+	/** 管理接口的错误响应。 */
+	private static JsonObject adminError(String message) {
+		JsonObject json = new JsonObject();
+		json.addProperty("ok", false);
+		json.addProperty("error", message == null ? "未知错误" : message);
+		return json;
+	}
+
+	/** 取管理员 uid，过滤外部框架可能注入的占位值。 */
+	private static String resolveAdminUid(String uid, String userId) {
+		String[] values = { uid, userId };
+		for (String value : values) {
+			if (value == null) {
+				continue;
+			}
+			String trimmed = value.trim();
+			if (!trimmed.isEmpty() && !"undefined".equalsIgnoreCase(trimmed) && !"null".equalsIgnoreCase(trimmed)) {
+				return trimmed;
+			}
+		}
+		return null;
+	}
+
+	/** 成本换算：与 {@code UsageTracker.calculatePrice()} 的 2 元/百万 token 保持一致。 */
+	private static double adminCostOf(long tokens) {
+		return tokens <= 0 ? 0d : tokens / (double) TOKENS_PER_YUAN;
+	}
+
+	/** 渠道聚合桶：[0]=MCP 工具 token，[1]=MCP 调用次数，[2]=TTS token，[3]=TTS 调用次数。 */
+	private static void accumulateAdminChannel(Map<String, long[]> map, String key, boolean tts, long cost,
+			boolean success) {
+		long[] slot = map.get(key);
+		if (slot == null) {
+			slot = new long[4];
+			map.put(key, slot);
+		}
+		if (tts) {
+			slot[2] += cost;
+			if (success) {
+				slot[3]++;
+			}
+		} else {
+			slot[0] += cost;
+			if (success) {
+				slot[1]++;
+			}
+		}
+	}
+
+	/** 单个渠道的统计对象。 */
+	private static JsonObject adminChannelJson(String name, long tokens, long calls) {
+		JsonObject json = new JsonObject();
+		json.addProperty("channel", name);
+		json.addProperty("tokens", tokens);
+		json.addProperty("cost", adminCostOf(tokens));
+		json.addProperty("calls", calls);
+		return json;
+	}
+
+	/** 判断 SQLite 表是否存在（MCP 服务端未启用时没有调用日志表）。 */
+	private boolean tableExists(String table) throws SQLException {
+		String sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?";
+		try (PreparedStatement stmt = database.prepareStatement(sql)) {
+			stmt.setString(1, table);
+			try (ResultSet rs = stmt.executeQuery()) {
+				return rs.next();
+			}
+		}
+	}
+
+	/**
+	 * 汇总指定日期范围内的全渠道消费。
+	 * <p>
+	 * 渠道拆分口径：{@code daily_usage} 的 {@code free_used} 全部算网页对话；
+	 * {@code paid_used} 同时包含网页补充配额与 MCP/TTS 扣费，因此网页渠道的 token
+	 * 用 {@code free + paid - MCP - TTS} 反推（不会为负）。{@code mcp_tool_call_log}
+	 * 里 {@code tool = tts_speech} 的归为 TTS 语音，其余工具归为 MCP 工具。
+	 * </p>
+	 * <p>
+	 * {@code freeNow} 应用的用量单独记在 {@code free_now_usage_record}：不扣额度，
+	 * 但会并入总用量与总成本，同时在返回结果的 {@code freeNow} 段提供明细。
+	 * </p>
+	 *
+	 * @param start 起始日期
+	 * @param end   结束日期（含）
+	 * @return 汇总 JSON
+	 * @throws SQLException 查询失败
+	 */
+	private synchronized JsonObject buildAdminUsageSummary(LocalDate start, LocalDate end) throws SQLException {
+		String startText = start.format(DateTimeFormatter.ISO_LOCAL_DATE);
+		String endText = end.format(DateTimeFormatter.ISO_LOCAL_DATE);
+		ZoneId zone = ZoneId.systemDefault();
+		long fromMs = start.atStartOfDay(zone).toInstant().toEpochMilli();
+		long toMs = end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
+
+		// 每日免费额度 / 补充配额总量
+		Map<String, long[]> dailyByDate = new LinkedHashMap<>();
+		String dailySql = "SELECT date, SUM(free_used) AS free, SUM(paid_used) AS paid FROM daily_usage"
+				+ " WHERE date >= ? AND date <= ? GROUP BY date";
+		try (PreparedStatement stmt = database.prepareStatement(dailySql)) {
+			stmt.setString(1, startText);
+			stmt.setString(2, endText);
+			try (ResultSet rs = stmt.executeQuery()) {
+				while (rs.next()) {
+					dailyByDate.put(rs.getString("date"),
+							new long[] { rs.getLong("free"), rs.getLong("paid") });
+				}
+			}
+		}
+
+		// 每用户的免费额度 / 补充配额总量
+		Map<String, long[]> usageByUser = new LinkedHashMap<>();
+		String userSql = "SELECT user_id AS uid, SUM(free_used) AS free, SUM(paid_used) AS paid"
+				+ " FROM daily_usage WHERE date >= ? AND date <= ? GROUP BY user_id";
+		try (PreparedStatement stmt = database.prepareStatement(userSql)) {
+			stmt.setString(1, startText);
+			stmt.setString(2, endText);
+			try (ResultSet rs = stmt.executeQuery()) {
+				while (rs.next()) {
+					String uid = rs.getString("uid");
+					usageByUser.put(uid == null ? "" : uid,
+							new long[] { rs.getLong("free"), rs.getLong("paid") });
+				}
+			}
+		}
+
+		// 免费体验（freeNow）：不扣额度但计入总用量；单独一张表，和计费数据分开
+		long freeNowEvents = 0L;
+		long freeNowUsers = 0L;
+		Map<String, long[]> freeNowByDate = new LinkedHashMap<>();
+		Set<String> freeNowActiveUsers = new HashSet<>();
+		JsonArray freeNowTypes = new JsonArray();
+		JsonArray freeNowUsersJson = new JsonArray();
+		if (tableExists("free_now_usage_record")) {
+			String totalSql = "SELECT COUNT(*) AS events, COUNT(DISTINCT user_id) AS users"
+					+ " FROM free_now_usage_record WHERE date >= ? AND date <= ?";
+			try (PreparedStatement stmt = database.prepareStatement(totalSql)) {
+				stmt.setString(1, startText);
+				stmt.setString(2, endText);
+				try (ResultSet rs = stmt.executeQuery()) {
+					if (rs.next()) {
+						freeNowEvents = rs.getLong("events");
+						freeNowUsers = rs.getLong("users");
+					}
+				}
+			}
+			String freeNowDailySql = "SELECT date, SUM(tokens) AS tokens FROM free_now_usage_record"
+					+ " WHERE date >= ? AND date <= ? GROUP BY date";
+			try (PreparedStatement stmt = database.prepareStatement(freeNowDailySql)) {
+				stmt.setString(1, startText);
+				stmt.setString(2, endText);
+				try (ResultSet rs = stmt.executeQuery()) {
+					while (rs.next()) {
+						freeNowByDate.put(rs.getString("date"), new long[] { rs.getLong("tokens") });
+					}
+				}
+			}
+			String freeNowTypeSql = "SELECT usage_type, SUM(tokens) AS tokens, COUNT(*) AS cnt"
+					+ " FROM free_now_usage_record WHERE date >= ? AND date <= ?"
+					+ " GROUP BY usage_type ORDER BY SUM(tokens) DESC LIMIT 50";
+			try (PreparedStatement stmt = database.prepareStatement(freeNowTypeSql)) {
+				stmt.setString(1, startText);
+				stmt.setString(2, endText);
+				try (ResultSet rs = stmt.executeQuery()) {
+					while (rs.next()) {
+						String type = rs.getString("usage_type");
+						long tokens = rs.getLong("tokens");
+						JsonObject item = new JsonObject();
+						item.addProperty("type", type == null || type.isEmpty() ? UsageIntf.DEFAULT_USAGE_NAME : type);
+						item.addProperty("tokens", tokens);
+						item.addProperty("count", rs.getLong("cnt"));
+						item.addProperty("cost", adminCostOf(tokens));
+						freeNowTypes.add(item);
+					}
+				}
+			}
+			String freeNowUserSql = "SELECT user_id AS uid, SUM(tokens) AS tokens, COUNT(*) AS cnt"
+					+ " FROM free_now_usage_record WHERE date >= ? AND date <= ?"
+					+ " GROUP BY user_id";
+			List<JsonObject> freeNowUserList = new ArrayList<>();
+			try (PreparedStatement stmt = database.prepareStatement(freeNowUserSql)) {
+				stmt.setString(1, startText);
+				stmt.setString(2, endText);
+				try (ResultSet rs = stmt.executeQuery()) {
+					while (rs.next()) {
+						String uid = rs.getString("uid");
+						uid = uid == null ? "" : uid;
+						freeNowActiveUsers.add(uid);
+						long tokens = rs.getLong("tokens");
+						JsonObject item = new JsonObject();
+						item.addProperty("uid", uid.isEmpty() ? "未记录用户" : uid);
+						item.addProperty("tokens", tokens);
+						item.addProperty("events", rs.getLong("cnt"));
+						item.addProperty("cost", adminCostOf(tokens));
+						freeNowUserList.add(item);
+					}
+				}
+			}
+			freeNowUserList.sort((a, b) -> Long.compare(b.get("tokens").getAsLong(), a.get("tokens").getAsLong()));
+			int freeNowUserLimit = Math.min(50, freeNowUserList.size());
+			for (int i = 0; i < freeNowUserLimit; i++) {
+				freeNowUsersJson.add(freeNowUserList.get(i));
+			}
+		}
+
+		// MCP / TTS 渠道：同一张调用日志按工具名区分；表不存在时按 0 处理
+		Map<String, long[]> channelByDate = new LinkedHashMap<>();
+		Map<String, long[]> channelByUser = new LinkedHashMap<>();
+		long mcpCalls = 0L;
+		long ttsCalls = 0L;
+		if (tableExists("mcp_tool_call_log")) {
+			String logSql = "SELECT uid, tool, cost, ok, created_at FROM mcp_tool_call_log"
+					+ " WHERE created_at >= ? AND created_at < ?";
+			try (PreparedStatement stmt = database.prepareStatement(logSql)) {
+				stmt.setLong(1, fromMs);
+				stmt.setLong(2, toMs);
+				try (ResultSet rs = stmt.executeQuery()) {
+					while (rs.next()) {
+						String uid = rs.getString("uid");
+						boolean tts = TtsApiEndpoint.TOOL_NAME.equals(rs.getString("tool"));
+						boolean success = rs.getInt("ok") != 0;
+						long cost = Math.max(0L, rs.getLong("cost"));
+						long createdAt = rs.getLong("created_at");
+						String day = Instant.ofEpochMilli(createdAt).atZone(zone).toLocalDate()
+								.format(DateTimeFormatter.ISO_LOCAL_DATE);
+						accumulateAdminChannel(channelByDate, day, tts, cost, success);
+						if (uid != null && !uid.trim().isEmpty()) {
+							accumulateAdminChannel(channelByUser, uid.trim(), tts, cost, success);
+						}
+						if (success) {
+							if (tts) {
+								ttsCalls++;
+							} else {
+								mcpCalls++;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// 按天组装：网页 = 免费 + 补充配额 - MCP - TTS；已计费总额取两者较大值；总用量再加 freeNow
+		JsonArray dailyArray = new JsonArray();
+		long totalFree = 0L;
+		long totalPaid = 0L;
+		long totalMcp = 0L;
+		long totalTts = 0L;
+		long totalFreeNow = 0L;
+		for (LocalDate date = start; !date.isAfter(end); date = date.plusDays(1)) {
+			String key = date.format(DateTimeFormatter.ISO_LOCAL_DATE);
+			long[] usage = dailyByDate.get(key);
+			long free = usage == null ? 0L : usage[0];
+			long paid = usage == null ? 0L : usage[1];
+			long[] channel = channelByDate.get(key);
+			long mcp = channel == null ? 0L : channel[0];
+			long tts = channel == null ? 0L : channel[2];
+			long[] freeNowSlot = freeNowByDate.get(key);
+			long freeNow = freeNowSlot == null ? 0L : freeNowSlot[0];
+			long webTokens = Math.max(0L, free + paid - mcp - tts);
+			long chargedTokens = Math.max(free + paid, mcp + tts);
+			long totalTokens = chargedTokens + freeNow;
+			JsonObject item = new JsonObject();
+			item.addProperty("date", key);
+			item.addProperty("web", webTokens);
+			item.addProperty("mcp", mcp);
+			item.addProperty("tts", tts);
+			item.addProperty("freeNow", freeNow);
+			item.addProperty("charged", chargedTokens);
+			item.addProperty("total", totalTokens);
+			item.addProperty("cost", adminCostOf(totalTokens));
+			dailyArray.add(item);
+			totalFree += free;
+			totalPaid += paid;
+			totalMcp += mcp;
+			totalTts += tts;
+			totalFreeNow += freeNow;
+		}
+
+		long webTokens = Math.max(0L, totalFree + totalPaid - totalMcp - totalTts);
+		long chargedTokens = Math.max(totalFree + totalPaid, totalMcp + totalTts);
+		long totalTokens = chargedTokens + totalFreeNow;
+
+		JsonObject totals = new JsonObject();
+		totals.addProperty("tokens", totalTokens);
+		totals.addProperty("cost", adminCostOf(totalTokens));
+		totals.addProperty("chargedTokens", chargedTokens);
+		totals.addProperty("chargedCost", adminCostOf(chargedTokens));
+		totals.addProperty("freeNowTokens", totalFreeNow);
+		totals.addProperty("freeNowCost", adminCostOf(totalFreeNow));
+		totals.addProperty("freeNowEvents", freeNowEvents);
+		totals.addProperty("freeNowUsers", freeNowUsers);
+		totals.addProperty("freeTokens", totalFree);
+		totals.addProperty("paidTokens", totalPaid);
+		totals.addProperty("webTokens", webTokens);
+		totals.addProperty("mcpTokens", totalMcp);
+		totals.addProperty("ttsTokens", totalTts);
+		totals.addProperty("mcpCalls", mcpCalls);
+		totals.addProperty("ttsCalls", ttsCalls);
+		Set<String> activeUsers = new HashSet<>(usageByUser.keySet());
+		activeUsers.addAll(channelByUser.keySet());
+		activeUsers.addAll(freeNowActiveUsers);
+		totals.addProperty("users", activeUsers.size());
+
+		JsonArray channels = new JsonArray();
+		channels.add(adminChannelJson("网页对话", webTokens, 0L));
+		channels.add(adminChannelJson("MCP 工具", totalMcp, mcpCalls));
+		channels.add(adminChannelJson("TTS 语音", totalTts, ttsCalls));
+		channels.add(adminChannelJson("免费体验（freeNow）", totalFreeNow, 0L));
+
+		// 用户排行：row = [网页, MCP, TTS, 合计, MCP 调用数, TTS 调用数]
+		Map<String, long[]> userRows = new LinkedHashMap<>();
+		for (Map.Entry<String, long[]> entry : usageByUser.entrySet()) {
+			String uid = entry.getKey();
+			long free = entry.getValue()[0];
+			long paid = entry.getValue()[1];
+			long[] channel = channelByUser.get(uid);
+			long mcp = channel == null ? 0L : channel[0];
+			long tts = channel == null ? 0L : channel[2];
+			long[] row = new long[6];
+			row[0] = Math.max(0L, free + paid - mcp - tts);
+			row[1] = mcp;
+			row[2] = tts;
+			row[3] = Math.max(free + paid, mcp + tts);
+			row[4] = channel == null ? 0L : channel[1];
+			row[5] = channel == null ? 0L : channel[3];
+			userRows.put(uid, row);
+		}
+		for (Map.Entry<String, long[]> entry : channelByUser.entrySet()) {
+			String uid = entry.getKey();
+			if (userRows.containsKey(uid)) {
+				continue;
+			}
+			long[] channel = entry.getValue();
+			long[] row = new long[6];
+			row[1] = channel[0];
+			row[2] = channel[2];
+			row[3] = channel[0] + channel[2];
+			row[4] = channel[1];
+			row[5] = channel[3];
+			userRows.put(uid, row);
+		}
+		List<Map.Entry<String, long[]>> sortedUsers = new ArrayList<>(userRows.entrySet());
+		sortedUsers.sort((a, b) -> Long.compare(b.getValue()[3], a.getValue()[3]));
+		JsonArray usersArray = new JsonArray();
+		int userLimit = Math.min(50, sortedUsers.size());
+		for (int i = 0; i < userLimit; i++) {
+			Map.Entry<String, long[]> entry = sortedUsers.get(i);
+			String uid = entry.getKey();
+			long[] row = entry.getValue();
+			JsonObject item = new JsonObject();
+			item.addProperty("uid", uid == null || uid.isEmpty() ? "未记录用户" : uid);
+			item.addProperty("webTokens", row[0]);
+			item.addProperty("mcpTokens", row[1]);
+			item.addProperty("ttsTokens", row[2]);
+			item.addProperty("tokens", row[3]);
+			item.addProperty("cost", adminCostOf(row[3]));
+			item.addProperty("mcpCalls", row[4]);
+			item.addProperty("ttsCalls", row[5]);
+			usersArray.add(item);
+		}
+
+		// 用量类型明细：paid_usage_record 是补充配额明细；免费额度没有类型拆分
+		JsonArray types = new JsonArray();
+		String typeSql = "SELECT usage_type, SUM(tokens) AS tokens, COUNT(*) AS cnt FROM paid_usage_record"
+				+ " WHERE date >= ? AND date <= ? GROUP BY usage_type ORDER BY SUM(tokens) DESC LIMIT 50";
+		try (PreparedStatement stmt = database.prepareStatement(typeSql)) {
+			stmt.setString(1, startText);
+			stmt.setString(2, endText);
+			try (ResultSet rs = stmt.executeQuery()) {
+				while (rs.next()) {
+					String type = rs.getString("usage_type");
+					long tokens = rs.getLong("tokens");
+					JsonObject item = new JsonObject();
+					item.addProperty("type", type == null || type.isEmpty() ? UsageIntf.DEFAULT_USAGE_NAME : type);
+					item.addProperty("tokens", tokens);
+					item.addProperty("count", rs.getLong("cnt"));
+					item.addProperty("cost", adminCostOf(tokens));
+					types.add(item);
+				}
+			}
+		}
+
+		// 免费体验（freeNow）专属明细：每日、类型、用户
+		JsonObject freeNow = new JsonObject();
+		freeNow.addProperty("tokens", totalFreeNow);
+		freeNow.addProperty("cost", adminCostOf(totalFreeNow));
+		freeNow.addProperty("userCount", freeNowUsers);
+		freeNow.addProperty("eventCount", freeNowEvents);
+		JsonArray freeNowDaily = new JsonArray();
+		for (LocalDate date = start; !date.isAfter(end); date = date.plusDays(1)) {
+			String key = date.format(DateTimeFormatter.ISO_LOCAL_DATE);
+			long[] slot = freeNowByDate.get(key);
+			long tokens = slot == null ? 0L : slot[0];
+			JsonObject item = new JsonObject();
+			item.addProperty("date", key);
+			item.addProperty("tokens", tokens);
+			item.addProperty("cost", adminCostOf(tokens));
+			freeNowDaily.add(item);
+		}
+		freeNow.add("daily", freeNowDaily);
+		freeNow.add("types", freeNowTypes);
+		freeNow.add("users", freeNowUsersJson);
+
+		JsonObject result = new JsonObject();
+		result.addProperty("ok", true);
+		result.addProperty("start", startText);
+		result.addProperty("end", endText);
+		result.addProperty("days", (int) (end.toEpochDay() - start.toEpochDay() + 1));
+		result.addProperty("tokensPerYuan", TOKENS_PER_YUAN);
+		result.add("totals", totals);
+		result.add("channels", channels);
+		result.add("daily", dailyArray);
+		result.add("users", usersArray);
+		result.add("types", types);
+		result.add("freeNow", freeNow);
+		return result;
+	}
+
 	/**
 	 * HTTP GET端点：返回aiindex.html文件（主页）。
 	 *
@@ -2262,6 +2890,463 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	}
 
 	/**
+	 * HTTP GET端点：返回独立的 GPT 图像生成页面（{@code gptimage.html}）。
+	 *
+	 * @return 包含页面文件的 ResultDTO
+	 * @throws IOException 如果文件读取失败
+	 */
+	@HttpMethod("GET")
+	@HttpPath("/gptimage")
+	@Adapter
+	public ResultDTO gptImagePage() throws IOException {
+		return new ResultDTO(200, new File(parent, "gptimage.html"));
+	}
+
+	/**
+	 * HTTP POST端点：直接用当前网页账户生成 GPT 图像。
+	 * <p>
+	 * 请求体为 JSON：{@code uid}、{@code prompt}、{@code speed}、{@code quality}、
+	 * {@code long_edge}、{@code aspect_ratio}、{@code n}、{@code compression}、
+	 * {@code transparent}，以及可选的 {@code references}（data URL 数组）。
+	 * 成功后按实际用量扣当前账户配额，图片写入绘画对象存储并返回图片 id。
+	 * </p>
+	 *
+	 * @param req 原始请求（读取 JSON body）
+	 * @param res 原始响应
+	 */
+	@HttpMethod("POST")
+	@HttpPath("/gptimage/generate")
+	public void gptImageGenerate(Request req, Response res) {
+		try {
+			String body = req.getBody() == null ? "" : req.getBody().toString(StandardCharsets.UTF_8);
+			JsonObject jo;
+			try {
+				jo = JsonParser.parseString(body).getAsJsonObject();
+			} catch (RuntimeException ex) {
+				writeGptImageJson(res, 400, gptImageError("请求格式错误"));
+				return;
+			}
+			// uid 优先取 URL 查询参数（与记录查询一致），没有再退回 JSON body
+			Map<String, String> query = req.getQuery();
+			String uid = query == null ? null : query.get("uid");
+			if (uid == null || uid.trim().isEmpty()) {
+				uid = query == null ? null : query.get("userId");
+			}
+			if (uid == null || uid.trim().isEmpty()) {
+				uid = JsonConfig.getNonBlankString(jo, "uid", "");
+			}
+			uid = uid == null ? "" : uid.trim();
+			if (uid.isEmpty()) {
+				uid = "undefined";
+			}
+			String prompt = JsonConfig.getNonBlankString(jo, "prompt", "").trim();
+			if (prompt.isEmpty()) {
+				writeGptImageJson(res, 400, gptImageError("请填写画面提示词"));
+				return;
+			}
+			GptImageGenerator generator = new GptImageGenerator();
+			if (!generator.isConfigured()) {
+				writeGptImageJson(res, 503, gptImageError("图像服务未配置"));
+				return;
+			}
+			GptImageGenerator.Options options;
+			try {
+				options = GptImageMcp.parseOptions(jo, generator);
+			} catch (IllegalArgumentException ex) {
+				writeGptImageJson(res, 400, gptImageError(ex.getMessage()));
+				return;
+			}
+			List<GptImageGenerator.InputImage> references;
+			try {
+				references = parseGptImageReferences(jo);
+			} catch (IllegalArgumentException ex) {
+				writeGptImageJson(res, 400, gptImageError(ex.getMessage()));
+				return;
+			}
+			boolean smartReference = JsonConfig.getBool(jo, "smart_reference", true);
+			if (painterStorage == null) {
+				writeGptImageJson(res, 503, gptImageError("图片存储未启用"));
+				return;
+			}
+			// 先落一条 pending 记录：页面中途关闭/失败也能在下次打开时看到
+			long recordId = insertGptImageRecord(uid, prompt, buildGptImageRecordOptions(jo, smartReference));
+			// 额度预检：OpenAI 固定按张计费时按单张配额 × 张数检查；其它情况只要求还有余额
+			int needed = (int) Math.ceil(generator.getRelayTotalQuota(options.model, options.size, options.quality,
+					Math.max(1, options.n), references.size()));
+			String today = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
+			int freeRemaining = Math.max(0, getUserFreeLimit(uid) - getDailyFreeUsed(uid, today));
+			int paidBalance = getPaidBalance(uid);
+			if (needed > 0 ? freeRemaining + paidBalance < needed : freeRemaining + paidBalance <= 0) {
+				finishGptImageRecord(recordId, "failed", null, 0, "配额不足，无法生成");
+				writeGptImageJson(res, 402, gptImageError("配额不足，无法生成"));
+				return;
+			}
+			List<UsageIntf<?>> usages = new ArrayList<>();
+			if (smartReference) {
+				Map<String, String> builtIns = loadPainterReferenceImages();
+				if (!builtIns.isEmpty()) {
+					try {
+						GptImageMcp agent = new GptImageMcp(generator, painterStorage, builtIns, true, false, false);
+						GptImageMcp.AgentResult resolved = agent.resolveAgentReferences(prompt, references,
+								usages::add);
+						prompt = resolved.prompt;
+						references = resolved.inputs;
+					} catch (Throwable ex) {
+						int failedCharge = chargeGptImageUsage(uid, usages);
+						finishGptImageRecord(recordId, "failed", null, failedCharge, "参考图处理失败");
+						getLogger().printStackTrace(ex);
+						writeGptImageJson(res, 500, gptImageError("参考图处理失败，请稍后重试。"));
+						return;
+					}
+				}
+			}
+			GptImageGenerator.Result result;
+			try {
+				if (references.isEmpty()) {
+					result = generator.generate(prompt, options, usages::add);
+				} else {
+					result = generator.edit(references, null, prompt, options, usages::add);
+				}
+			} catch (GptImageGenerator.GptImageApiException ex) {
+				// 具体接口信息只记服务端日志，页面只给用户看通用失败提示
+				int failedCharge = chargeGptImageUsage(uid, usages);
+				finishGptImageRecord(recordId, "failed", null, failedCharge, "图片生成失败");
+				getLogger().warning("GPT 图像生成失败：" + ex.getMessage());
+				writeGptImageJson(res, 502, gptImageError("图片生成失败，请稍后重试。"));
+				return;
+			} catch (Throwable ex) {
+				int failedCharge = chargeGptImageUsage(uid, usages);
+				finishGptImageRecord(recordId, "failed", null, failedCharge, "生成失败");
+				getLogger().printStackTrace(ex);
+				writeGptImageJson(res, 500, gptImageError("生成失败，请稍后重试。"));
+				return;
+			}
+			List<String> imageIds = new ArrayList<>();
+			try {
+				for (GptImageGenerator.ImageResult image : result.images) {
+					String id = painterStorage.uploadIfNotExists(image.data, options.extension(), usages::add);
+					imageIds.add(id);
+				}
+			} catch (Throwable ex) {
+				int failedCharge = chargeGptImageUsage(uid, usages);
+				finishGptImageRecord(recordId, "failed", imageIds, failedCharge, "图片保存失败");
+				getLogger().printStackTrace(ex);
+				writeGptImageJson(res, 500, gptImageError("图片保存失败，请稍后重试。"));
+				return;
+			}
+			int charged = chargeGptImageUsage(uid, usages);
+			finishGptImageRecord(recordId, "success", imageIds, charged, null);
+			JsonObject reply = new JsonObject();
+			reply.addProperty("code", 0);
+			reply.addProperty("charged", charged);
+			JsonArray images = new JsonArray();
+			for (String id : imageIds) {
+				images.add(id);
+			}
+			reply.add("images", images);
+			writeGptImageJson(res, 200, reply);
+		} catch (Throwable ex) {
+			getLogger().printStackTrace(ex);
+			writeGptImageJson(res, 500, gptImageError("生成失败，请稍后重试。"));
+		}
+	}
+
+	/**
+	 * HTTP GET端点：读取当前账户最近的 GPT 图像生成记录。
+	 * <p>
+	 * 返回 {@code {code:0, records:[...]}}；记录只包含提示词、图片 id、扣除配额、
+	 * 用户参数与时间，不包含接口来源或模型信息。
+	 * </p>
+	 *
+	 * @param req 原始请求（读取 uid 查询参数）
+	 * @param res 原始响应
+	 */
+	@HttpMethod("GET")
+	@HttpPath("/gptimage/history")
+	public void gptImageHistory(Request req, Response res) {
+		try {
+			Map<String, String> query = req.getQuery();
+			String uid = query == null ? null : query.get("uid");
+			if (uid == null || uid.trim().isEmpty()) {
+				uid = "undefined";
+			}
+			JsonObject reply = new JsonObject();
+			reply.addProperty("code", 0);
+			reply.add("records", listGptImageRecords(uid.trim(), 40));
+			writeGptImageJson(res, 200, reply);
+		} catch (Throwable ex) {
+			getLogger().printStackTrace(ex);
+			writeGptImageJson(res, 500, gptImageError("记录读取失败，请稍后重试。"));
+		}
+	}
+
+	/** 解析页面提交的 data URL 参考图。 */
+	private static List<GptImageGenerator.InputImage> parseGptImageReferences(JsonObject jo) {
+		List<GptImageGenerator.InputImage> references = new ArrayList<>();
+		if (!jo.has("references") || jo.get("references").isJsonNull()) {
+			return references;
+		}
+		JsonElement element = jo.get("references");
+		if (!element.isJsonArray()) {
+			throw new IllegalArgumentException("参考图格式错误");
+		}
+		JsonArray array = element.getAsJsonArray();
+		if (array.size() > GptImageGenerator.MAX_REFERENCE_IMAGES) {
+			throw new IllegalArgumentException("参考图最多 " + GptImageGenerator.MAX_REFERENCE_IMAGES + " 张");
+		}
+		for (int i = 0; i < array.size(); i++) {
+			JsonElement item = array.get(i);
+			if (item == null || !item.isJsonPrimitive()) {
+				throw new IllegalArgumentException("第 " + (i + 1) + " 张参考图格式错误");
+			}
+			String value = item.getAsString().trim();
+			if (!value.startsWith("data:")) {
+				throw new IllegalArgumentException("第 " + (i + 1) + " 张参考图不是 data URL");
+			}
+			int comma = value.indexOf(',');
+			if (comma < 0) {
+				throw new IllegalArgumentException("第 " + (i + 1) + " 张参考图格式错误");
+			}
+			String meta = value.substring(5, comma);
+			int semicolon = meta.indexOf(';');
+			String mime = semicolon >= 0 ? meta.substring(0, semicolon) : "image/png";
+			if (!mime.toLowerCase().startsWith("image/")) {
+				throw new IllegalArgumentException("第 " + (i + 1) + " 张参考图不是图片");
+			}
+			byte[] data;
+			try {
+				data = java.util.Base64.getDecoder().decode(value.substring(comma + 1));
+			} catch (IllegalArgumentException ex) {
+				throw new IllegalArgumentException("第 " + (i + 1) + " 张参考图解码失败");
+			}
+			if (data.length == 0) {
+				throw new IllegalArgumentException("第 " + (i + 1) + " 张参考图为空");
+			}
+			if (data.length > GptImageGenerator.MAX_REFERENCE_IMAGE_BYTES) {
+				throw new IllegalArgumentException("第 " + (i + 1) + " 张参考图超过 "
+						+ (GptImageGenerator.MAX_REFERENCE_IMAGE_BYTES / (1024 * 1024)) + "MB 上限");
+			}
+			references.add(new GptImageGenerator.InputImage(data,
+					"reference-" + (i + 1) + gptImageExtension(mime), mime));
+		}
+		return references;
+	}
+
+	/** 参考图 MIME 对应的扩展名。 */
+	private static String gptImageExtension(String mime) {
+		String lower = mime == null ? "" : mime.toLowerCase();
+		if (lower.contains("jpeg") || lower.contains("jpg")) {
+			return ".jpg";
+		}
+		if (lower.contains("webp")) {
+			return ".webp";
+		}
+		if (lower.contains("gif")) {
+			return ".gif";
+		}
+		return ".png";
+	}
+
+	/** 页面接口的错误 JSON。 */
+	private static JsonObject gptImageError(String message) {
+		JsonObject error = new JsonObject();
+		error.addProperty("code", -1);
+		error.addProperty("message", message == null ? "请求失败" : message);
+		return error;
+	}
+
+	/** 页面接口写 JSON 响应。 */
+	private static void writeGptImageJson(Response res, int status, JsonObject body) {
+		res.setHeader("Content-Type", "application/json; charset=utf-8");
+		res.setHeader("Cache-Control", "no-store");
+		res.write(status, body.toString());
+	}
+
+	/** 结算页面生成产生的账户配额；返回实际扣除值。 */
+	private int chargeGptImageUsage(String uid, List<UsageIntf<?>> usages) {
+		int charged = 0;
+		if (usages != null) {
+			for (UsageIntf<?> usage : usages) {
+				if (usage == null) {
+					continue;
+				}
+				double tokens = usage.getEquivantTokens();
+				if (tokens > 0d && !Double.isNaN(tokens) && !Double.isInfinite(tokens)) {
+					charged += (int) Math.ceil(tokens);
+				}
+			}
+		}
+		if (charged > 0 && uid != null && !uid.isEmpty()) {
+			consumeTokens(uid, charged, null, "GPT 图像生成");
+		}
+		return charged;
+	}
+
+	/** 页面生成记录里保存的用户参数；不写接口来源、模型名等内部信息。 */
+	private static JsonObject buildGptImageRecordOptions(JsonObject jo, boolean smartReference) {
+		JsonObject options = new JsonObject();
+		options.addProperty("speed", JsonConfig.getNonBlankString(jo, "speed", "fast"));
+		options.addProperty("quality", JsonConfig.getNonBlankString(jo, "quality", "high"));
+		options.addProperty("aspect_ratio", JsonConfig.getNonBlankString(jo, "aspect_ratio", "1:1"));
+		options.addProperty("long_edge", JsonConfig.getInt(jo, "long_edge", 1280));
+		options.addProperty("n", JsonConfig.getInt(jo, "n", 1));
+		options.addProperty("compression", JsonConfig.getNonBlankString(jo, "compression", "none"));
+		options.addProperty("transparent", JsonConfig.getBool(jo, "transparent", false));
+		options.addProperty("smart_reference", smartReference);
+		return options;
+	}
+
+	/** 页面生成开始时插入 pending 记录，返回记录 id；失败返回 -1。 */
+	private long insertGptImageRecord(String uid, String prompt, JsonObject options) {
+		String sql = "INSERT INTO gpt_image_record (user_id, prompt, images, charged, options, status, created_at)"
+				+ " VALUES (?, ?, ?, ?, ?, ?, ?)";
+		try (PreparedStatement ps = database.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+			ps.setString(1, uid);
+			ps.setString(2, prompt);
+			ps.setString(3, "[]");
+			ps.setInt(4, 0);
+			ps.setString(5, options == null ? "{}" : options.toString());
+			ps.setString(6, "pending");
+			ps.setLong(7, System.currentTimeMillis());
+			ps.executeUpdate();
+			try (ResultSet keys = ps.getGeneratedKeys()) {
+				if (keys.next()) {
+					return keys.getLong(1);
+				}
+			}
+		} catch (SQLException ex) {
+			getLogger().printStackTrace(ex);
+		}
+		return -1L;
+	}
+
+	/** 完成或失败时更新页面生成记录。 */
+	private void finishGptImageRecord(long recordId, String status, List<String> imageIds, int charged,
+			String error) {
+		if (recordId <= 0L) {
+			return;
+		}
+		JsonArray images = new JsonArray();
+		if (imageIds != null) {
+			for (String id : imageIds) {
+				images.add(id);
+			}
+		}
+		String sql = "UPDATE gpt_image_record SET images = ?, charged = ?, status = ?, error = ?, updated_at = ?"
+				+ " WHERE id = ?";
+		try (PreparedStatement ps = database.prepareStatement(sql)) {
+			ps.setString(1, images.toString());
+			ps.setInt(2, charged);
+			ps.setString(3, status);
+			ps.setString(4, error);
+			ps.setLong(5, System.currentTimeMillis());
+			ps.setLong(6, recordId);
+			ps.executeUpdate();
+		} catch (SQLException ex) {
+			getLogger().printStackTrace(ex);
+		}
+	}
+
+	/** 旧库补列：status/error/updated_at。 */
+	private void ensureGptImageRecordColumns() {
+		try {
+			if (!hasTableColumn("gpt_image_record", "status")) {
+				executeSql("ALTER TABLE gpt_image_record ADD COLUMN status TEXT NOT NULL DEFAULT 'success'");
+			}
+			if (!hasTableColumn("gpt_image_record", "error")) {
+				executeSql("ALTER TABLE gpt_image_record ADD COLUMN error TEXT");
+			}
+			if (!hasTableColumn("gpt_image_record", "updated_at")) {
+				executeSql("ALTER TABLE gpt_image_record ADD COLUMN updated_at INTEGER");
+			}
+		} catch (SQLException ex) {
+			getLogger().printStackTrace(ex);
+		}
+	}
+
+	/** 判断表是否已有指定列。 */
+	private boolean hasTableColumn(String table, String column) throws SQLException {
+		try (Statement st = database.createStatement();
+				ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+			while (rs.next()) {
+				if (column.equalsIgnoreCase(rs.getString("name"))) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/** 执行一条 DDL。 */
+	private void executeSql(String sql) throws SQLException {
+		try (Statement st = database.createStatement()) {
+			st.execute(sql);
+		}
+	}
+
+	/** 读取某个账户最近的页面生成记录，按时间倒序。 */
+	private JsonArray listGptImageRecords(String uid, int limit) throws SQLException {
+		JsonArray records = new JsonArray();
+		String sql = "SELECT id, prompt, images, charged, options, status, error, created_at"
+				+ " FROM gpt_image_record WHERE user_id = ? ORDER BY created_at DESC LIMIT ?";
+		try (PreparedStatement ps = database.prepareStatement(sql)) {
+			ps.setString(1, uid);
+			ps.setInt(2, Math.max(1, limit));
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					JsonObject item = new JsonObject();
+					item.addProperty("id", rs.getLong("id"));
+					item.addProperty("prompt", rs.getString("prompt"));
+					item.addProperty("charged", rs.getInt("charged"));
+					long createdAt = rs.getLong("created_at");
+					item.addProperty("createdAt", createdAt);
+					String status = rs.getString("status");
+					if (status == null || status.trim().isEmpty()) {
+						status = "success";
+					}
+					String error = rs.getString("error");
+					if ("pending".equals(status)
+							&& System.currentTimeMillis() - createdAt > 30L * 60L * 1000L) {
+						// 服务端中途退出等情况下 pending 会一直留着；超过 30 分钟视为中断
+						status = "failed";
+						if (error == null || error.trim().isEmpty()) {
+							error = "生成中断";
+						}
+					}
+					item.addProperty("status", status);
+					item.addProperty("error", error == null ? "" : error);
+					JsonElement images = parseJsonOrNull(rs.getString("images"));
+					if (images != null && images.isJsonArray()) {
+						item.add("images", images);
+					} else {
+						item.add("images", new JsonArray());
+					}
+					JsonElement options = parseJsonOrNull(rs.getString("options"));
+					if (options != null && options.isJsonObject()) {
+						item.add("options", options);
+					} else {
+						item.add("options", new JsonObject());
+					}
+					records.add(item);
+				}
+			}
+		}
+		return records;
+	}
+
+	/** 解析数据库里的 JSON 文本；损坏时返回 null。 */
+	private static JsonElement parseJsonOrNull(String text) {
+		if (text == null || text.trim().isEmpty()) {
+			return null;
+		}
+		try {
+			return JsonParser.parseString(text);
+		} catch (RuntimeException ex) {
+			return null;
+		}
+	}
+
+	/**
 	 * HTTP GET端点：返回painter.html文件（AI绘画页面）。
 	 *
 	 * @return 包含文件内容的ResultDTO
@@ -2271,7 +3356,27 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	@HttpPath("/painter")
 	@Adapter
 	public ResultDTO painter() throws IOException {
-		return new ResultDTO(200, new File(parent, "painter.html"));
+		return painterPage("painterirc");
+	}
+
+	/** GPT 绘画与本地绘画共用模板，服务端按入口绑定应用，避免网关改写路径后选错存档。 */
+	@HttpMethod("GET")
+	@HttpPath("/painter-gpt")
+	@Adapter
+	public ResultDTO gptPainter() throws IOException {
+		return painterPage("gptpainter");
+	}
+
+	private ResultDTO painterPage(String appId) throws IOException {
+		String html = FileUtil.readString(new File(parent, "painter.html"));
+		String marker = "/* painter-entry */";
+		if (!html.contains(marker))
+			return new ResultDTO(500, "绘画页面版本过旧，请同步更新 save/painter.html。");
+		String rendered = html.replace(marker, "window.AIWUXIA_PAINTER_APP = '" + appId + "';");
+		ResultDTO page = new ResultDTO(200, rendered.getBytes(StandardCharsets.UTF_8));
+		page.setHeader(HttpHeaderNames.CONTENT_TYPE, "text/html; charset=utf-8");
+		page.setHeader(HttpHeaderNames.CACHE_CONTROL, "no-store");
+		return page;
 	}
 
 	/**
@@ -2280,7 +3385,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	 * 该页面不再提供对话，只负责把用户本机的 Stable Diffusion WebUI 接入服务器：
 	 * 在页面里配置本地地址并接入后，页面用浏览器 WebSocket 连接
 	 * {@link #painterLocalModelDeploy(Request, Response)}，把服务器下发的生图请求转发到本机服务。
-	 * 该用户的所有绘画会话都会优先使用这台机器上的模型，离线时回退到服务器共享模型。
+	 * 该用户的本地版绘画会话会优先使用这台机器上的模型，离线时回退到服务器共享模型。
 	 * </p>
 	 *
 	 * @return 包含 painter-local.html 的 ResultDTO
@@ -2298,7 +3403,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	 * <p>
 	 * 页面用浏览器 WebSocket 连接本端点，查询参数必须带 {@code uid}（用户标识）与
 	 * {@code model_type=sdxl}。{@link LocalModelHandshaker} 会把这连接登记为该用户专属的
-	 * SDXL 连接：该用户的所有绘画会话在生图时优先使用它，连接断开或本地服务离线时自动回退到
+	 * SDXL 连接：该用户的本地版绘画会话在生图时优先使用它，连接断开或本地服务离线时自动回退到
 	 * 服务器共享的本地模型。
 	 * </p>
 	 * <p>
@@ -2931,6 +4036,42 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	}
 
 	/**
+	 * 判断指定存档是否还没有标题。
+	 * <p>
+	 * 绘画页用它决定是否要在下一轮顺带生成存档名：{@code brief} 为空（从未写过名字），
+	 * 或仍是应用默认名且用户没手动改过（{@code name_fixed=0}）时，都算“没有标题”。
+	 * 用户手动重命名过的存档（{@code name_fixed=1}）不会被视为缺标题，
+	 * 自动生成的标题也永远不会覆盖它（见 {@link #updateBrief(String, String)}）。
+	 * </p>
+	 *
+	 * @param chatid      对话ID
+	 * @param defaultName 应用默认名，可为空
+	 * @return 缺标题时返回 true
+	 */
+	public boolean chatTitleMissing(String chatid, String defaultName) {
+		if (chatid == null || chatid.isEmpty())
+			return false;
+		try (PreparedStatement ps = database.prepareStatement(
+				"SELECT brief, COALESCE(name_fixed,0) FROM chats WHERE chatid=?")) {
+			ps.setString(1, chatid);
+			try (ResultSet rs = ps.executeQuery()) {
+				if (!rs.next())
+					return false;
+				String brief = rs.getString(1);
+				boolean fixed = rs.getInt(2) == 1;
+				if (brief == null || brief.trim().isEmpty())
+					return true;
+				// 仍是应用默认名：说明从未生成过标题、用户也没改过，按“没有标题”处理
+				return !fixed && defaultName != null && !defaultName.trim().isEmpty()
+						&& brief.trim().equals(defaultName.trim());
+			}
+		} catch (SQLException e) {
+			getLogger().printStackTrace(e);
+			return false;
+		}
+	}
+
+	/**
 	 * 更新指定对话的简述（brief字段），由AI在生成结束时自动设置。
 	 * <p>
 	 * 已被用户手动重命名（name_fixed=1）的对话不会被自动名称覆盖，保证
@@ -2951,6 +4092,32 @@ public class AIChatService implements ServiceClass, CommandHandler {
 		} catch (SQLException e) {
 			getLogger().printStackTrace(e);
 		}
+	}
+
+	/**
+	 * 构造导出文件名。
+	 * <p>
+	 * 对话标题（{@link AISession#getBrief()}）可能为 null，也可能包含文件名或响应头里的非法字符
+	 * （引号、路径分隔符、控制字符、Windows 保留字符），这里统一做兜底与清洗：
+	 * 危险字符替换成下划线，去掉结尾的点，按 {@link #MAX_CHAT_NAME_LENGTH} 截断；
+	 * 清洗后为空时用“未命名对话”，保证 {@code Content-Disposition} 始终合法。
+	 * </p>
+	 *
+	 * @param prefix 文件名前缀（如“故事导出-”）
+	 * @param title  对话标题，可为 null
+	 * @return 安全的文件名，永不为空
+	 */
+	private static String exportFileName(String prefix, String title) {
+		String value = title == null ? "" : title.trim();
+		// 控制字符、引号、反斜杠、路径分隔符与 Windows 保留字符统一换成下划线
+		value = value.replaceAll("[\\x00-\\x1f\\x7f\"\\\\/:*?<>|]", "_").trim();
+		while (value.endsWith("."))
+			value = value.substring(0, value.length() - 1).trim();
+		if (value.length() > MAX_CHAT_NAME_LENGTH)
+			value = value.substring(0, MAX_CHAT_NAME_LENGTH).trim();
+		if (value.isEmpty())
+			value = "未命名对话";
+		return prefix + value + ".txt";
 	}
 
 	/**
@@ -3128,7 +4295,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 				}
 				ResultDTO res = new ResultDTO(200, baos.toByteArray());
 				res.addHeader(HttpHeaderNames.CONTENT_DISPOSITION,
-					"attachment; filename=\"" + new String(("故事导出-" + state.getBrief() + ".txt")
+					"attachment; filename=\"" + new String(exportFileName("故事导出-", state.getBrief())
 						.getBytes(StandardCharsets.UTF_8), StandardCharsets.ISO_8859_1) + "\"");
 				res.addHeader(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=utf-8");
 				res.addHeader(HttpHeaderNames.CACHE_CONTROL, "private, no-store, no-cache, must-revalidate");
@@ -3174,7 +4341,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 				}
 				ResultDTO res = new ResultDTO(200, baos.toByteArray());
 				res.addHeader(HttpHeaderNames.CONTENT_DISPOSITION,
-					"attachment; filename=\"" + new String(("记忆导出-" + state.getBrief() + ".txt")
+					"attachment; filename=\"" + new String(exportFileName("记忆导出-", state.getBrief())
 						.getBytes(StandardCharsets.UTF_8), StandardCharsets.ISO_8859_1) + "\"");
 				res.addHeader(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=utf-8");
 				res.addHeader(HttpHeaderNames.CACHE_CONTROL, "private, no-store, no-cache, must-revalidate");
@@ -3286,7 +4453,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 	}
 	public AISession loadSession(String uid, String rcid,ApplicationAttributes attribute, File data) throws IOException{
 		AISession session;
-		if("painter".equals(attribute.ui))
+		if("painter".equals(attribute.ui) || attribute.isGptPainter())
 			session = new PainterSession(this, uid, rcid, attribute.app, attribute, data,
 					AIApplication.saveDataFromJson(data));
 		else
@@ -3391,7 +4558,15 @@ public class AIChatService implements ServiceClass, CommandHandler {
 						res.write(401, "Unauthorized");
 						return;
 					}
-					app = rs.getString(2);
+					String savedApp = rs.getString(2);
+					// 旧链接带错存档时，不能在 GPT 页面静默使用本地模型，反之亦然。
+					ApplicationAttributes requested = apps.get(app);
+					ApplicationAttributes saved = apps.get(savedApp);
+					if (requested != null && saved != null && requested.isGptPainter() != saved.isGptPainter()) {
+						res.write(400, "绘画版本与存档不匹配");
+						return;
+					}
+					app = savedApp;
 				} else {
 					if (isChatAllow(uid, app)) {
 						isCreate = true;
@@ -3856,7 +5031,7 @@ public class AIChatService implements ServiceClass, CommandHandler {
 				}
 				ResultDTO res = new ResultDTO(200, baos.toByteArray());
 				res.addHeader(HttpHeaderNames.CONTENT_DISPOSITION,
-						"attachment; filename=\"" + new String(("故事导出-" + state.getBrief() + ".txt")
+						"attachment; filename=\"" + new String(exportFileName("故事导出-", state.getBrief())
 								.getBytes(StandardCharsets.UTF_8), StandardCharsets.ISO_8859_1) + "\"");
 				res.addHeader(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=utf-8");
 				res.addHeader(HttpHeaderNames.CACHE_CONTROL, "private, no-store, no-cache, must-revalidate");
@@ -4257,6 +5432,15 @@ public class AIChatService implements ServiceClass, CommandHandler {
 			pending.cancel(false);
 			logger.info("AI " + chatId + " 取消卸载（引用恢复）");
 		}
+	}
+
+	/**
+	 * 上行帧回执缓存（应用层重传去重）。
+	 *
+	 * @return 服务级的回执缓存
+	 */
+	public FrameAckCache getFrameAcks() {
+		return frameAcks;
 	}
 
 	/** 计时到点：复核引用，仍然为空才卸载。 */
@@ -4762,6 +5946,37 @@ public class AIChatService implements ServiceClass, CommandHandler {
 			pstmt.setString(3, usageType == null || usageType.trim().isEmpty() ? UsageIntf.DEFAULT_USAGE_NAME : usageType);
 			pstmt.setString(4, date);
 			pstmt.setInt(5, tokens);
+			pstmt.executeUpdate();
+		} catch (SQLException e) {
+			getLogger().printStackTrace(e);
+		}
+	}
+
+	/**
+	 * 记录免费体验（{@code freeNow}）应用产生的用量。
+	 * <p>
+	 * freeNow 不扣任何额度（既不用免费额度也不用补充配额），但模型成本真实发生，
+	 * 因此单独写入 {@code free_now_usage_record}，只供管理页的“总用量/总成本”统计使用；
+	 * 这条记录不参与免费额度、补充配额余额或消费明细的任何计算。
+	 * </p>
+	 *
+	 * @param userId    用户ID
+	 * @param chatId    聊天ID（可为 null）
+	 * @param usageType 使用量类型（可为 null）
+	 * @param tokens    本次用量（等效配额 token，小于等于0时不记录）
+	 */
+	public synchronized void recordFreeNowUsage(String userId, String chatId, String usageType, long tokens) {
+		if (tokens <= 0 || userId == null) {
+			return;
+		}
+		String date = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
+		String sql = "INSERT INTO free_now_usage_record (user_id, chat_id, usage_type, date, tokens) VALUES (?, ?, ?, ?, ?)";
+		try (PreparedStatement pstmt = database.prepareStatement(sql)) {
+			pstmt.setString(1, userId);
+			pstmt.setString(2, chatId);
+			pstmt.setString(3, usageType == null || usageType.trim().isEmpty() ? UsageIntf.DEFAULT_USAGE_NAME : usageType);
+			pstmt.setString(4, date);
+			pstmt.setLong(5, tokens);
 			pstmt.executeUpdate();
 		} catch (SQLException e) {
 			getLogger().printStackTrace(e);

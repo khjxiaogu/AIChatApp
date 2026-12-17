@@ -1300,6 +1300,20 @@ public class AISession implements ISaveData,AutoCloseable{
 	}
 
 	/**
+	 * 本会话是否还没有对话标题（存档名），需要在下一轮顺带生成一个。
+	 * <p>
+	 * 默认没有这个需求；需要“存档没名字就自动起名”的应用由自己的会话实现覆盖，
+	 * 并在构建请求时据此打开 {@code AIRequest.Builder#enableTitle()}，
+	 * 轮末再把 {@code AIOutput#getTitle()} 写回存档名。
+	 * </p>
+	 *
+	 * @return 缺标题时返回 true
+	 */
+	public boolean needsChatTitle() {
+		return false;
+	}
+
+	/**
 	 * 发送场景内容（可能用于传递特定类型的数据到 UI 或其他组件）。
 	 *
 	 * @param type  内容类型

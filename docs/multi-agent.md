@@ -68,7 +68,7 @@
       "userId": "345678",
       "enabled": true,
       "extraTools": ["codex"],
-      "codex": { "cwd": "D:\\projects\\my-project" },
+      "codex": { "cwd": "D:\\projects\\my-project", "model": "gpt-5.5", "effort": "high" },
       "promptFile": "users/345678.txt"
     }
   ],
@@ -110,7 +110,7 @@
 |---|---|
 | `enabled` | 是否启用该会话，默认 `true` |
 | `extraTools` | 在 `defaultTools` 基础上追加的工具；例如 `["codex"]`、`["knowledge"]` |
-| `codex` | 该会话的 Codex 配置，覆盖 `defaultCodex` 同名字段（cwd/project/sandbox 等） |
+| `codex` | 该会话的 Codex 配置，覆盖 `defaultCodex` 同名字段（cwd/project/sandbox/model/effort 等）；`model`/`effort` 只作用于该会话自己的线程 |
 | `adminId` | 公屏审核人（单值或数组）；私聊不写时用该用户 |
 | `contextGroups` | 除自身群外还要接收哪些群的消息；公屏自己的群始终包含，私聊按此配置接收 |
 | `handoverTargets` | 可以把信息交给哪些 agent；`["*"]` 表示任意可接手 agent，空数组表示不能向外移交 |
@@ -120,6 +120,28 @@
 | `name` / `save` | 会话名和存档名；不写自动生成 |
 | `promptFile` | 提示词文件，相对 `promptDir`；不写则用默认文件 |
 | `persona` | 该会话的人格配置：`false` 关闭；对象则在全局 `persona` 基础上按键覆盖（`app`/`name`/`save`/`model`/`extraPrompt`） |
+
+## Codex 视频识别
+
+MultiAgent 启用 `multimodal` 后，图片仍用 `image_recognition`，视频改用 `codex_video_recognition`。只需要视频时，可在 `defaultTools` 或 `extraTools` 加 `"codex-video"`。不需要开放编程工具 `codex`。若明确禁用 Codex，`multimodal` 保留原视频理解工具。
+
+NapCat 和 QQ 官方机器人的视频消息会显示为 `<video id="video-…"/>`。群聊、私聊和人格转达都应原样传递这个 ID。工具接受 `video_id` 和可选的 `prompt`，例如“第 10 秒前后是谁进门，字幕写了什么”。不传关注点时，按时间顺序详细描述整段视频。工具仅在聊天会话内可用，不通过公共 MCP 暴露。
+
+- 每个会话在内存中保留最近 200 条可见视频的下载引用，调用时才下载。重启或平台链接过期后需重发。也可传已有视频的对象存储 ID。工具参数不接受本机路径和任意 URL。单个视频上限 128 MiB，支持 MP4、MOV、WebM 和 MKV 容器，最多同时识别两条。
+- 每次用 `codex exec` 运行独立临时会话，固定 `gpt-6.3-astra`。不受聊天的 `model` 和 `models` 限制，不更改普通会话的模型或授权。Codex 登录账号本身需要可用的 Astra 权限。启动或识别失败时不切换到编程会话或其它模型。
+- 服务端把视频副本放进新建目录并提供提示词。Codex 可自行抽帧、剪辑、转码、分析音轨，只返回最终文本。命令只能写本次工作目录，读取最小运行环境和显式指定的工具目录。禁用命令联网、网页搜索、用户配置、插件、钩子和提权。超时沿用 `codex.turnTimeoutMs`（默认 15 分钟），退出后清理临时目录。
+
+### 运行环境
+
+使用支持 `--strict-config`、`--ignore-user-config` 和命名权限配置的 Codex CLI。沿用 `codex.launcher`、`codex.home` 或 `-Dcodex_launcher`、`-Dcodex_home`，登录状态须可在不加载用户配置时使用。沙盒内请预装 FFmpeg 和 ffprobe 等视频工具。可用 `-Dcodex_video_bin` 指向专门存放视频工具的目录，这会给整个目录只读权限并将其加入 PATH，请勿指向项目、用户主目录或含密钥的目录。
+
+| 平台 | 启动与沙盒 |
+|---|---|
+| Linux | 从 PATH、`/usr/local/bin`、`/usr/bin` 等位置查找 `codex`。运行环境需允许 Codex 启动 Linux 沙盒。 |
+| macOS | 支持 PATH、Homebrew 路径和 `/Applications/Codex.app/Contents/Resources/codex`。使用系统临时目录及 Codex 的 macOS 沙盒。 |
+| Windows | 使用原生 `codex.exe`，需先完成 Codex 的 Windows 沙盒初始化。视频工具不通过 `cmd.exe` 执行批处理。 |
+
+其它 Unix 系统需要通过 `-Dcodex_launcher` 显式指定支持同一权限配置的沙盒启动器。沙盒不可用时应直接报错，避免退回无隔离执行。
 
 ## 人格层（persona）
 
@@ -194,6 +216,7 @@ save/personas/multi-persona-yfy/
 - 人格配置在启动时从 `multi.json` 解析（修改后重启生效）；会话可用 `persona: false` 单独关闭，或用对象覆盖人格 app/名字。
 - 人格创建失败（app 目录不存在等）时只记日志，该会话退回原来的直收直发，不影响机器人。
 - 图片/文件等工具附件仍按原会话的发送通道直接发出，不经过人格改写；`ask_user` 的答复由原 agent 直接接收。
+- 机器人自己发出的群消息会按 `botId`（以及 `selfId` 兜底）过滤，不会回灌成人格或其他 agent 的用户输入。
 - 人格的 `message_agent` 与 agent 的转达都会写进各自的历史；历史压缩沿用 app 的 `summary.txt` 逻辑。
 
 ## 个人 agent 模式

@@ -35,6 +35,7 @@ import java.util.function.Supplier;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.apps.AIApplication;
+import com.khjxiaogu.aiwuxia.mcp.CodexVideoMcp;
 import com.khjxiaogu.aiwuxia.state.ISaveData;
 import com.khjxiaogu.aiwuxia.state.Role;
 import com.khjxiaogu.aiwuxia.state.history.HistoryHolder;
@@ -83,6 +84,11 @@ public class MultiAgentSession extends AIGroupSession {
     private volatile boolean loading;
     /** 人格层存在时每轮给原 agent 的提示；为空表示没有人格层。 */
     private volatile String personaNote = "";
+    private final CodexVideoMcp videoRecognition = new CodexVideoMcp();
+
+    public CodexVideoMcp getVideoRecognition() {
+        return videoRecognition;
+    }
 
     public MultiAgentSession(String user, ISaveData data, File saveData, AIApplication aiapp,
             JsonObject config, boolean publicAgent, String peer, String systemPrompt,

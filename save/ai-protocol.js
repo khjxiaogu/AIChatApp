@@ -19,7 +19,11 @@
  *
  * 统一下行协议（服务端 -> 浏览器，全部带 type）：
  *   status{generating,[conversation_id,price,tokens,isVoiceEnabled,isVoiceSupported,isVoiceUsable,
- *          voiceModel,voiceModels,voiceSpeakers,models,modelTree,model,tasks[],toolCalls[]]}
+ *          voiceModel,voiceModels,voiceSpeakers,models,modelTree,model,defaultModel,defaultModelName,defaultModelDiscount,tasks[],toolCalls[]]}
+ *     model 为会话的显式模型选择（空 = 跟随应用默认模型）；defaultModel 是应用默认模型标识，
+ *     defaultModelName 是它的显示名（供模型选择器显示“默认模型（xxx）”），
+ *     defaultModelDiscount 是它的折扣标签（如“7折”，未配置折扣时为空）；
+ *     models / modelTree 的条目在配置了折扣时另带 discountLabel（同一标签文案）。
  *   model{model} / voice{isVoiceEnabled?|isVoiceSupported?|isVoiceUsable?|voiceModel|voiceModels|voiceSpeakers} / notice{content}
  *     语音模型：voiceModel 为当前默认语音模型（"gptsovits"/"mimo"/"volcano"，空为自动）；
  *     voiceModels 为该角色支持的模型 [{id,name,configured,available,default}]；
@@ -68,19 +72,47 @@
  *     因此历史记录里的任意一条助手消息都能重新生成音频；
  *     regenerate=true 时该条已有音频也重新合成并覆盖，缺省直接播放已有音频。
  *   服务端在合成期间下发 voicePending{id,pending:true|false}，成功后下发 audio{id,audioId}。
+ *
+ * 上行帧可靠投递（停等 + 逐帧回执）：
+ *   服务端在 status 帧里下发 seqAck=true（附带 seqAckTtl，单位毫秒）时启用：
+ *   1. 每个上行帧在**首次真正写出**时分配 seq（"s-…"）并随帧带上；
+ *   2. 同一时刻只有队首在途：收到 {type:"frameAck",seq} 才发下一帧；
+ *   3. SEQ_ACK_TIMEOUT 内没收到回执 → 用**同一个 seq**重发，最多 SEQ_ACK_RETRIES 次；
+ *      服务端缓存过该 seq 时只补回执、不重复执行；
+ *   4. 帧「从未写进 socket」时重发会换新 seq（服务端肯定没收到）；
+ *      已经写出过的帧绝不换 seq，否则可能被执行两次；
+ *   5. 队列上限 FRAME_QUEUE_MAX（5），满了 aiSendFrame 返回 false（不再接受新操作）；
+ *   6. 快速重连阶段（3 次 500ms 重试）不弹连接提示、界面保持可用，帧继续排队；
+ *      转入 5 秒退避后按真正断开处理：队列不自动补发，message 交 Outbox 回填，
+ *      命令型帧提示一次，状态型帧静默丢弃（重连后的 status 帧会纠正）。
+ *   看不到 seqAck 能力位（老服务端）时自动退回旧行为：不做停等、不等回执，
+ *   队列只当快速重连期间的缓冲用。
  */
 (function (global) {
 	'use strict';
 
 	/** 断线重连的快速重试次数（之后按 RECONNECT_DELAY 退避） */
 	var RECONNECT_FAST_TRIES = 3;
+	/** 快速重试的间隔：先以 500ms 密集重试，失败再转入 RECONNECT_DELAY 退避 */
+	var RECONNECT_FAST_DELAY = 500;
 	/** 退避后的重连间隔 */
 	var RECONNECT_DELAY = 5000;
 	/** 触发加载更早历史记录的顶部阈值（px） */
 	var HISTORY_TOP_THRESHOLD = 60;
 	/** 心跳发送间隔与等待 pong 的超时时间 */
-	var HEARTBEAT_INTERVAL = 1000;
-	var HEARTBEAT_TIMEOUT = 1000;
+	var HEARTBEAT_INTERVAL = 2000;
+	var HEARTBEAT_TIMEOUT = 3000;
+	/** 上行帧队列上限（未写出 + 未确认）：满了就不再接受新操作 */
+	var FRAME_QUEUE_MAX = 5;
+	/** 等待服务端 frameAck 的超时与最大重发次数（同一个 seq） */
+	var SEQ_ACK_TIMEOUT = 3000;
+	var SEQ_ACK_RETRIES = 3;
+	/** 同一队首最多跨越几次重连继续补发，避免服务端不回执时无限重连 */
+	var SEQ_ACK_MAX_ROUNDS = 2;
+	/** 服务端没下发 seqAckTtl 时的兜底有效期（比服务端 30 分钟略保守） */
+	var SEQ_ACK_TTL_FALLBACK = 25 * 60 * 1000;
+	/** 丢弃时值得提示用户的“命令型”帧类型 */
+	var RETRY_HINT_FRAME_TYPES = ['generate', 'stop', 'revert', 'regen', 'genVoice', 'prompt', 'toolApproval'];
 	/** 打字机基准速度：每秒揭示的字符数（越小越慢） */
 	var REVEAL_BASE_CPS = 12;
 	/** 积压超过该字符数后开始加速追赶 */
@@ -110,6 +142,18 @@
 		if (global.crypto && typeof global.crypto.randomUUID === 'function')
 			return 'c-' + global.crypto.randomUUID();
 		return 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+	}
+
+	/**
+	 * 生成一个上行帧标识（{@code seq}），用于服务端逐帧回执与去重。
+	 * <p>只在一个帧**首次真正写进 socket** 时才分配；之后的重发沿用同一个值。</p>
+	 *
+	 * @return {String} 唯一标识
+	 */
+	function newFrameSeq() {
+		if (global.crypto && typeof global.crypto.randomUUID === 'function')
+			return 's-' + global.crypto.randomUUID();
+		return 's-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 	}
 
 	/**
@@ -194,7 +238,9 @@
 				imageLoading[AI_IMAGE_SLOTS[i]] = false;
 			}
 			return {
-				aiConnected: false,        // 传输层是否已连接
+				// 界面是否可用：传输层已连接，或处于快速重连缓冲阶段（此时上行帧先排队，
+				// 恢复后按序补发）。模板用它控制按钮/输入框的可用性，不要拿它判断 socket 状态。
+				aiConnected: false,
 				aiConnState: 'closed',     // 'connecting' | 'connected' | 'closed'
 				connTip: null,             // 连接状态提示条文案，null 表示不显示
 				connTipKind: 'closed',     // 'timeout' | 'error' | 'closed'，提示条样式用
@@ -214,8 +260,11 @@
 				// 正在合成朗读音频的消息：{消息id: true}，由 voicePending 帧维护。
 				// 历史记录里的“朗读”按钮据此显示生成中并防止重复点击，audio 帧到达时自动清除。
 				aiVoicePending: {},
-				aiModel: '',               // 当前生效模型标识（status.model / model.model，空为默认模型）
-				aiModelTree: [],           // 可用模型目录树（status.modelTree）
+				aiModel: '',               // 当前会话显式选择的模型标识（status.model，空 = 跟随应用默认模型）
+				aiModelTree: [],           // 可用模型目录树（status.modelTree，节点可带 discountLabel）
+				aiDefaultModel: '',        // 应用默认模型标识（status.defaultModel，空 = 应用没有默认模型）
+				aiDefaultModelName: '',    // 应用默认模型的显示名（status.defaultModelName），供“默认模型（xxx）”展示
+				aiDefaultModelDiscount: '',// 应用默认模型的折扣标签（status.defaultModelDiscount，如“7折”；未配置折扣时为空）
 				// ---- 异步工具任务（视频生成等长任务）：由 task 帧增量维护，status.tasks 恢复全量 ----
 				// [{id,tool,name,elapsedBaseMs,remainingBaseMs,etaMs,progress,stage,receivedAt}]，空数组表示没有运行中的任务
 				aiTasks: [],
@@ -262,6 +311,15 @@
 			this._aiResolvePending = false;
 			this._aiResolveTimer = null;
 			this._aiRefillChip = null;
+			// ---- 上行帧队列（停等 + 快速重连缓冲）----
+			// 每项 {seq, payload, type, written, firstWrittenAt, tries, rounds, timer}
+			this._aiFrameQueue = [];
+			this._aiQueueKey = null;    // 队列所属会话键，切换会话后旧帧绝不补发到新会话
+			this._aiBuffering = false;  // 是否处于快速重连缓冲阶段（界面保持可用）
+			this._aiSeqAckSupportKnown = false; // 服务端是否已告知回执能力（status.seqAck）
+			this._aiSeqAckSupported = false;    // 是否启用停等
+			this._aiSeqAckTtl = SEQ_ACK_TTL_FALLBACK; // 同 seq 重发的有效期
+			this._aiPendingReconnectAbandon = false;  // 重连成功但已进过退避：只清队列不回补
 		},
 		mounted: function () {
 			// popstate：全屏看图等覆盖层用后退键关闭（页面实现 aiOnPopState 时生效）
@@ -446,13 +504,29 @@
 
 			/**
 			 * 发送一个上行帧：{type, ...extra}。
-			 * 所有上行指令都必须带 type，不再使用 operation 字段。
+			 * <p>
+			 * 帧不会立刻写进 socket，而是进入上行队列：
+			 * 服务端声明 {@code seqAck} 时由 {@link #_aiPumpQueue()} 停等推进（队首收到回执才发下一帧）；
+			 * 老服务端（没有能力位）下退化为“能连上就逐帧直接写”，队列只当快速重连缓冲用。
+			 * </p>
+			 * <p>
+			 * 返回 true 只表示“已排队”，不表示已送达；队列满或当前不可操作时返回 false，
+			 * 调用方据此拒绝这次操作（不再接受新操作）。
+			 * </p>
 			 *
 			 * @param {String} type 帧类型
 			 * @param {Object} [extra] 附加字段
-			 * @return {Boolean} 是否发送成功（连接未就绪时为 false）
+			 * @return {Boolean} 是否已接受入队
 			 */
 			aiSendFrame: function (type, extra) {
+				if (!this._aiLinkUsable())
+					return false;
+				if (!this._aiFrameQueue)
+					this._aiFrameQueue = [];
+				if (this._aiFrameQueue.length >= FRAME_QUEUE_MAX) {
+					console.warn('[AI] 上行帧队列已满，拒绝新帧', type);
+					return false;
+				}
 				var frame = { type: type };
 				if (extra) {
 					for (var k in extra) {
@@ -460,7 +534,281 @@
 							frame[k] = extra[k];
 					}
 				}
-				return this.aiSend(frame);
+				if (!this._aiQueueKey)
+					this._aiQueueKey = this._aiQueueKeyNow();
+				this._aiFrameQueue.push({
+					seq: null,            // 首次真正写出时才分配；重发沿用同一个值
+					payload: frame,
+					type: type,
+					written: false,       // 是否曾经写进过 socket（决定能否换 seq）
+					firstWrittenAt: 0,    // 首次写出时刻，用于重发有效期判定
+					tries: 0,             // 本次连接内已写出次数
+					rounds: 0,            // 已跨越的重连轮数
+					timer: null,
+				});
+				this._aiPumpQueue();
+				return true;
+			},
+			/** 队列所属会话键：切换会话后，旧队列绝不补发到新会话 */
+			_aiQueueKeyNow: function () {
+				var path = global.location ? global.location.pathname : '';
+				return path + ':' + (this.chatId || this.conversationId || '');
+			},
+			/** 当前能否投递上行帧：传输层已连接，或处于快速重连缓冲阶段 */
+			_aiLinkUsable: function () {
+				return !!this._aiBuffering || (!!this.aiSocket && this.aiSocket.readyState === 1);
+			},
+			/**
+			 * 推进队列。
+			 * <p>
+			 * 停等模式下一次只有队首在途；老服务端模式下把队列一次写空。
+			 * {@code wasDown} 为 true 表示这次重连已经历过退避（真正断开过），
+			 * 队列不再自动补发，而是按类型收尾（与方案里的“队首判定”一致）。
+			 * </p>
+			 *
+			 * @param {Boolean} [wasDown] 是否经历过退避阶段的重连
+			 */
+			_aiPumpQueue: function (wasDown) {
+				if (wasDown)
+					this._aiPendingReconnectAbandon = true;
+				if (this._aiPendingReconnectAbandon) {
+					this._aiPendingReconnectAbandon = false;
+					this._aiAbandonQueue();
+					return;
+				}
+				var queue = this._aiFrameQueue || [];
+				if (!queue.length)
+					return;
+				if (!this._aiLinkUsable())
+					return;
+				// 会话/页面已经切换：旧队列里的操作不属于新会话，直接收尾
+				if (this._aiQueueKey && this._aiQueueKey !== this._aiQueueKeyNow()) {
+					this._aiAbandonQueue();
+					return;
+				}
+				// 能力位还没到（刚建连，status 帧还没处理）：先等，别在这里发出去
+				if (!this._aiSeqAckSupportKnown)
+					return;
+				if (!this._aiSeqAckSupported) {
+					// 老服务端：不做停等，把队列按序写出（写完即出队，与旧行为一致）。
+					// 写出失败的留在队列里，等下一次重连再补。
+					var writtenCount = 0;
+					for (var i = 0; i < queue.length; i++) {
+						if (!this._aiWriteFrameItem(queue[i]))
+							break;
+						writtenCount++;
+					}
+					var remaining = queue.length - writtenCount;
+					if (writtenCount > 0)
+						queue.splice(0, writtenCount);
+					if (remaining > 0)
+						this._aiSchedulePumpRetry();
+					else
+						this._aiQueueKey = null;
+					return;
+				}
+				var head = queue[0];
+				if (head.timer)
+					return;                    // 队首已在等回执
+				// 写出过、但已超过服务端回执有效期：重发可能被执行两次，不再补发
+				if (head.written
+						&& Date.now() - head.firstWrittenAt > (this._aiSeqAckTtl || SEQ_ACK_TTL_FALLBACK)) {
+					this._aiAbandonQueue();
+					return;
+				}
+				if (!this._aiWriteFrameItem(head))
+					this._aiSchedulePumpRetry();
+			},
+			/** 写出一时失败（socket 尚未就绪等）时，短延时后再推进队列 */
+			_aiSchedulePumpRetry: function () {
+				if (this._aiPumpTimer)
+					return;
+				var self = this;
+				this._aiPumpTimer = setTimeout(function () {
+					self._aiPumpTimer = null;
+					self._aiPumpQueue();
+				}, 250);
+			},
+			/** 取消队列推进的短延时重试 */
+			_aiCancelPumpRetry: function () {
+				if (this._aiPumpTimer) {
+					clearTimeout(this._aiPumpTimer);
+					this._aiPumpTimer = null;
+				}
+			},
+			/**
+			 * 把一个队首/队列项写进 socket。
+			 * <p>
+			 * {@code seq} 只在**首次真正写出**时分配：从未写出的帧换新 seq 是安全的
+			 * （服务端肯定没收到过）；已经写出过的帧必须沿用原 seq，服务端据此去重，
+			 * 否则可能被处理两次。
+			 * </p>
+			 *
+			 * @param {Object} item 队列项
+			 * @return {Boolean} 是否写出成功
+			 */
+			_aiWriteFrameItem: function (item) {
+				if (!item)
+					return false;
+				var ws = this.aiSocket;
+				if (!ws || ws.readyState !== 1)
+					return false;
+				if (this._aiSeqAckSupported) {
+					if (item.seq == null)
+						item.seq = newFrameSeq();
+					item.payload.seq = item.seq;
+				}
+				if (!this.aiSend(item.payload))
+					return false;
+				if (!item.written) {
+					item.written = true;
+					item.firstWrittenAt = Date.now();
+				}
+				item.tries = (item.tries || 0) + 1;
+				if (this._aiSeqAckSupported)
+					this._aiStartSeqTimer(item);
+				// 消息帧只有真正写出后才开始 Outbox 的 ACK 计时：
+				// 否则在队列里排队的时间会被误判成“发送未确认”
+				this._aiArmOutboxTimer(item);
+				return true;
+			},
+			/** 为队首启动等待 frameAck 的计时 */
+			_aiStartSeqTimer: function (item) {
+				if (item.timer)
+					clearTimeout(item.timer);
+				var self = this;
+				item.timer = setTimeout(function () {
+					item.timer = null;
+					self._aiOnSeqTimeout(item);
+				}, SEQ_ACK_TIMEOUT);
+			},
+			/**
+			 * 队首超时未收到回执：先用同一个 seq 重发，
+			 * 重发次数用尽后判定链路失效（跨重连继续补发，但限轮数）。
+			 *
+			 * @param {Object} item 队列项
+			 */
+			_aiOnSeqTimeout: function (item) {
+				if (!item || !this._aiFrameQueue || this._aiFrameQueue[0] !== item)
+					return;
+				if (item.tries <= SEQ_ACK_RETRIES) {
+					this._aiWriteFrameItem(item);
+					return;
+				}
+				if ((item.rounds || 0) >= SEQ_ACK_MAX_ROUNDS) {
+					// 已经跨过两轮重连仍没有回执：不再无限补发，按类型收尾
+					// （_aiAbandonQueue 内部会按帧类型给提示/回填，避免这里重复弹提示）
+					this._aiAbandonQueue();
+					return;
+				}
+				item.rounds = (item.rounds || 0) + 1;
+				item.tries = 0;
+				this._aiOnLinkLost('timeout');
+			},
+			/** 消息帧写出/重发时，重新开始它的 Outbox 确认计时 */
+			_aiArmOutboxTimer: function (item) {
+				if (!item || item.type !== 'message' || !item.payload || !item.payload.msgId)
+					return;
+				var entry = this.aiFindOutbox(item.payload.msgId);
+				if (entry)
+					this.aiOutboxStartTimer(entry);
+			},
+			/**
+			 * 收到上行帧回执：只有队首的 seq 匹配才出队并推进队列。
+			 *
+			 * @param {Object} frame frameAck 帧
+			 */
+			aiHandleFrameAck: function (frame) {
+				if (!frame || !frame.seq)
+					return;
+				var head = this._aiFrameQueue && this._aiFrameQueue[0];
+				if (!head || head.seq !== frame.seq)
+					return;   // 迟到/旧回执，忽略
+				if (head.timer) {
+					clearTimeout(head.timer);
+					head.timer = null;
+				}
+				this._aiFrameQueue.shift();
+				this._aiPumpQueue();
+			},
+			/**
+			 * 放弃整个队列（不再补发）。
+			 * <p>
+			 * 队列项按类型收尾：{@code message} 把内容还给用户（与 Outbox 恢复一致），
+			 * 命令型帧提示一次“未完成”，状态型帧静默丢弃（重连后的 status 会纠正）。
+			 * </p>
+			 */
+			_aiAbandonQueue: function () {
+				this._aiCancelPumpRetry();
+				var queue = this._aiFrameQueue || [];
+				this._aiFrameQueue = [];
+				this._aiQueueKey = null;
+				var hint = false;
+				for (var i = 0; i < queue.length; i++) {
+					var item = queue[i];
+					if (item.timer) {
+						clearTimeout(item.timer);
+						item.timer = null;
+					}
+					if (item.type === 'message')
+						this._aiRestoreAbandonedMessage(item);
+					else if (RETRY_HINT_FRAME_TYPES.indexOf(item.type) >= 0)
+						hint = true;
+				}
+				if (hint)
+					this.aiToast('连接中断，上次操作未完成', { kind: 'warn' });
+			},
+			/** 放弃一条消息帧：移出 Outbox 并把正文还给用户 */
+			_aiRestoreAbandonedMessage: function (item) {
+				var msgId = item && item.payload ? item.payload.msgId : null;
+				if (!msgId)
+					return;
+				var entry = this.aiFindOutbox(msgId);
+				if (!entry)
+					return;
+				this.aiOutboxRemove(msgId);
+				this.aiOutboxPersist();
+				this.aiRestoreOrOffer(entry);
+			},
+			/** 清空队列（主动断开/切换会话/页面销毁；消息正文由 Outbox 单独保留） */
+			_aiClearFrameQueue: function () {
+				this._aiCancelPumpRetry();
+				var queue = this._aiFrameQueue || [];
+				for (var i = 0; i < queue.length; i++) {
+					if (queue[i].timer) {
+						clearTimeout(queue[i].timer);
+						queue[i].timer = null;
+					}
+				}
+				this._aiFrameQueue = [];
+				this._aiQueueKey = null;
+			},
+			/**
+			 * 暂停队列里所有等待回执的计时（链路断开时调用）。
+			 * <p>
+			 * 队首保持“已写出”状态，重连后由 {@link #_aiPumpQueue()} 用同一个 seq 立即补发，
+			 * 不必等旧定时器到点，避免重连后白等最多一个超时周期。
+			 * </p>
+			 */
+			_aiPauseQueueTimers: function () {
+				this._aiCancelPumpRetry();
+				var queue = this._aiFrameQueue || [];
+				for (var i = 0; i < queue.length; i++) {
+					if (queue[i].timer) {
+						clearTimeout(queue[i].timer);
+						queue[i].timer = null;
+					}
+				}
+			},
+			/** 暂停所有未确认发送的 ACK 计时（缓冲阶段报文可能还没写出） */
+			_aiSuspendOutboxTimers: function () {
+				var list = this._aiOutbox || [];
+				for (var i = 0; i < list.length; i++) {
+					if (list[i].timer) {
+						clearTimeout(list[i].timer);
+						list[i].timer = null;
+					}
+				}
 			},
 			/**
 			 * 用户发言：把输入框内容作为一个“待确认的发送事务”交给服务端。
@@ -529,7 +877,8 @@
 				this.aiSetDraft('');
 				if (typeof this.aiClearDraftExtras === 'function')
 					this.aiClearDraftExtras();
-				this.aiOutboxStartTimer(entry);
+				// 确认计时不在这里启动：消息帧真正写出（_aiWriteFrameItem）时才计时，
+				// 否则排队等在途回执的时间会被误判成“发送未确认”
 				if (typeof this.aiOnSendQueued === 'function')
 					this.aiOnSendQueued(entry);
 				return true;
@@ -1028,12 +1377,33 @@
 					var entry = this._aiOutbox[i];
 					if (entry.state !== 'unacked' && entry.state !== 'uncertain')
 						continue;
+					// 消息帧还排在本地上行队列里（停等/缓冲中）：它还没写出，
+					// 现在恢复回输入框会和稍后补发的内容重复，交给队列处理
+					if (this._aiQueueHasMessage(entry.msgId))
+						continue;
 					this.aiOutboxRemove(entry.msgId);
 					this.aiRestoreOrOffer(entry);
 					resolved = true;
 				}
 				if (resolved)
 					this.aiOutboxPersist();
+			},
+			/**
+			 * 某条消息是否还排在本地上行队列里（尚未写出或等待回执）。
+			 *
+			 * @param {String} msgId 客户端消息标识
+			 * @return {Boolean}
+			 */
+			_aiQueueHasMessage: function (msgId) {
+				if (!msgId)
+					return false;
+				var queue = this._aiFrameQueue || [];
+				for (var i = 0; i < queue.length; i++) {
+					var item = queue[i];
+					if (item && item.type === 'message' && item.payload && item.payload.msgId === msgId)
+						return true;
+				}
+				return false;
 			},
 			/**
 			 * 用单条实时 message 帧对账 Outbox：服务端把用户消息写进历史后会推送
@@ -1805,6 +2175,10 @@
 				} catch (err) {
 					console.error('[AI] 建立连接失败', err);
 					this._aiConnReason = 'error';
+					// 快速重试阶段：界面保持可用，帧先排队，不显示提示条
+					this._aiEnterBuffering();
+					if (!this._aiBuffering)
+						this.aiConnected = false;
 					this._aiShowConnTip('error');
 					this._aiScheduleReconnect();
 					return;
@@ -1816,10 +2190,15 @@
 					this._aiConnReason = null;
 					var wasDown = this.aiHideConnTip();
 					this.aiStartHeartbeat();
+					// 连接恢复：退出快速重连缓冲（真正断开过的重连不回补队列，见 _aiPumpQueue）
+					this._aiExitBuffering(true);
 					this._aiSetConnState('connected', null, 0);
 					// 先恢复上次未确认的发送，再让页面处理连接成功（页面可能立刻发送/读写草稿）
 					this.aiOutboxLoad();
 					this.aiOnSocketOpen();
+					// 能力位已知时立刻补发；首次建连要等 status 帧（seqAck）到达后再泵
+					if (this._aiSeqAckSupportKnown)
+						this._aiPumpQueue(wasDown);
 					if (this._aiOutbox.length) {
 						this._aiResolvePending = true;
 						this.aiScheduleOutboxResolve();
@@ -1841,16 +2220,27 @@
 					console.error('[AI] WebSocket 错误', err);
 					this.aiStopHeartbeat();
 					this._aiConnReason = 'error';
+					// 断开后暂停回执计时，重连时立即补发队首（同 seq）
+					this._aiPauseQueueTimers();
+					// 快速重试阶段静默：界面保持可用，帧继续排队
+					this._aiEnterBuffering();
+					if (!this._aiBuffering)
+						this.aiConnected = false;
 					this._aiShowConnTip('error');
 					this._aiSetConnState('error', 'error', this._aiReconnectAttempts);
 				};
 				ws.onclose = () => {
-					this.aiConnected = false;
 					this.aiStopHeartbeat();
 					this.aiSocket = null;
 					// 心跳超时会先自行判定断开，此时不要覆盖成"连接断开"
 					if (this._aiConnReason !== 'timeout')
 						this._aiConnReason = 'closed';
+					// 断开后暂停回执计时，重连时立即补发队首（同 seq）
+					this._aiPauseQueueTimers();
+					// 快速重试阶段：不把对话视为断开，页面继续可用，上行帧先排队
+					this._aiEnterBuffering();
+					if (!this._aiBuffering)
+						this.aiConnected = false;
 					this._aiShowConnTip(this._aiConnReason);
 					this._aiSetConnState('closed', this._aiConnReason, this._aiReconnectAttempts);
 					this._aiScheduleReconnect();
@@ -1880,6 +2270,10 @@
 					clearTimeout(this._aiReconnectTimer);
 					this._aiReconnectTimer = null;
 				}
+				// 主动断开/切会话：队列作废（消息正文由 Outbox 单独保留）
+				this._aiClearFrameQueue();
+				this._aiBuffering = false;
+				this._aiPendingReconnectAbandon = false;
 				this._aiCloseSocket();
 				this.aiConnected = false;
 				this.aiConnState = 'closed';
@@ -1887,6 +2281,60 @@
 				this._aiConnReason = null;
 				this._aiReconnectAttempts = 0;
 				this.aiHideConnTip();
+			},
+			/**
+			 * 进入快速重连缓冲：暂时不把对话视为断开。
+			 * <p>
+			 * 条件：还没用满快速重试次数（进入 5 秒退避后就不再缓冲，按真正断开处理）。
+			 * 期间界面保持可用、上行帧继续排队，重连成功后按序补发；
+			 * 同时暂停 Outbox 的确认计时，避免“排队等待”被当成“发送失败”。
+			 * </p>
+			 */
+			_aiEnterBuffering: function () {
+				if (this._aiBuffering)
+					return;
+				if ((this._aiReconnectAttempts || 0) >= RECONNECT_FAST_TRIES)
+					return;
+				this._aiBuffering = true;
+				this.aiConnected = true;      // 缓冲阶段页面照常操作
+				this._aiSuspendOutboxTimers();
+			},
+			/**
+			 * 退出缓冲。
+			 * <p>
+			 * {@code connected=true} 表示这次是重连成功（队列由 {@link #_aiPumpQueue} 处理）；
+			 * {@code false} 表示已经转入退避、属于真正断开：界面禁用、队列按类型收尾。
+			 * </p>
+			 *
+			 * @param {Boolean} connected 是否重连成功
+			 */
+			_aiExitBuffering: function (connected) {
+				if (!this._aiBuffering)
+					return;
+				this._aiBuffering = false;
+				if (!connected) {
+					this.aiConnected = false;
+					this._aiAbandonQueue();
+					this.aiResetGenerationState();
+				}
+			},
+			/**
+			 * 链路失效（心跳超时 / 帧回执重试用尽）：关闭当前 socket 并安排重连。
+			 * <p>快速重试阶段保持“未断开”的界面观感，帧留在队列里等重连后补发。</p>
+			 *
+			 * @param {String} reason 'timeout' | 'error' | 'closed'
+			 */
+			_aiOnLinkLost: function (reason) {
+				this._aiConnReason = reason || 'timeout';
+				this.aiStopHeartbeat();
+				this._aiPauseQueueTimers();
+				this._aiCloseSocket();
+				this._aiEnterBuffering();
+				if (!this._aiBuffering)
+					this.aiConnected = false;
+				this._aiShowConnTip(this._aiConnReason);
+				this._aiSetConnState('closed', this._aiConnReason, this._aiReconnectAttempts);
+				this._aiScheduleReconnect();
 			},
 			/**
 			 * 复位"正在生成/停止中"的本地状态。
@@ -1907,7 +2355,11 @@
 				}
 			},
 			/**
-			 * 更新连接状态并通知页面；非 connected 状态时顺带复位生成状态。
+			 * 更新连接状态并通知页面。
+			 * <p>
+			 * 快速重连缓冲阶段不回调页面、也不复位生成状态：这段时间页面应当感觉不到断开；
+			 * 真正进入退避时才会以 closed 告知页面并复位本地状态。
+			 * </p>
 			 *
 			 * @param {String} state  'connecting' | 'connected' | 'closed' | 'error'
 			 * @param {String} [reason]
@@ -1915,22 +2367,32 @@
 			 */
 			_aiSetConnState: function (state, reason, attempt) {
 				this.aiConnState = state;
-				if (state !== 'connected')
+				if (state !== 'connected' && !this._aiBuffering)
 					this.aiResetGenerationState();
+				if (this._aiBuffering && state !== 'connected')
+					return;
 				this.aiOnConnState(state, reason, attempt);
 			},
 			_aiScheduleReconnect: function () {
 				if (this._aiReconnectTimer || this._aiDestroyed)
 					return;
 				var attempt = this._aiReconnectAttempts || 0;
-				var delay = attempt < RECONNECT_FAST_TRIES ? 0 : RECONNECT_DELAY;
+				// 快速重试阶段：500ms 密集重试且不弹提示；之后转入 RECONNECT_DELAY 退避
+				var fast = attempt < RECONNECT_FAST_TRIES;
+				var delay = fast ? RECONNECT_FAST_DELAY : RECONNECT_DELAY;
+				if (!fast) {
+					// 已经退避 = 真正断开：退出缓冲（队列按类型收尾），补一次提示，
+					// 编号取“即将开始的这一次”，让后续失败提示的序号保持连续
+					this._aiExitBuffering(false);
+					this._aiShowConnTip(null, attempt + 1);
+					this._aiSetConnState('closed', this._aiConnReason, attempt);
+				}
 				this._aiReconnectTimer = setTimeout(() => {
 					this._aiReconnectTimer = null;
 					if (this.aiSocket)
 						return;
 					this._aiReconnectAttempts = attempt + 1;
 					console.log('[AI] 重连（第 ' + this._aiReconnectAttempts + ' 次）');
-					this._aiShowConnTip(null, this._aiReconnectAttempts);
 					this._aiOpenSocket(this.aiSocketUrl());
 				}, delay);
 			},
@@ -1944,13 +2406,18 @@
 					this._aiHeartbeat.stop();
 			},
 			aiOnHeartbeatTimeout: function () {
-				console.warn('[AI] 心跳超时，判定连接已断开，主动重连');
-				this._aiConnReason = 'timeout';
-				this._aiShowConnTip('timeout');
-				this.aiConnected = false;
-				this._aiOpenSocket(this.aiSocketUrl());
+				console.warn('[AI] 心跳超时，判定连接已失效，主动重连');
+				// 半开连接不会触发 onclose：这里自行摘掉监听再按统一流程重连，避免重复安排
+				this._aiOnLinkLost('timeout');
 			},
-			/** 发送一帧；对象会被序列化 */
+			/**
+			 * 原始写出：把帧直接写进当前 socket（对象会被序列化）。
+			 * <p>仅供内部（队列 {@code _aiWriteFrameItem}）使用；页面发送请走 {@link #aiSendFrame}，
+			 * 否则会绕过回执、去重与快速重连缓冲。</p>
+			 *
+			 * @param {String|Object} payload 帧
+			 * @return {Boolean} 是否写出成功
+			 */
 			aiSend: function (payload) {
 				var ws = this.aiSocket;
 				if (!ws || ws.readyState !== 1) {
@@ -1960,14 +2427,29 @@
 				ws.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
 				return true;
 			},
+			/**
+			 * 当前是否还能接受上行帧。
+			 * <p>
+			 * 已连接或处于快速重连缓冲阶段，并且队列还有空位时返回 true；
+			 * 返回 false 表示暂时不再接受新操作。
+			 * </p>
+			 *
+			 * @return {Boolean}
+			 */
 			aiIsOpen: function () {
-				return !!this.aiSocket && this.aiSocket.readyState === 1;
+				return this._aiLinkUsable()
+						&& (this._aiFrameQueue || []).length < FRAME_QUEUE_MAX;
 			},
 			_aiShowConnTip: function (reason, attempt) {
 				if (reason)
 					this._aiConnReason = reason;
 				if (attempt != null)
 					this._aiReconnectAttemptsShown = attempt;
+				// 快速重试阶段静默：socket 报错/关闭/心跳超时都不显示提示条，也不弹
+				// “已重新连接”（因为 connTip 始终为空，onopen 里 aiHideConnTip 会返回 false）。
+				// 只有转入 5 秒退避时 _aiScheduleReconnect 才会显式调用本方法显示提示。
+				if (attempt == null && (this._aiReconnectAttempts || 0) < RECONNECT_FAST_TRIES)
+					return;
 				if (!this._aiConnReason)
 					this._aiConnReason = 'closed';
 				var times = attempt != null ? attempt : this._aiReconnectAttemptsShown || 1;
@@ -2003,6 +2485,10 @@
 					return;
 				}
 				switch (type) {
+					case 'frameAck':
+						// 上行帧回执：推进停等队列（业务结果仍由 sendResult/回填帧表达）
+						this.aiHandleFrameAck(frame);
+						return;
 					case 'status':
 						this.aiApplyStatus(frame);
 						this.aiOnStatus(frame);
@@ -2151,6 +2637,13 @@
 					this.aiModel = frame.model || '';
 				if (frame.modelTree)
 					this.aiModelTree = frame.modelTree;
+				// 应用默认模型：前端把默认项显示成“默认模型（显示名）”，并据此回显选中项
+				if (frame.defaultModel !== undefined)
+					this.aiDefaultModel = frame.defaultModel || '';
+				if (frame.defaultModelName !== undefined)
+					this.aiDefaultModelName = frame.defaultModelName || '';
+				if (frame.defaultModelDiscount !== undefined)
+					this.aiDefaultModelDiscount = frame.defaultModelDiscount || '';
 				// 重连/刷新后的运行中任务全量快照（增量由 task 帧维护）。
 				// 帧里直接带最新剩余/已执行秒数，收到即作为逐秒计数的基准。
 				if (Array.isArray(frame.tasks))
@@ -2158,6 +2651,19 @@
 				// 重连/刷新后的工具调用状态全量快照（增量由 tool_status 帧维护）
 				if (Array.isArray(frame.toolCalls))
 					this.aiApplyToolSnapshot(frame.toolCalls);
+				// 上行帧回执能力：带 seqAck 字段的 status 为准；不带该字段的 status
+				// 只说明这是老服务端（首次探明），不能用来把已启用的停等降级。
+				if (frame.seqAck !== undefined) {
+					this._aiSeqAckSupportKnown = true;
+					this._aiSeqAckSupported = !!frame.seqAck;
+				} else if (!this._aiSeqAckSupportKnown) {
+					this._aiSeqAckSupportKnown = true;
+					this._aiSeqAckSupported = false;
+				}
+				if (frame.seqAckTtl != null)
+					this._aiSeqAckTtl = Number(frame.seqAckTtl) || SEQ_ACK_TTL_FALLBACK;
+				// 能力位到手：把建连时积压的帧按序发出去（停等或老服务端模式）
+				this._aiPumpQueue();
 			},
 			/**
 			 * 从帧里的计时字段换算出逐秒计时用的毫秒基准。
@@ -2720,7 +3226,8 @@
 			},
 			/** 发送分页请求（payload 使用统一的上行协议） */
 			aiRequestHistory: function (beforeId) {
-				this.aiSend({ type: 'requestBackLog', before_id: beforeId == null ? 0 : beforeId });
+				// 走上行队列：快速重连阶段先排队，恢复后按序补发
+				this.aiSendFrame('requestBackLog', { before_id: beforeId == null ? 0 : beforeId });
 			},
 			/** 页面重写：返回本地最旧的一条记录 id（无则返回 0） */
 			aiOldestMessageId: function () { return 0; },
@@ -2747,6 +3254,9 @@
 				this._aiDraftMsgId = null;
 				this._aiDraftText = null;
 				this._aiPendingRefill = null;
+				// 旧会话的上行队列直接作废：绝不把旧会话的操作补发到新会话
+				this._aiClearFrameQueue();
+				this._aiPendingReconnectAbandon = false;
 				// 异步任务与工具状态都属于旧会话：切换后不能再显示
 				this.aiTasks = [];
 				this.aiToolCalls = [];

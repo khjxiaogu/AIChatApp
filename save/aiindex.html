@@ -320,6 +320,12 @@
 
   <script>
 
+    // 网关通常会注入身份。只透传入口原有的显式参数，不带入其它页面的存档号。
+    const pageParams = new URLSearchParams(window.location.search);
+    const painterUrl = new URL('painter-gpt', window.location.href);
+    for (const key of ['uid', 'userId']) {
+      if (pageParams.get(key)) painterUrl.searchParams.set(key, pageParams.get(key));
+    }
 
     // Vue 实例
     new Vue({
@@ -361,7 +367,9 @@
             name: '通用智能',
             items: [
               { name: '通用智能',icon:'',url:'aichat' },
-              { name: '自定义agent',icon:'',url:'agentedit' }
+              { name: '自定义agent',icon:'',url:'agentedit' },
+              { name: 'GPT 生图',icon:'',url:'gptimage' },
+              { name: 'GPT 对话绘画',icon:'',url:painterUrl.href }
             ]
           }
         ]

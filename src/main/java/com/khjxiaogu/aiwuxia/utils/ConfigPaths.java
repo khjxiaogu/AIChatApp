@@ -50,6 +50,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *    ├─ deepseek-payment.json   DeepSeek 开放平台充值凭据（cookie / 设备指纹）
  *    ├─ tencent-docs.json       腾讯文档开放平台凭据（在线表格 API）
  *    ├─ feishu-bitable.json     飞书多维表格凭据（在线表格 API）
+ *    ├─ admin.json              管理员名单（管理页访问控制）
+ *    ├─ model-discounts.json    模型折扣（模型提示 → 折扣系数）
+ *    ├─ agent-plan.json         Agent Plan 套餐开关（是否允许非 Seed 模型）
  *    └─ sdxl/                   生图相关
  *       ├─ character-tags.txt   角色 tag 库（提示词关键词）
  *       ├─ loras.json           LoRA 配置
@@ -101,6 +104,12 @@ public final class ConfigPaths {
 	public static final String FEISHU_BITABLE = "feishu-bitable.json";
 	/** 工单看板在线表格配置 */
 	public static final String TICKET_SHEET = "ticket-sheet.json";
+	/** 管理员名单（管理页访问控制） */
+	public static final String ADMIN = "admin.json";
+	/** 模型折扣配置：模型提示 → 折扣系数（0~1，1 = 原价） */
+	public static final String MODEL_DISCOUNTS = "model-discounts.json";
+	/** Agent Plan 套餐配置：是否允许非 Seed 模型 */
+	public static final String AGENT_PLAN = "agent-plan.json";
 
 	// ---- 生图（config/sdxl）文件名 ----
 	/** 角色 tag 库（原 {@code save/promptdo.txt}） */
@@ -278,6 +287,16 @@ public final class ConfigPaths {
 	}
 
 	/**
+	 * 管理员名单文件。
+	 *
+	 * @param dataFolder 数据目录
+	 * @return {@code config/admin.json}
+	 */
+	public static File admin(File dataFolder) {
+		return new File(folder(dataFolder), ADMIN);
+	}
+
+	/**
 	 * ming-TTS + SVS 串联朗读链路配置。
 	 * <p>
 	 * 只有用 {@code -DttsChain=mingsvs} 打开串联链路时才会读取；原来的本机 TTS
@@ -370,6 +389,53 @@ public final class ConfigPaths {
 	 */
 	public static File ticketSheet(File dataFolder) {
 		return new File(folder(dataFolder), TICKET_SHEET);
+	}
+
+	/**
+	 * 模型折扣配置文件。
+	 * <p>
+	 * 文件内容为模型提示 → 折扣系数的映射，系数取 {@code (0, 1]}，{@code 1} 表示原价：
+	 * </p>
+	 * <pre>
+	 * {
+	 *   "volces/ds4.1flash": 0.7,
+	 *   "volces/ds4pro": 0.7,
+	 *   "volces/ds4.1flash-economy": 0.6
+	 * }
+	 * </pre>
+	 * <p>
+	 * 读取方见 {@code com.khjxiaogu.aiwuxia.llm.ModelDiscounts}；未配置的模型按原价计费。
+	 * </p>
+	 *
+	 * @param dataFolder 数据目录
+	 * @return {@code config/model-discounts.json}
+	 */
+	public static File modelDiscounts(File dataFolder) {
+		return locate(folder(dataFolder), MODEL_DISCOUNTS, dataFolder, MODEL_DISCOUNTS);
+	}
+
+	/**
+	 * Agent Plan 套餐配置文件。
+	 * <p>
+	 * 控制套餐提供商是否提供 Seed 系列以外的模型（例如 DeepSeek V4 系列）：
+	 * </p>
+	 * <pre>
+	 * {
+	 *   "allowNonSeedModels": false
+	 * }
+	 * </pre>
+	 * <p>
+	 * 置为 {@code false} 时，Agent Plan 不再处理这些模型提示，请求会按路由器顺序落到其它
+	 * 已配置的提供商（例如火山按量调用）；也可以写成 {@code "seedOnly": true}。
+	 * 文件不存在时保持原行为（允许非 Seed 模型）。读取方见
+	 * {@code com.khjxiaogu.aiwuxia.llm.providers.arkplan.AgentPlanConfig}。
+	 * </p>
+	 *
+	 * @param dataFolder 数据目录
+	 * @return {@code config/agent-plan.json}
+	 */
+	public static File agentPlan(File dataFolder) {
+		return locate(folder(dataFolder), AGENT_PLAN, dataFolder, AGENT_PLAN);
 	}
 
 	/**

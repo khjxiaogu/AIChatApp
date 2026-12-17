@@ -140,7 +140,8 @@ public class AICharaTalkMain extends AIApplication {
 	@Override
 	public String getRoleName(AISession state,Role role) {
 		switch(role) {
-		case USER:String brief=getBrief(state);return brief==null?"我":brief ;
+		// 玩家显示名与“对话标题”是两回事：标题走 getBrief，这里用会话里的用户名
+		case USER:String name=state.getUserName();return name==null?"我":name ;
 		case ASSISTANT:return charaname;
 		default:return role.getName();
 		}

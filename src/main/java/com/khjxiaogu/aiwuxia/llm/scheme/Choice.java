@@ -75,6 +75,16 @@ public class Choice{
 		public Datable audio;
 		public List<ToolCall> tool_calls;
 		/**
+		 * DeepSeek 扩展字段：会话标题（请求体带 {@code "title":{"enabled":true}} 时才有）。
+		 * <p>
+		 * 非流式响应在 {@code choices[0].message.title} 给出；流式响应在最后一个 chunk 的
+		 * {@code choices[0].delta.title} 给出，因此本字段同时声明在 {@link Message} 上，
+		 * {@code message} 与 {@code delta} 两个位置都能解析到。官方说明标题不计费、
+		 * 可能缺失（被拒答或出错时），需要调用方兜底。
+		 * </p>
+		 */
+		public String title;
+		/**
 		 * DeepSeek 扩展字段：服务端联网工具（{@code deepseek_web_search} 等）调用。
 		 * <p>
 		 * 每个元素是一步 {@code {index, reasoning_content, calls:[...]}}；流式下发时只在带

@@ -98,6 +98,8 @@ public final class MultiAgentConfig {
         public final String save;
         public final List<String> extraTools;
         public final JsonObject codex;
+        /** 该会话的代码探索配置：cwd / projects / worktreeRoot 等；null 表示不额外配置。 */
+        public final JsonObject explore;
         /** 该会话的 doclib 配置：id / write / listen / wakeOnNotify。 */
         public final JsonObject docLibrary;
         /** 该会话的工单配置：libraryId / wakeOnNotify。 */
@@ -121,9 +123,9 @@ public final class MultiAgentConfig {
         public final Persona persona;
 
         Session(String id, boolean publicSession, boolean enabled, String name, String save,
-                List<String> extraTools, JsonObject codex, JsonObject docLibrary, JsonObject ticket,
-                List<String> adminIds, List<String> contextGroups, List<String> handoverTargets,
-                boolean mentionOnly, String promptFile, String prompt,
+                List<String> extraTools, JsonObject codex, JsonObject explore, JsonObject docLibrary,
+                JsonObject ticket, List<String> adminIds, List<String> contextGroups,
+                List<String> handoverTargets, boolean mentionOnly, String promptFile, String prompt,
                 String injectPromptFile, String injectPrompt, Persona persona) {
             this.id = id;
             this.publicSession = publicSession;
@@ -132,6 +134,7 @@ public final class MultiAgentConfig {
             this.save = save;
             this.extraTools = extraTools;
             this.codex = codex;
+            this.explore = explore;
             this.docLibrary = docLibrary;
             this.ticket = ticket;
             this.adminIds = adminIds;
@@ -421,6 +424,7 @@ public final class MultiAgentConfig {
             String save = JsonConfig.getNonBlankString(item, "save", "");
             List<String> extraTools = JsonConfig.getStringList(item, "extraTools");
             JsonObject codex = object(item, "codex");
+            JsonObject explore = object(item, "explore");
             List<String> admins = JsonConfig.getIds(item, "adminId", null);
             if (admins.isEmpty()) {
                 admins = publicSession ? Collections.<String>emptyList() : Collections.singletonList(id);
@@ -439,7 +443,7 @@ public final class MultiAgentConfig {
             List<String> handoverTargets = JsonConfig.getStringList(item, "handoverTargets");
             boolean mentionOnly = item.has("mentionOnly") && !item.get("mentionOnly").isJsonNull()
                     && item.get("mentionOnly").isJsonPrimitive() && item.get("mentionOnly").getAsBoolean();
-            sessions.add(new Session(id, publicSession, enabled, name, save, extraTools, codex,
+            sessions.add(new Session(id, publicSession, enabled, name, save, extraTools, codex, explore,
                     object(item, "docLibrary"), object(item, "ticket"), admins, contextGroups,
                     handoverTargets, mentionOnly, promptFile, prompt,
                     injectPromptFile, injectPrompt, personaForItem(item)));

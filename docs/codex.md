@@ -6,7 +6,7 @@
 | 组成 | 类 | 作用 |
 |---|---|---|
 | 运行时 | `com.khjxiaogu.aiwuxia.codex.CodexService` | 管理一个常驻 `codex app-server` 进程：线程、轮次、事件流、审批、超时、落盘 |
-| MCP 工具集 | `com.khjxiaogu.aiwuxia.mcp.CodexMcp` | 10 个 `codex_*` 工具（含对象存储↔项目目录的文件传输），给 QQ agent、外部 MCP 客户端或任意 `ToolCallManager` 用 |
+| MCP 工具集 | `com.khjxiaogu.aiwuxia.mcp.CodexMcp` | 15 个 `codex_*` 工具（含对象存储↔项目目录的文件传输、可用模型枚举与按会话改模型），给 QQ agent、外部 MCP 客户端或任意 `ToolCallManager` 用 |
 | agent 应用 | `com.khjxiaogu.aiwuxia.apps.AICodexAgentMain` | 「编排助手」：自己不写代码，调 `codex_*` 把活交给 Codex，再把结果讲给群友 |
 
 三者关系：
@@ -55,13 +55,15 @@ CodexMcp ──► CodexService ──► codex app-server（stdio JSON-RPC）
 
 要点：
 
-- `tools` 里写 `codex` 即启用；连接器启动时会为该群注册 10 个工具，并按
+- `tools` 里写 `codex` 即启用；连接器启动时会为该群注册 15 个工具，并按
   `qq:<botId>:<groupId>` 隔离线程 —— 不同群各聊各的，互不串话。
 - `adminId` 是 Codex 审批的收件人，可以写单个值或数组。NapCat 用 QQ 号，QQ 官方机器人用
   管理员 `user_openid`；多个管理员时审批会私聊发给每个人，**任意一个先回复即生效**；
   没有管理员/审批桥时失败关闭。
 - `codex` 段可省略（用默认值 + `-D` 覆盖）；`cwd` 只能落在允许的根目录内
   （默认项目目录 + 当前 `cwd`），越界会被拒绝。
+- `codex` 段里的 `model` / `effort` 只作用于该群自己的线程，不同群可以各用不同模型
+  （见 §6「按会话/用户指定模型」）。
 - `group` 要同时出现在 `botId` 对应的群列表里（连接器按 `groupId` 匹配会话）。
 
 ## 2. agent 应用（编排助手）
@@ -292,6 +294,8 @@ app-server 的 `thread/start.projectId` 只接受 id、且在 `experimentalApi` 
 | `codex_interrupt` | — | 中断当前轮（`turn/interrupt`） |
 | `codex_pull_file` | `file_id`、`name` | 对象存储 → 项目固定目录 `ai_files/<name>`（`name` 只能是纯文件名；`overwrite` 可选，默认不覆盖） |
 | `codex_push_file` | `name` | 项目固定目录 `ai_files/` 里的文件 → 对象存储 id（`name` 只能是纯文件名） |
+| `codex_models` | — | 枚举当前会话可用的 Codex 模型：`id`、显示名、当前是否在用；来源是配置 `codex.models`（没配则为支持的枚举）。改模型前先调它，`model` 只能填它返回的 id |
+| `codex_model` | — | 查看/修改当前会话的模型。模型名单不写进工具提示词，以 `codex_models` 返回为准；**除非用户明确要求，否则不得主动设置**；传 `model` 或 `effort` 写运行时覆盖（下一轮生效、持久化、优先于配置），`reset=true` 清除覆盖、回到配置；都不传只返回状态 |
 
 `codex_latest` 返回的事件 `kind`：
 
@@ -403,6 +407,12 @@ agent 的核对要求（写在 codex agent 提示词里）：逐字核对命令�
 （`&&`、`;`、管道）；**不确定一律 `ask_user`**。超时 `codex_review_timeout_ms`（默认 30s）转人工；
 没有管理员/审批桥时失败关闭。
 
+每个 QQ 会话分别绑定对话预审和私聊发送通道。私聊优先使用显式配置的管理员，未指定时由私聊本人审批。Codex 原生子线程的审批沿已确认的父子关系交回所属会话，答复仍发给原请求。多个机器人或私聊使用相同工作目录时，审批不会按目录合并。已经归属其它会话的线程不能用 `codex_attach` 设为自己的默认线程。
+
+如果日志出现 `rejected by user`，检查前面的审批日志。`审批线程归属未知` 表示无法确认所属会话，`人工审批缺少管理员` 或 `人工审批缺少审批桥` 表示缺少接收人或发送通道。这些情况都会拒绝请求，无需改成自动允许。
+
+支持多代理 v2 的 `subAgentActivity` 启动事件和旧版 `spawnAgent` 事件。服务初始化时会打印 `审批路由=agent-v2` 和实际加载的类文件位置。若仍看到旧版的“没有可用的管理员/审批桥”合并提示，请核对运行进程加载的 JAR。发行包的 `start.sh` 和 `start.bat` 加载同目录的 `aiwx.jar`，单独更新源码目录的 `target` 不会替换它。
+
 - `codex_ai_review=false` 时退回「每条都问管理员」。
 - 预审由对话 agent 完成，不再有独立的审核模型；`codex_review_model` 已移除。
 - 转人工时 AI 可以额外给 `reviewer=<账号>` 作为建议审核人（NapCat QQ 号 / 官方 openid）：
@@ -452,8 +462,9 @@ QQ 私聊文案：
 | `codex_default_project` | 空 | 默认项目目录绝对路径；目录存在时优先作为 `cwd`，并在 `codex_roots` 里始终放行 |
 | `codex_roots` | 空 | 额外允许的目录，`;` 分隔 |
 | `codex_allow_any_cwd` | `false` | 允许任意工作目录（危险） |
-| `codex_model` | 空 | 模型 id；空 = Codex 默认（本机为 `gpt-5.5`） |
-| `codex_effort` | 空 | `low` / `medium` / `high` / `ultra` |
+| `codex_model` | 空 | 全局默认模型 id；空 = Codex 默认（本机为 `gpt-5.5`）。会话 `codex` 段里的 `model` 会覆盖它，见下方「按会话指定模型」 |
+| `codex_effort` | 空 | 全局默认推理强度 `low` / `medium` / `high` / `ultra`；会话 `codex.effort` 覆盖 |
+| `codex_models` | 空 | 允许 `codex_model` 切换的模型 id（只认官方 id，不提供别名）：`gpt-6-luna` / `gpt-6.2-sol` / `gpt-6.3-astra`；空 = 不限制；也可写会话 `codex` 段的 `models` |
 | `codex_sandbox` | `workspace-write` | `read-only` / `workspace-write` / `danger-full-access` |
 | `codex_network_access` | `false` | workspace-write 时是否允许命令联网（Gradle 拉依赖需要） |
 | `codex_approval` | `ask` | 见上表 |
@@ -480,7 +491,61 @@ QQ 私聊文案：
 | `codex_experimental` | 配了项目时为 `true` | 开 `experimentalApi`；`thread/start.projectId` 在实验门后，挂项目必须开 |
 | `codex_data` | `save/codex-mcp` | 线程映射 `threads.json` 所在目录 |
 
-优先级：`-D` > `agents.json`/`mcp.json` 的 `codex` 段 > 默认值。
+优先级：`-D` > `agents.json`/`mcp.json` 的 `codex` 段 > 默认值；
+唯一的例外是**会话级** `codex` 段里显式写的 `model` / `effort` 优先于全局 `-D`（见下节）。
+
+### 按会话/用户指定模型
+
+`agents.json` 的每个 QQ 群、`multi-agents.json` 的每个 `publicSessions`/`privateSessions` 会话，
+以及每个 MCP 用户，都可以用自己的模型：在各自的 `codex` 段里写 `model` / `effort`，
+只影响该归属键自己的线程，不会串到别的群/用户。
+
+```json
+{
+  "botId": 123456,
+  "groupId": 789012,
+  "tools": ["codex", "knowledge"],
+  "codex": {
+    "cwd": "D:\\projects\\a",
+    "model": "gpt-6-luna",
+    "models": ["gpt-6-luna", "gpt-6.2-sol"]
+  }
+}
+```
+
+代码里只认这三个官方 id（**不提供别名**），再由 `codex_models` 工具把当前会话可用的集合枚举出来：
+
+| 模型 | id |
+|---|---|
+| GPT-6 Luna | `gpt-6-luna` |
+| GPT-6.2 Sol | `gpt-6.2-sol` |
+| GPT-6.3 Astra | `gpt-6.3-astra` |
+
+规则：
+
+- **能选哪几档完全由配置决定，代码不内置限制**：`codex.models` 写允许的模型 id（必须是上表官方 id，
+  写别的会被忽略并打日志），不写或空数组表示不限制（`codex_models` 返回支持的三档枚举）；
+  也可以用 `-Dcodex_models=...` 全局覆盖。
+- 模型名单**不写进任何工具提示词**：`codex_model` 的 `model` 参数要求「必须填 `codex_models` 返回的 id」，
+  并写明「除非用户明确要求，否则不得主动设置」。
+- 当前部署的默认配置：`defaultCodex.models = [gpt-6-luna, gpt-6.2-sol]`（公屏继承）；
+  5 个 `privateSessions` 各自 `models` 额外包含 `gpt-6.3-astra` 且 `model` 默认 `gpt-6.3-astra`。
+- 运行时可以用 `codex_model` 工具改某个会话的模型（`model` / `effort`），它写的是**运行时覆盖**：
+  落盘到 `save/codex-mcp/threads.json` 的 `ownerOverrides`，重启仍生效，且**优先于**配置文件；
+  传 `reset=true` 清除覆盖、回到配置。优先级从高到低：
+  `codex_model` 覆盖 > 会话 `codex.model` > 全局 `-Dcodex_model` > Codex 默认（`effort` 同理）。
+  工具在参数说明里明确要求：**除非用户明确要求，否则不得主动设置模型**。
+- 解析顺序：会话 `codex.model` > 全局 `-Dcodex_model` > Codex 默认；`effort` 同理。
+  所以 `-Dcodex_model` 可以当「全局默认值」用，只有会话里显式写的模型才会覆盖它；
+  不写 `model` 的会话不会去继承别的会话的模型。外部 MCP 用户用 `mcp.json` 的
+  `codex.model` / `-Dcodex_model`。
+- 所有会话共用同一个 `codex app-server` 进程：模型是按线程下发的
+  （`thread/start`、`thread/resume`、每轮 `turn/start` 都带该归属键的模型），互不影响。
+- 已有线程改配置后**下一轮**生效（`turn/start` 的模型覆盖对本轮及后续轮次粘性生效，
+  所以每轮都显式下发）；新建线程立即生效。
+- `codex_attach` 接管用户自己的 App/CLI 会话时，若该会话配置了 `model`，下一轮起也会
+  按配置切换；想保留用户原来的模型，就不要在该会话的 `codex` 段写 `model`。
+- `codex_threads` 里每个线程的 `model` 来自 Codex 的线程信息，可用来核对该会话实际用的模型。
 
 ## 7. 外部 MCP 客户端
 
@@ -505,7 +570,7 @@ QQ 私聊文案：
 
 | 文件 | 说明 |
 |---|---|
-| `save/codex-mcp/threads.json` | 归属键 → threadId 映射；重启后自动 `thread/resume` |
+| `save/codex-mcp/threads.json` | 归属键 → threadId 映射；重启后自动 `thread/resume`；`codex_model` 改的运行时覆盖存于 `ownerOverrides`，重启保留 |
 | `save/codex-workspace/` | 未指定项目时的默认工作目录 |
 | 日志前缀 `[Codex]` | 握手、线程、审批、stderr |
 

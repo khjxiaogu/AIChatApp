@@ -116,7 +116,7 @@ public class CodexMcp implements ToolProvider {
 
     @Override
     public Collection<ToolData> getTools() {
-        List<ToolData> tools = new ArrayList<>(13);
+        List<ToolData> tools = new ArrayList<>(15);
         tools.add(status());
         tools.add(threads());
         tools.add(projects());
@@ -130,6 +130,8 @@ public class CodexMcp implements ToolProvider {
         tools.add(interrupt());
         tools.add(pullFile());
         tools.add(pushFile());
+        tools.add(models());
+        tools.add(model());
         return tools;
     }
 
@@ -452,6 +454,56 @@ public class CodexMcp implements ToolProvider {
                     JsonObject json = json(arguments);
                     return service.pushFile(owner, JsonConfig.getNonBlankString(json, "thread_id"),
                             JsonConfig.getNonBlankString(json, "name")).toString();
+                })
+                .build();
+    }
+
+    /**
+     * 枚举当前会话可用的 Codex 模型。
+     * <p>
+     * 具体有哪些模型不写进任何工具提示词，一律以本工具返回为准：配置 {@code codex.models}
+     * 的按配置返回，没配置的返回代码支持的枚举。改模型前先调这个工具。
+     * </p>
+     */
+    private ToolData models() {
+        return new ToolData.Builder("codex_models",
+                "枚举当前会话可用的 Codex 模型（id、显示名、当前是否在用）。"
+                        + "要改模型时，model 参数只能填本工具返回的 id，不要凭记忆猜模型 id。")
+                .tool(arguments -> service.ownerModels(owner).toString())
+                .build();
+    }
+
+    /**
+     * 查看/修改当前会话使用的 Codex 模型。
+     * <p>
+     * 具体可用模型由 {@code codex_models} 枚举，工具提示词里不写死模型名单。
+     * 修改会写成该归属键的运行时覆盖，持久化到 {@code save/codex-mcp/threads.json} 的
+     * {@code ownerOverrides}：重启后仍然生效，且优先级高于会话配置里的 {@code codex.model}；
+     * {@code reset=true} 清除覆盖、回到配置。改动对已有线程的下一轮生效。
+     * </p>
+     */
+    private ToolData model() {
+        return new ToolData.Builder("codex_model",
+                "查看或修改当前会话（归属键）使用的 Codex 模型。可用模型用 codex_models 查询，"
+                        + "model 参数只能填它返回的 id。**除非用户明确要求换模型，否则不得主动设置模型**。"
+                        + "不传 model 时只返回当前状态（生效值、允许档位、运行时覆盖、会话配置、线程记录的模型）。"
+                        + "传 model 会为该会话设置运行时覆盖：下一轮生效并持久化，重启仍生效，"
+                        + "且优先于 agents.json/multi.json 里的 codex.model；reset=true 清除覆盖、回到配置。")
+                .putOptionalParam("model", "模型 id，必须是 codex_models 返回的可用 id 之一。"
+                        + "**除非用户明确要求，否则不得设置**；不传只查看。", "模型")
+                .putOptionalParam("effort", "推理强度 low/medium/high/ultra；不传不改。", "强度")
+                .putOptionalParam("reset", "true = 清除运行时覆盖（模型和强度都回到会话配置），默认 false。", "重置")
+                .tool(arguments -> {
+                    JsonObject json = json(arguments);
+                    if (JsonConfig.getBool(json, "reset", false)) {
+                        return service.clearOwnerOverride(owner).toString();
+                    }
+                    String model = JsonConfig.getNonBlankString(json, "model");
+                    String effort = JsonConfig.getNonBlankString(json, "effort");
+                    if (model == null && effort == null) {
+                        return service.ownerModelInfo(owner).toString();
+                    }
+                    return service.setOwnerOverride(owner, model, effort).toString();
                 })
                 .build();
     }

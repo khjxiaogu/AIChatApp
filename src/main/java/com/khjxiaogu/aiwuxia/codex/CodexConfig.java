@@ -53,8 +53,9 @@ import com.google.gson.JsonObject;
  * <tr><td>codex_default_project</td><td>空</td><td>默认项目目录；存在时优先作为 cwd，未指定则用 save/codex-workspace</td></tr>
  * <tr><td>codex_roots</td><td>空</td><td>额外允许的工作目录，分号分隔</td></tr>
  * <tr><td>codex_allow_any_cwd</td><td>false</td><td>是否允许任意工作目录（危险）</td></tr>
- * <tr><td>codex_model</td><td>空</td><td>模型 id；空表示用 codex 自己的默认</td></tr>
- * <tr><td>codex_effort</td><td>空</td><td>推理强度：low/medium/high/ultra</td></tr>
+ * <tr><td>codex_model</td><td>空</td><td>全局默认模型 id；会话 codex 段里的 model 优先（见 {@link CodexService#setOwnerModel}）</td></tr>
+ * <tr><td>codex_effort</td><td>空</td><td>全局默认推理强度：low/medium/high/ultra；会话 codex.effort 优先</td></tr>
+ * <tr><td>codex_models</td><td>空</td><td>允许 codex_model 工具切换的档位：gpt-6-luna / gpt-6.2-sol / gpt-6.3-astra；空=不限制</td></tr>
  * <tr><td>codex_sandbox</td><td>workspace-write</td><td>read-only / workspace-write / danger-full-access</td></tr>
  * <tr><td>codex_approval</td><td>ask</td><td>审批处理：ask 私聊问管理员 / allow 一律放行 / deny 一律拒绝 / off 不接审批</td></tr>
  * <tr><td>codex_approval_policy</td><td>自动</td><td>覆盖下发给 Codex 的 approvalPolicy（untrusted/on-request/never）</td></tr>
@@ -161,8 +162,28 @@ public final class CodexConfig {
     public final boolean includeUserMessage;
     /** 追加到默认开发者指令后面的自定义说明。 */
     public final String instructions;
+    /**
+     * 允许 {@code codex_model} 工具切换的模型（配置项 {@code codex.models} 或 {@code -Dcodex_models}）。
+     * <p>
+     * 只认三个官方 id（GPT-6 Luna {@code gpt-6-luna} / GPT-6.2 Sol {@code gpt-6.2-sol} /
+     * GPT-6.3 Astra {@code gpt-6.3-astra}），不提供别名；空列表表示不限制
+     * （{@code codex_models} 工具仍只枚举这三个）。限制完全由配置决定，代码不内置默认列表。
+     * </p>
+     */
+    public final List<String> models;
 
     private CodexConfig(JsonObject codex, File saveFolder) {
+        this(codex, saveFolder, false);
+    }
+
+    /**
+     * @param codex      配置对象，可为 null
+     * @param saveFolder 数据目录，可为 null
+     * @param agentScope 是否为「某个会话」的配置：为 true 时会话 codex 段里显式写的
+     *                   model / effort 优先于全局 {@code -D} 默认，这样多 agent 里
+     *                   每个会话可以各用不同模型，而全局 {@code -Dcodex_model} 只当默认值。
+     */
+    private CodexConfig(JsonObject codex, File saveFolder, boolean agentScope) {
         this.enabled = optBool(codex, "enabled", "codex_enabled", true);
         String base = saveFolder == null ? "save" : saveFolder.getAbsolutePath();
         File workspace = new File(base, "codex-workspace");
@@ -178,8 +199,8 @@ public final class CodexConfig {
         File data = new File(expandHome(opt(codex, "data", "codex_data",
                 new File(base, "codex-mcp").getAbsolutePath())));
         this.dataFolder = data.getAbsoluteFile();
-        this.model = opt(codex, "model", "codex_model", "").trim();
-        this.effort = opt(codex, "effort", "codex_effort", "").trim();
+        this.model = optModel(codex, agentScope);
+        this.effort = optEffort(codex, agentScope);
         this.sandbox = normalizeSandbox(opt(codex, "sandbox", "codex_sandbox", "workspace-write"));
         this.approval = normalizeApproval(opt(codex, "approval", "codex_approval", "ask"));
         String policy = trimToNull(opt(codex, "approvalPolicy", "codex_approval_policy", null));
@@ -223,6 +244,7 @@ public final class CodexConfig {
                 !this.project.isEmpty() || !this.projectId.isEmpty() || this.exposeUserSessions);
         this.includeUserMessage = optBool(codex, "includeUserMessage", "codex_include_user_message", false);
         this.instructions = opt(codex, "instructions", "codex_instructions", "").trim();
+        this.models = parseModels(codex);
 
         List<File> configured = new ArrayList<>();
         addRoot(configured, this.cwd);
@@ -292,7 +314,7 @@ public final class CodexConfig {
                     && agentConfig.get("openApproval").isJsonPrimitive()) {
                 codex.addProperty("openApproval", agentConfig.get("openApproval").getAsBoolean());
             }
-            CodexConfig config = new CodexConfig(codex, saveFolder);
+            CodexConfig config = new CodexConfig(codex, saveFolder, true);
             return config.enabled ? config : null;
         } catch (Throwable t) {
             System.out.println("[Codex] agent 配置解析失败，已禁用：" + t);
@@ -373,7 +395,8 @@ public final class CodexConfig {
     /**
      * 自动探测 codex 可执行文件。
      * <p>
-     * 依次尝试：{@code LOCALAPPDATA\OpenAI\Codex\bin\*\codex.exe}（桌面版内置 CLI）、
+     * Unix/macOS 优先 PATH，再检查常用安装位置。Windows 依次尝试：
+     * {@code LOCALAPPDATA\OpenAI\Codex\bin\*\codex.exe}（桌面版内置 CLI）、
      * PATH 上的 codex.exe / codex.cmd、{@code APPDATA\npm\codex.cmd}、
      * {@code LOCALAPPDATA\Programs\codex\codex.exe}。
      * </p>
@@ -381,6 +404,18 @@ public final class CodexConfig {
      * @return 路径；找不到返回 null
      */
     public static String detectLauncher() {
+        if (File.separatorChar == '/') {
+            String path = System.getenv("PATH");
+            String search = (path == null ? "" : path) + File.pathSeparator
+                    + "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/Applications/Codex.app/Contents/Resources";
+            for (String dir : search.split(File.pathSeparator)) {
+                File cli = new File(dir, "codex");
+                if (new File(dir).isAbsolute() && cli.isFile() && cli.canExecute()) {
+                    return cli.getAbsolutePath();
+                }
+            }
+            return null;
+        }
         String localAppData = System.getenv("LOCALAPPDATA");
         if (localAppData != null) {
             File bin = new File(localAppData, "OpenAI/Codex/bin");
@@ -535,6 +570,105 @@ public final class CodexConfig {
             return "auto_review";
         }
         return "user";
+    }
+
+    /**
+     * 解析 {@code codex_model} 工具允许的模型列表（限制只来自配置，代码不内置默认列表）。
+     * <p>
+     * 优先 {@code -Dcodex_models}（逗号分隔），其次 {@code codex} 段的 {@code models}
+     * （字符串数组或逗号分隔字符串）；只认官方 id（不提供别名），不支持的 id 会被忽略并打日志。
+     * 未配置时返回空列表，表示不限制（枚举工具仍只列支持的三个）。
+     * </p>
+     *
+     * @param codex 配置对象，可为 null
+     * @return 官方 id 列表（只读）
+     */
+    private static List<String> parseModels(JsonObject codex) {
+        List<String> models = new ArrayList<>();
+        String property = trimToNull(System.getProperty("codex_models"));
+        if (property != null) {
+            addModels(models, property);
+            return Collections.unmodifiableList(models);
+        }
+        if (codex == null) {
+            return Collections.unmodifiableList(models);
+        }
+        JsonElement element = codex.get("models");
+        if (element == null || element.isJsonNull()) {
+            return Collections.unmodifiableList(models);
+        }
+        if (element.isJsonArray()) {
+            for (JsonElement item : element.getAsJsonArray()) {
+                if (item != null && item.isJsonPrimitive()) {
+                    addModels(models, item.getAsString());
+                }
+            }
+        } else if (element.isJsonPrimitive()) {
+            addModels(models, element.getAsString());
+        }
+        return Collections.unmodifiableList(models);
+    }
+
+    /** 把逗号/分号分隔的一串模型名解析进列表。 */
+    private static void addModels(List<String> models, String raw) {
+        if (raw == null) {
+            return;
+        }
+        for (String part : raw.split("[,;，；]")) {
+            String value = part.trim();
+            if (value.isEmpty()) {
+                continue;
+            }
+            String id = CodexModels.resolve(value);
+            if (id == null) {
+                System.out.println("[Codex] 忽略不支持的模型 id：" + value);
+            } else if (!models.contains(id)) {
+                models.add(id);
+            }
+        }
+    }
+
+    /**
+     * 解析模型 id。
+     * <p>
+     * 会话级配置（agentScope=true）里显式写的 {@code model} 优先，其次才是全局
+     * {@code -Dcodex_model}；这样全局属性只当默认值，不会把每个会话的模型都覆盖掉。
+     * 全局配置（mcp.json）保持原有优先级：{@code -D} &gt; 配置段 &gt; 默认。
+     * </p>
+     *
+     * @param object     配置对象，可为 null
+     * @param agentScope 是否按会话级优先级解析
+     * @return 模型 id；未配置返回空串
+     */
+    private static String optModel(JsonObject object, boolean agentScope) {
+        String fromConfig = trimToNull(JsonConfig.getNonBlankString(object, "model"));
+        if (agentScope && fromConfig != null) {
+            return fromConfig;
+        }
+        String fromProperty = trimToNull(System.getProperty("codex_model"));
+        if (fromProperty != null) {
+            return fromProperty;
+        }
+        return fromConfig == null ? "" : fromConfig;
+    }
+
+    /**
+     * 解析推理强度，优先级同 {@link #optModel(JsonObject, boolean)}。
+     *
+     * @param object     配置对象，可为 null
+     * @param agentScope 是否按会话级优先级解析
+     * @return 推理强度；未配置返回空串
+     */
+    private static String optEffort(JsonObject object, boolean agentScope) {
+        String fromConfig = trimToNull(JsonConfig.getNonBlankString(object, "effort"));
+        if (agentScope && fromConfig != null) {
+            return fromConfig;
+        }
+        String fromProperty = trimToNull(System.getProperty("codex_effort"));
+        if (fromProperty != null) {
+            return fromProperty;
+        }
+        return fromConfig == null ? "" : fromConfig;
     }
 
     private static String opt(JsonObject object, String key, String property, String def) {

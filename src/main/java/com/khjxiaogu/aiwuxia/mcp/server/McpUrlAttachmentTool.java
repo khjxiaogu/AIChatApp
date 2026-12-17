@@ -101,6 +101,6 @@ public final class McpUrlAttachmentTool {
 		};
 		return new ToolData(wrapped, urlTool.name, urlTool.description, urlTool.params, urlTool.presenter,
 				urlTool.async, urlTool.maxCalls, urlTool.sessionOnly, urlTool.orderSensitive, urlTool.paramLabels,
-				urlTool.optionalParams, Collections.emptyMap());
+				urlTool.optionalParams, Collections.emptyMap(), Collections.emptySet(), urlTool.quotaEstimator);
 	}
 }

@@ -18,7 +18,9 @@ package com.khjxiaogu.aiwuxia.llm.providers.deepseek;
  * <p>
  * {@link DeepseekModelProvider} 在检测到会话注册了 {@link #CLIENT_SEARCH_TOOL}
  * 时改用服务端工具，并把客户端搜索工具从 {@code tools} 里剔除；这一优化<b>只对
- * {@code deepseek-flash} 生效</b>，{@code deepseek-v4-pro} 仍走客户端的 {@code web_search}。
+ * {@code deepseek-flash} 生效</b>。{@code deepseek-v4-pro} 暂不支持内置工具
+ * （会话标题、服务端搜索、链接拉取），这类请求统一采用默认处理：搜索继续走客户端的
+ * {@code web_search}，标题改用便宜模型兜底生成，{@link #READ_URL} 保持不启用。
  * 另外官方不接受客户端工具的 {@code strict} 字段与联网工具同时出现
  * （会返回 400「{@code strict} cannot be used together with {@code deepseek_web_search}」），
  * 因此联网请求里的函数工具一律不下发该字段。

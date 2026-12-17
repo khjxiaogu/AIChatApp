@@ -1588,13 +1588,64 @@
                                 <td><span class="price-number">500</span><span class="price-sub">配额 / 次</span></td>
                                 <td><code>image_interrogate</code></td>
                             </tr>
+                            <tr>
+                                <td><span class="model-name">GPT 图像生成 · 快速档</span></td>
+                                <td>按张</td>
+                                <td><span class="price-number">100,000</span><span class="price-sub">基准配额 / 张</span></td>
+                                <td>按实际尺寸/质量缩放；成功生成才收费</td>
+                            </tr>
+                            <tr>
+                                <td><span class="model-name">GPT 图像生成 · 质量档</span></td>
+                                <td>按张</td>
+                                <td><span class="price-number">150,000</span><span class="price-sub">基准配额 / 张</span></td>
+                                <td>按实际尺寸/质量缩放；成功生成才收费</td>
+                            </tr>
                         </tbody>
                     </table>
+                </div>
+                <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--line);">
+                    <div style="font-weight:600; margin-bottom:6px;">估计 Token 消耗表</div>
+                    <div style="color:var(--muted); font-size:12px; line-height:1.75; margin-bottom:8px;">
+                        按输出 token 估算，以实际计费为准。
+                    </div>
+                    <div class="table-wrapper">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>尺寸</th>
+                                    <th>像素</th>
+                                    <th>low</th>
+                                    <th>high</th>
+                                    <th>xhigh</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td>864×1280（2:3）</td>
+                                    <td>1,105,920</td>
+                                    <td>137</td>
+                                    <td>1,193</td>
+                                    <td>2,137</td>
+                                </tr>
+                                <tr>
+                                    <td>1280×720（16:9）</td>
+                                    <td>921,600</td>
+                                    <td>106</td>
+                                    <td>947</td>
+                                    <td>1,683</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
                 </div>
                 <div class="footnote">
                     <div class="footnote-item">
                         <span class="asterisk">*</span>
-                        <span>图片生成按<strong>张</strong>计费，仅成功生成时计费；分辨率、采样步数、是否带参考图不影响单张价格。</span>
+                        <span><strong>SDXL 图片生成</strong>按<strong>张</strong>计费，仅成功生成时计费；分辨率、采样步数、是否带参考图不影响单张价格。</span>
+                    </div>
+                    <div class="footnote-item">
+                        <span class="asterisk">*</span>
+                        <span><strong>GPT 图像生成</strong>以 1280 长边、2:3、高质量为基准：快速档 100,000 配额，质量档 150,000 配额；基准价 4/5 为输出部分（按“像素数 × 质量系数”缩放），1/5 为图文输入部分，每多一张参考图输入部分再增加 1/5 基准价；实际扣除 = 输出价 × 生成张数 + 输入价，仅成功生成时计费。</span>
                     </div>
                     <div class="footnote-item">
                         <span class="asterisk">*</span>

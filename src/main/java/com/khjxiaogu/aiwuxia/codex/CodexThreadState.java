@@ -594,7 +594,7 @@ final class CodexThreadState {
         /** 提问的问题列表（仅 kind=question）。 */
         final JsonArray questions;
         /** 已答复标记，防止重复回包。 */
-        boolean answered;
+        volatile boolean answered;
 
         Pending(String taskId, String kind, JsonElement rpcId, String threadId, String turnId,
                 String title, String detail, String adminId, JsonArray options, JsonArray questions) {

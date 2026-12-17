@@ -144,6 +144,28 @@ public class AIRequest {
     public final float temperature;
     public final String prefix;
     /**
+     * 是否让官方在回答时顺带生成会话标题。
+     * <p>
+     * 开启后，支持该能力的提供商（DeepSeek 官方 API）会在请求体里带上
+     * {@code "title":{"enabled":true}}，并在响应结束时把标题放进
+     * {@link AIOutput#getTitle()}。官方要求这属于“顺带生成”的附加输出：
+     * </p>
+     * <ul>
+     *   <li>官方标题（{@code deepseek-flash}）不计费，也不需要额外请求；
+     *       {@code deepseek-v4-pro} 暂不支持内置工具（标题/搜索/拉取），这类请求改用兜底生成；</li>
+     *   <li>兜底生成会产生少量用量（已补记到本次输出，计费不漏）；</li>
+     *   <li>官方建议只在会话的<b>第一次请求</b>开启，拿到标题后就不再开启；</li>
+     *   <li>响应不一定带标题（例如被拒答或出错），调用方要自行兜底；</li>
+     *   <li>其它提供商没有该能力：它们的模型管理类会在整轮结束时用该系列最便宜的非推理模型、
+     *       JSON 输出补生成一次标题（见 {@code SessionTitleGenerator}），同样通过
+     *       {@link AIOutput#getTitle()} 提供。</li>
+     * </ul>
+     * <p>
+     * 何时开启、标题怎么用（展示、落库、覆盖已有标题）全部由调用方决定。
+     * </p>
+     */
+    public final boolean title;
+    /**
      * 本次请求的大致消费预算倍率，以 DeepSeek Flash 为基准 1。
      * <p>
      * 仅在没有模型 {@link #modelHint} 时参与路由：连接器会在支持该请求的提供商中选择
@@ -195,6 +217,7 @@ public class AIRequest {
         this.history=builder.history;
         this.format=builder.format;
         this.prefix=builder.prefix;
+        this.title=builder.title;
         this.budget=builder.budget;
         this.toolCallManager=builder.toolCallManager;
         this.storage=builder.storage;
@@ -232,6 +255,7 @@ public class AIRequest {
         this.maxToken = source.maxToken;
         this.temperature = source.temperature;
         this.prefix = source.prefix;
+        this.title = source.title;
         this.budget = source.budget;
         this.history = source.history;
         this.toolCallManager = source.toolCallManager;
@@ -365,6 +389,8 @@ public class AIRequest {
         private String modelHint=null;
         private String user="";
         private String prefix;
+        /** 是否请求官方顺带生成会话标题 */
+        private boolean title=false;
         /** 消费预算倍率，-1 表示不按预算路由 */
         private double budget=-1;
         Builder(String user){
@@ -487,6 +513,30 @@ public class AIRequest {
         public Builder prefix(String prefix) {
             this.prefix = prefix;
             return this;
+        }
+        /**
+         * 设置是否请求官方顺带生成会话标题。
+         * <p>
+         * 开启后支持该能力的提供商会在回答时顺带返回一个简短标题，调用方通过
+         * {@link AIOutput#getTitle()} 读取。官方建议只在会话的第一次请求开启；
+         * 官方标题不计费，其它提供商没有该能力时会用该系列最便宜的模型、关闭思维链、
+         * JSON 输出兜底生成（会产生少量用量，且可能缺失），需要调用方兜底。详见 {@link AIRequest#title}。
+         * </p>
+         *
+         * @param title true 表示请求标题
+         * @return 当前 Builder 实例
+         */
+        public Builder title(boolean title) {
+            this.title = title;
+            return this;
+        }
+        /**
+         * 便捷方法：请求官方顺带生成会话标题（等同 {@code title(true)}）。
+         *
+         * @return 当前 Builder 实例
+         */
+        public Builder enableTitle() {
+            return title(true);
         }
         /**
          * 设置消费预算倍率（以 DeepSeek Flash 为基准 1）。

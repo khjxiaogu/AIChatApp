@@ -32,7 +32,9 @@ public abstract class RespScheme {
 	public List<Choice> choices;
 	public abstract UsageIntf<?> getUsage();
 	public AIOutput toOutput(){
-		return new AIOutput.FilledAIOutput(new MutableMessageContents(choices.get(0).message.reasoning_content),choices.get(0).message.content,getUsage());
+		Choice.Message message=choices.get(0).message;
+		return new AIOutput.FilledAIOutput(new MutableMessageContents(message.reasoning_content),
+				message.content,getUsage(),message.title);
 
 	}
 }

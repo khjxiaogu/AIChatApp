@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPT 图像生成</title>
+<script>window.AIWUXIA_THEME_DEFAULT = 'day';</script>
+<script src="theme.js"></script>
+<link rel="stylesheet" href="page-common.css">
+<style>
+  :root {
+    --bg: var(--ui-bg);
+    --card: var(--ui-surface);
+    --text: var(--ui-text);
+    --muted: var(--ui-muted);
+    --line: var(--ui-border);
+    --primary: var(--ui-accent);
+    --danger: #dc2626;
+    --ok: #059669;
+  }
+  html:not(.day-mode) {
+    --danger: #f87171;
+    --ok: #34d399;
+  }
+  body { font-size: 14px; line-height: 1.6; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 16px 40px; }
+  .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+  .top h1 { font-size: 22px; margin: 0 0 4px; }
+  .top .sub { color: var(--muted); margin: 0; }
+  .layout { display: grid; grid-template-columns: minmax(320px, 410px) minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--ui-radius-lg);
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .card h2 { font-size: 15px; margin: 0 0 12px; border-left: 3px solid var(--primary); padding-left: 10px; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .field label { color: var(--muted); font-size: 12px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+  .transparent-row { margin-bottom: 12px; }
+  @media (max-width: 520px) {
+    .grid3 { grid-template-columns: 1fr 1fr; }
+  }
+  input, select, textarea, button {
+    font: inherit; color: var(--text); background: var(--card);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  }
+  textarea { min-height: 130px; resize: vertical; line-height: 1.6; }
+  input[type="checkbox"] { width: auto; }
+  .check { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: var(--muted); font-size: 13px; user-select: none; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .switch .slider {
+    width: 38px; height: 22px; border-radius: 999px; background: var(--line);
+    position: relative; transition: background .18s ease; flex: none;
+  }
+  .switch .slider::after {
+    content: ''; position: absolute; width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; top: 2px; left: 2px; transition: transform .18s ease;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .28);
+  }
+  .switch input:checked + .slider { background: var(--primary); }
+  .switch input:checked + .slider::after { transform: translateX(16px); }
+  .switch input:focus-visible + .slider { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .switch-text { user-select: none; }
+  button { cursor: pointer; }
+  button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  button.link { border: 0; background: transparent; color: var(--primary); padding: 0; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .status {
+    min-height: 22px; color: var(--muted); font-size: 13px; margin: 4px 0 12px;
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  .status.error { color: var(--danger); }
+  .status.ok { color: var(--ok); }
+  .spinner {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid var(--line); border-top-color: var(--primary);
+    animation: spin .8s linear infinite; display: none;
+  }
+  .busy .spinner { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .ref-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; margin-top: 8px; }
+  .ref-item { position: relative; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; aspect-ratio: 1; background: var(--bg); }
+  .ref-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .ref-item button {
+    position: absolute; right: 4px; top: 4px; padding: 0 6px; line-height: 20px;
+    border-radius: 5px; background: rgba(0,0,0,.6); color: #fff; border: 0; font-size: 12px;
+  }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+  .history-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  .history-item { display: flex; gap: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 8px; background: var(--bg); }
+  .history-thumb { width: 86px; height: 86px; border-radius: 8px; object-fit: cover; flex: none; cursor: zoom-in; background: var(--card); }
+  .history-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+  .history-prompt {
+    font-size: 13px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box;
+    -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-word;
+  }
+  .history-meta { color: var(--muted); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .history-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .history-actions button { padding: 2px 8px; font-size: 12px; }
+  .history-empty { color: var(--muted); text-align: center; padding: 18px 12px; }
+  .history-item--pending { border-color: rgba(59, 130, 246, .45); }
+  .history-item--failed { border-color: rgba(220, 38, 38, .45); }
+  .history-thumb--empty {
+    display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 20px; border: 1px dashed var(--line);
+  }
+  .history-error { color: var(--danger); font-size: 12px; }
+  .shot { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--bg); position: relative; }
+  .shot img { display: block; width: 100%; height: auto; cursor: zoom-in; }
+  .shot .open {
+    position: absolute; right: 8px; top: 8px; background: rgba(0,0,0,.55); color: #fff;
+    border: 0; border-radius: 6px; padding: 3px 8px; font-size: 12px; text-decoration: none;
+  }
+  .empty { color: var(--muted); text-align: center; padding: 42px 12px; }
+</style>
+</head>
+<body class="ui-body">
+<div class="wrap">
+  <div class="ui-head">
+    <h1 class="ui-title">GPT 图像生成</h1>
+    <div class="ui-head-actions">
+      <a class="ui-back" href="index" title="返回主页">
+        <span class="ui-back-icon" aria-hidden="true">←</span>返回主页
+      </a>
+      <button id="themeToggle" class="ui-theme-toggle" type="button">☀️ 白天</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="card">
+        <h2>生成参数</h2>
+        <div class="field">
+          <label for="prompt">画面提示词</label>
+          <textarea id="prompt" placeholder="例如：扬雨晴和归海枫站在校门口，傍晚。"></textarea>
+        </div>
+
+        <div class="field">
+          <label for="refFiles">参考图（可选）</label>
+          <input id="refFiles" type="file" accept="image/*" multiple>
+          <div class="actions">
+            <span class="hint" id="refInfo">未选择参考图</span>
+            <button id="clearRefs" type="button" class="link">清空</button>
+          </div>
+          <div id="refList" class="ref-list"></div>
+          <label class="switch" style="margin-top:8px;">
+            <input id="smartReference" type="checkbox" checked>
+            <span class="slider"></span>
+            <span class="switch-text">智能参考图</span>
+          </label>
+          <p class="hint">开启后根据提示词自动挑选内置参考图；手动上传的参考图仍会保留。内置参考图包括雪之本境、雾之本境、真恋的女性角色；高考恋爱一百天的学生角色。打开可能会有额外费用</p>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label for="speed">速度</label>
+            <select id="speed">
+              <option value="fast" selected>速度优先</option>
+              <option value="quality">质量优先</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="quality">质量</label>
+            <select id="quality">
+              <option value="low">低</option>
+              <option value="medium">中</option>
+              <option value="high" selected>高</option>
+              <option value="xhigh">极高</option>
+              <option value="max">最高</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="transparent-row">
+          <label class="switch">
+            <input id="transparent" type="checkbox">
+            <span class="slider"></span>
+            <span class="switch-text">透明背景</span>
+          </label>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label for="aspect">比例</label>
+            <select id="aspect">
+              <option value="1:1" selected>1:1</option>
+              <option value="16:9">16:9</option>
+              <option value="9:16">9:16</option>
+              <option value="4:3">4:3</option>
+              <option value="3:4">3:4</option>
+              <option value="3:2">3:2</option>
+              <option value="2:3">2:3</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="longEdge">长边像素</label>
+            <input id="longEdge" type="number" min="256" max="3840" step="16" value="1280">
+          </div>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label for="n">张数</label>
+            <input id="n" type="number" min="1" max="10" step="1" value="1">
+          </div>
+          <div class="field">
+            <label for="compression">压缩</label>
+            <select id="compression">
+              <option value="none" selected>无损 PNG</option>
+              <option value="low">高质量</option>
+              <option value="high">低质量</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="generate" class="primary" type="button">生成图片</button>
+          <span class="hint">按实际生成张数扣除，成功生成才扣</span>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>生成结果</h2>
+        <div id="status" class="status"><span class="spinner"></span><span id="statusText">等待生成</span></div>
+        <div id="gallery" class="gallery">
+          <div class="empty" id="empty">还没有生成结果。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>生成记录</h2>
+        <div class="actions" style="justify-content:space-between;">
+          <span class="hint" id="historyInfo">加载中…</span>
+          <button id="refreshHistory" class="link" type="button">刷新</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <div class="history-empty">加载中…</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var basePath = location.pathname.replace(/\/gptimage\/?$/, '');
+  var API_URL = basePath + '/gptimage/generate';
+  var API_HISTORY = basePath + '/gptimage/history';
+  var IMAGE_URL = basePath + '/painter/image?image_id=';
+
+  var promptEl = document.getElementById('prompt');
+  var refFilesEl = document.getElementById('refFiles');
+  var refInfoEl = document.getElementById('refInfo');
+  var refListEl = document.getElementById('refList');
+  var clearRefsBtn = document.getElementById('clearRefs');
+  var speedEl = document.getElementById('speed');
+  var qualityEl = document.getElementById('quality');
+  var aspectEl = document.getElementById('aspect');
+  var longEdgeEl = document.getElementById('longEdge');
+  var nEl = document.getElementById('n');
+  var compressionEl = document.getElementById('compression');
+  var transparentEl = document.getElementById('transparent');
+  var smartReferenceEl = document.getElementById('smartReference');
+  var generateBtn = document.getElementById('generate');
+  var statusEl = document.getElementById('status');
+  var statusText = document.getElementById('statusText');
+  var galleryEl = document.getElementById('gallery');
+  var emptyEl = document.getElementById('empty');
+  var themeBtn = document.getElementById('themeToggle');
+  var historyListEl = document.getElementById('historyList');
+  var historyInfoEl = document.getElementById('historyInfo');
+  var refreshHistoryBtn = document.getElementById('refreshHistory');
+  var historyRecords = [];
+  var historyTimer = null;
+
+  var refs = [];
+  var running = false;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function queryUid() {
+    var params = new URLSearchParams(location.search || '');
+    return params.get('uid') || params.get('userId') || '';
+  }
+
+  function describeNetworkError(error) {
+    if (!error) return '未知错误';
+    if (error.name === 'AbortError') return '请求超时，请稍后重试。';
+    var message = error.message || String(error);
+    if (/Failed to fetch|NetworkError|Load failed|fetch failed|Network request failed/i.test(message)) {
+      return '无法连接服务器。请确认服务已启动、网络正常，并检查页面地址是否可以访问。';
+    }
+    return message || '未知错误';
+  }
+
+  function describeHttpError(status, data) {
+    if (data && data.message) return data.message;
+    if (status === 400) return '请求参数不正确，请检查输入后重试。';
+    if (status === 401 || status === 403) return '没有访问权限，请重新登录或刷新页面。';
+    if (status === 402) return '配额不足，无法生成。';
+    if (status === 404) return '接口不存在，请确认服务版本与页面地址一致。';
+    if (status === 408) return '请求超时，请稍后重试。';
+    if (status === 413) return '请求内容过大，请减少参考图数量或图片尺寸。';
+    if (status === 429) return '请求过于频繁，请稍后重试。';
+    if (status >= 500) return '服务器暂时不可用，请稍后重试。';
+    return '请求失败（HTTP ' + status + '）。';
+  }
+
+  function fetchWithTimeout(url, options, timeoutMs) {
+    if (typeof AbortController === 'undefined') {
+      return fetch(url, options);
+    }
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    var opts = Object.assign({}, options || {}, { signal: controller.signal });
+    return fetch(url, opts).finally(function () { clearTimeout(timer); });
+  }
+
+  function syncThemeButton() {
+    var day = !!(window.AIWuxiaTheme && AIWuxiaTheme.isDay());
+    if (!themeBtn) return;
+    themeBtn.textContent = day ? '☀️ 白天' : '🌙 黑夜';
+    themeBtn.title = day ? '切换到黑夜模式' : '切换到白天模式';
+    themeBtn.setAttribute('aria-pressed', day ? 'true' : 'false');
+  }
+
+  function setStatus(text, kind, busy) {
+    statusText.textContent = text;
+    statusEl.className = 'status' + (kind ? ' ' + kind : '');
+    statusEl.classList.toggle('busy', !!busy);
+  }
+
+  function setRunning(on) {
+    running = on;
+    generateBtn.disabled = on;
+    generateBtn.textContent = on ? '生成中…' : '生成图片';
+    statusEl.classList.toggle('busy', on);
+  }
+
+  function readAsDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(reader.result); };
+      reader.onerror = function () { reject(new Error('读取图片失败：' + file.name)); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function renderRefs() {
+    refListEl.innerHTML = '';
+    refs.forEach(function (ref, index) {
+      var box = document.createElement('div');
+      box.className = 'ref-item';
+      var img = document.createElement('img');
+      img.src = ref.dataUrl;
+      img.alt = ref.name || ('参考图 ' + (index + 1));
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = '×';
+      del.title = '移除';
+      del.addEventListener('click', function () {
+        refs.splice(index, 1);
+        renderRefs();
+      });
+      box.appendChild(img);
+      box.appendChild(del);
+      refListEl.appendChild(box);
+    });
+    refInfoEl.textContent = refs.length ? ('已选择 ' + refs.length + ' 张参考图') : '未选择参考图';
+  }
+
+  async function addFiles(files) {
+    var list = Array.prototype.slice.call(files || []);
+    if (!list.length) return;
+    var remaining = 16 - refs.length;
+    if (remaining <= 0) {
+      setStatus('参考图最多 16 张', 'error', false);
+      return;
+    }
+    for (var i = 0; i < list.length && refs.length < 16; i++) {
+      var file = list[i];
+      if (!file.type || file.type.indexOf('image/') !== 0) {
+        setStatus('只能选择图片文件：' + file.name, 'error', false);
+        continue;
+      }
+      if (file.size > 50 * 1024 * 1024) {
+        setStatus('单张参考图不能超过 50MB：' + file.name, 'error', false);
+        continue;
+      }
+      try {
+        var dataUrl = await readAsDataUrl(file);
+        refs.push({ name: file.name, dataUrl: dataUrl });
+      } catch (e) {
+        setStatus(e.message, 'error', false);
+      }
+    }
+    renderRefs();
+  }
+
+  function showImages(ids, charged, label) {
+    galleryEl.innerHTML = '';
+    if (!ids.length) {
+      galleryEl.appendChild(emptyEl);
+      emptyEl.style.display = '';
+      emptyEl.textContent = '没有可显示的图片。';
+      return;
+    }
+    emptyEl.style.display = 'none';
+    ids.forEach(function (id) {
+      var url = IMAGE_URL + encodeURIComponent(id);
+      var box = document.createElement('div');
+      box.className = 'shot';
+      var img = document.createElement('img');
+      img.src = url;
+      img.alt = '生成结果';
+      img.loading = 'lazy';
+      img.addEventListener('click', function () { window.open(url, '_blank', 'noopener'); });
+      var open = document.createElement('a');
+      open.className = 'open';
+      open.href = url;
+      open.target = '_blank';
+      open.rel = 'noopener';
+      open.textContent = '打开';
+      box.appendChild(img);
+      box.appendChild(open);
+      galleryEl.appendChild(box);
+    });
+    var prefix = label || '生成完成';
+    if (charged != null && Number(charged) > 0) {
+      setStatus(prefix + '，扣除 ' + Number(charged).toLocaleString() + ' 配额', 'ok', false);
+    } else {
+      setStatus(prefix, 'ok', false);
+    }
+  }
+
+  function formatTime(value) {
+    if (!value) return '';
+    try {
+      return new Date(Number(value)).toLocaleString();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function qualityLabel(value) {
+    switch (value) {
+      case 'low': return '低';
+      case 'medium': return '中';
+      case 'high': return '高';
+      case 'xhigh': return '极高';
+      case 'max': return '最高';
+      default: return value || '';
+    }
+  }
+
+  function setSelectValue(select, value) {
+    if (!select || !value) return;
+    for (var i = 0; i < select.options.length; i++) {
+      if (select.options[i].value === value) {
+        select.value = value;
+        return;
+      }
+    }
+  }
+
+  function renderHistory() {
+    if (historyTimer) {
+      clearTimeout(historyTimer);
+      historyTimer = null;
+    }
+    historyListEl.innerHTML = '';
+    if (!historyRecords.length) {
+      historyListEl.innerHTML = '<div class="history-empty">暂无记录。</div>';
+      historyInfoEl.textContent = '当前账户暂无记录';
+      return;
+    }
+    historyInfoEl.textContent = '共 ' + historyRecords.length + ' 条记录';
+    var hasPending = false;
+    historyRecords.forEach(function (record) {
+      var ids = Array.isArray(record.images) ? record.images : [];
+      var status = record.status || 'success';
+      if (status === 'pending') hasPending = true;
+      var item = document.createElement('div');
+      item.className = 'history-item history-item--' + status;
+
+      var thumb;
+      if (ids.length) {
+        thumb = document.createElement('img');
+        thumb.className = 'history-thumb';
+        thumb.loading = 'lazy';
+        thumb.alt = '历史生成';
+        thumb.src = IMAGE_URL + encodeURIComponent(ids[0]);
+        thumb.addEventListener('click', function () { showHistoryImages(record); });
+      } else {
+        thumb = document.createElement('div');
+        thumb.className = 'history-thumb history-thumb--empty';
+        thumb.textContent = status === 'failed' ? '!' : '…';
+      }
+
+      var main = document.createElement('div');
+      main.className = 'history-main';
+
+      var prompt = document.createElement('div');
+      prompt.className = 'history-prompt';
+      prompt.textContent = record.prompt || '（无提示词）';
+
+      var meta = document.createElement('div');
+      meta.className = 'history-meta';
+      var parts = [];
+      if (record.createdAt) parts.push(formatTime(record.createdAt));
+      if (status === 'pending') {
+        parts.push('生成中…');
+      } else if (status === 'failed') {
+        parts.push('生成失败');
+      } else {
+        parts.push(ids.length + ' 张');
+      }
+      if (record.charged > 0) parts.push(Number(record.charged).toLocaleString() + ' 配额');
+      meta.textContent = parts.join(' · ');
+
+      var opts = record.options || {};
+      var optionBits = [];
+      if (opts.speed) optionBits.push(opts.speed === 'fast' ? '速度优先' : '质量优先');
+      if (opts.quality) optionBits.push('质量 ' + qualityLabel(opts.quality));
+      if (opts.aspect_ratio) optionBits.push(opts.aspect_ratio);
+      if (opts.long_edge) optionBits.push('长边 ' + opts.long_edge);
+      if (opts.compression) {
+        optionBits.push(opts.compression === 'none' ? '无损'
+          : (opts.compression === 'low' ? '高质量' : '低质量'));
+      }
+      var optionLine = document.createElement('div');
+      optionLine.className = 'history-meta';
+      optionLine.textContent = optionBits.join(' · ');
+
+      var actions = document.createElement('div');
+      actions.className = 'history-actions';
+      if (ids.length) {
+        var view = document.createElement('button');
+        view.type = 'button';
+        view.textContent = '查看';
+        view.addEventListener('click', function () { showHistoryImages(record); });
+        actions.appendChild(view);
+      }
+      var reuse = document.createElement('button');
+      reuse.type = 'button';
+      reuse.textContent = '复用';
+      reuse.addEventListener('click', function () { restoreHistory(record); });
+      actions.appendChild(reuse);
+
+      main.appendChild(prompt);
+      main.appendChild(meta);
+      if (status === 'failed' && record.error) {
+        var errorLine = document.createElement('div');
+        errorLine.className = 'history-error';
+        errorLine.textContent = record.error;
+        main.appendChild(errorLine);
+      }
+      if (optionLine.textContent) main.appendChild(optionLine);
+      main.appendChild(actions);
+      item.appendChild(thumb);
+      item.appendChild(main);
+      historyListEl.appendChild(item);
+    });
+    // 还有 pending 记录时自动刷新，生成完成后记录会变成成功/失败
+    if (hasPending) {
+      historyTimer = setTimeout(loadHistory, 3000);
+    }
+  }
+
+  async function loadHistory() {
+    historyInfoEl.textContent = '加载中…';
+    try {
+      var uid = queryUid() || 'undefined';
+      var res = await fetchWithTimeout(API_HISTORY + '?uid=' + encodeURIComponent(uid), {}, 15000);
+      var text = await res.text();
+      var data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+      if (!res.ok) {
+        throw new Error(describeHttpError(res.status, data));
+      }
+      if (!data) {
+        throw new Error('服务器返回内容无法解析。');
+      }
+      if (data.code !== 0) {
+        throw new Error(data.message || '生成记录读取失败。');
+      }
+      historyRecords = Array.isArray(data.records) ? data.records : [];
+      renderHistory();
+    } catch (e) {
+      historyRecords = [];
+      var message = describeNetworkError(e);
+      historyListEl.innerHTML = '<div class="history-empty">生成记录加载失败：' + esc(message) + '</div>';
+      historyInfoEl.textContent = '加载失败';
+    }
+  }
+
+  function showHistoryImages(record) {
+    var ids = Array.isArray(record.images) ? record.images : [];
+    showImages(ids, record.charged, '历史记录');
+    galleryEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function restoreHistory(record) {
+    var opts = record.options || {};
+    promptEl.value = record.prompt || '';
+    setSelectValue(speedEl, opts.speed);
+    setSelectValue(qualityEl, opts.quality);
+    setSelectValue(aspectEl, opts.aspect_ratio);
+    setSelectValue(compressionEl, opts.compression);
+    var longEdge = parseInt(opts.long_edge, 10);
+    if (isFinite(longEdge) && longEdge >= 256 && longEdge <= 3840) {
+      longEdgeEl.value = longEdge;
+    }
+    var count = parseInt(opts.n, 10);
+    if (isFinite(count) && count >= 1 && count <= 10) {
+      nEl.value = count;
+    }
+    transparentEl.checked = !!opts.transparent;
+    smartReferenceEl.checked = opts.smart_reference !== false;
+    setStatus('已载入历史参数', 'ok', false);
+    promptEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  async function generate() {
+    if (running) return;
+    var uid = queryUid() || 'undefined';
+    var prompt = (promptEl.value || '').trim();
+    if (!prompt) {
+      setStatus('请填写画面提示词', 'error', false);
+      promptEl.focus();
+      return;
+    }
+    var longEdge = parseInt(longEdgeEl.value, 10);
+    if (!isFinite(longEdge) || longEdge < 256 || longEdge > 3840) {
+      setStatus('长边像素需在 256 到 3840 之间', 'error', false);
+      return;
+    }
+    var count = parseInt(nEl.value, 10);
+    if (!isFinite(count) || count < 1 || count > 10) {
+      setStatus('张数需在 1 到 10 之间', 'error', false);
+      return;
+    }
+
+    setRunning(true);
+    setStatus('正在生成图片…', '', true);
+    try {
+      var payload = {
+        uid: uid,
+        prompt: prompt,
+        speed: speedEl.value,
+        quality: qualityEl.value,
+        long_edge: longEdge,
+        aspect_ratio: aspectEl.value,
+        n: count,
+        compression: compressionEl.value,
+        transparent: !!(transparentEl.checked),
+        smart_reference: !!(smartReferenceEl.checked),
+        references: refs.map(function (r) { return r.dataUrl; })
+      };
+      var res = await fetchWithTimeout(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }, 10 * 60 * 1000);
+      var text = await res.text();
+      var data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+      if (!res.ok) {
+        setStatus(describeHttpError(res.status, data), 'error', false);
+        return;
+      }
+      if (!data) {
+        setStatus('服务器返回内容无法解析，请稍后重试。', 'error', false);
+        return;
+      }
+      if (data.code !== 0) {
+        setStatus(data.message || '生成失败，请稍后重试。', 'error', false);
+        return;
+      }
+      var ids = Array.isArray(data.images) ? data.images : [];
+      showImages(ids, data.charged);
+      if (ids.length) loadHistory();
+    } catch (e) {
+      setStatus('生成失败：' + describeNetworkError(e), 'error', false);
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  refFilesEl.addEventListener('change', function () {
+    addFiles(refFilesEl.files);
+    refFilesEl.value = '';
+  });
+  clearRefsBtn.addEventListener('click', function () {
+    refs = [];
+    renderRefs();
+  });
+  generateBtn.addEventListener('click', generate);
+  promptEl.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') generate();
+  });
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      if (window.AIWuxiaTheme) AIWuxiaTheme.toggle();
+      syncThemeButton();
+    });
+  }
+  refreshHistoryBtn.addEventListener('click', loadHistory);
+  syncThemeButton();
+  renderRefs();
+  loadHistory();
+})();
+</script>
+</body>
+</html>

@@ -1,5 +1,6 @@
 package com.khjxiaogu.aiwuxia.mcp.server;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -28,6 +29,12 @@ import com.khjxiaogu.webserver.web.lowlayer.Request;
 import com.khjxiaogu.webserver.web.lowlayer.Response;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.handler.codec.DecoderException;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
+import io.netty.handler.codec.http.multipart.FileUpload;
+import io.netty.handler.codec.http.multipart.HttpPostRequestDecoder;
+import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 
 /**
  * MCP 服务端的 HTTP 传输层（Streamable HTTP）与令牌管理 API。
@@ -39,8 +46,8 @@ import io.netty.buffer.ByteBuf;
  *   <li>{@code /aichat/mcp}：MCP JSON-RPC 端点。POST 处理请求，GET/DELETE 按协议返回 405/200；</li>
  *   <li>{@code /aichat/mcp/token}、{@code /aichat/mcp/token/revoke}、{@code /aichat/mcp/token/delete}：令牌创建/列表/吊销/删除；</li>
  *   <li>{@code /aichat/mcp/usage}：消费记录查询；{@code /aichat/mcp/usage/charts}：按工具类型与按日的图表聚合；</li>
- *   <li>{@code /aichat/mcp/upload}：用 MCP 工具签发的临时令牌上传文件到 MCP 存储（原始字节，
- *       保留期默认 6 小时）；</li>
+ *   <li>{@code /aichat/mcp/upload}：用 MCP 工具签发的临时令牌上传文件到 MCP 存储（原始字节或 multipart 表单，
+ *       保留期默认 24 小时）；</li>
  *   <li>{@code /aichat/mcp/media?file_id=...}：MCP 生成内容的统一访问入口（图片、语音等）；
  *       id 由服务端生成，客户端拿到后原样回传即可；过期文件拒绝访问；</li>
  *   <li>{@code /aichat/mcp/status}、{@code /aichat/mcp/tools}：统计与工具列表；</li>
@@ -88,6 +95,8 @@ public class McpServerEndpoint implements CallBack {
     public static final String UPLOAD_MAX_MB_PROPERTY = "mcpUploadMaxMb";
     /** 默认上传大小上限：64 MiB。 */
     private static final long DEFAULT_UPLOAD_MAX_BYTES = 64L * 1024L * 1024L;
+    /** multipart 请求可以额外携带的表单字段、头部和分隔符大小。 */
+    private static final long MULTIPART_OVERHEAD_BYTES = 1024L * 1024L;
     /**
      * 是否开放令牌/用量等管理接口。
      * <p>
@@ -601,7 +610,7 @@ public class McpServerEndpoint implements CallBack {
     /**
      * 上传文件到 MCP 存储。
      * <p>
-     * 只接受通过 {@code mcp_upload_token} 签发的临时令牌；请求体为文件原始字节。
+     * 只接受通过 {@code mcp_upload_token} 签发的临时令牌，支持文件原始字节和 multipart 单文件表单。
      * 上传成功后登记到用户名下，返回 {@code file_id} 与 {@code url_template}。
      * </p>
      */
@@ -623,18 +632,52 @@ public class McpServerEndpoint implements CallBack {
             return;
         }
         ByteBuf body = request.getBody();
-        int size = body == null ? 0 : body.readableBytes();
-        if (size <= 0) {
-            writeJson(response, 400, failure("请求体为空：请直接上传文件原始字节"));
+        int bodySize = body == null ? 0 : body.readableBytes();
+        if (bodySize <= 0) {
+            writeJson(response, 400, failure("请求体为空：请上传文件"));
             return;
         }
+        String filename = trimToNull(query(request, "filename"));
+        String requestType = trimToNull(request.getHeaders().get(HttpHeaderNames.CONTENT_TYPE));
+        String mediaType = requestType == null ? "" : requestType.split(";", 2)[0].trim();
+        boolean multipart = HttpHeaderValues.MULTIPART_FORM_DATA.toString().equalsIgnoreCase(mediaType);
         long maxBytes = maxUploadBytes();
-        if (size > maxBytes) {
-            writeJson(response, 413, failure("文件过大：上限 " + (maxBytes / (1024L * 1024L)) + " MiB"));
+        if (bodySize > maxBytes + (multipart ? MULTIPART_OVERHEAD_BYTES : 0L)) {
+            writeUploadTooLarge(response, maxBytes);
             return;
         }
-        byte[] data = new byte[size];
-        body.getBytes(body.readerIndex(), data);
+        byte[] data;
+        if (multipart) {
+            HttpPostRequestDecoder decoder = null;
+            try {
+                decoder = request.getFullPost();
+                FileUpload file = singleMultipartFile(decoder);
+                if (file == null || file.length() == 0) {
+                    writeJson(response, 400, failure("multipart 表单必须包含一个完整且非空的文件"));
+                    return;
+                }
+                if (file.length() > maxBytes) {
+                    writeUploadTooLarge(response, maxBytes);
+                    return;
+                }
+                data = file.get();
+                if (filename == null) {
+                    filename = trimToNull(file.getFilename());
+                }
+                requestType = trimToNull(file.getContentType());
+            } catch (DecoderException | IllegalArgumentException | IndexOutOfBoundsException | IOException ex) {
+                writeJson(response, 400, failure("无法解析 multipart 表单，请检查 boundary 和文件字段"));
+                return;
+            } finally {
+                if (decoder != null) {
+                    decoder.destroy();
+                }
+            }
+        } else {
+            data = new byte[bodySize];
+            body.getBytes(body.readerIndex(), data);
+        }
+        int size = data.length;
         long now = System.currentTimeMillis();
         int cost = uploadCost(size);
         McpAccessTokenStore.Token token = entry.token;
@@ -654,8 +697,6 @@ public class McpServerEndpoint implements CallBack {
                 return;
             }
         }
-        String filename = trimToNull(query(request, "filename"));
-        String requestType = trimToNull(request.getHeaders().get("Content-Type"));
         try {
             String id = mediaStorage.uploadIfNotExists(data, uploadExtension(filename, requestType), null);
             String storageKey = ObjectId.toHexResolved(id);
@@ -671,7 +712,7 @@ public class McpServerEndpoint implements CallBack {
                     contentType = detected;
                 }
             } catch (Throwable ignored) {
-                // 类型识别失败时退回请求头里的 Content-Type
+                // 类型识别失败时退回上传文件的 Content-Type
             }
             long expiresAt = now + fileRegistry.getRetentionMs();
             fileRegistry.registerUpload(uid, fullId, storageKey, size, contentType, filename, now, expiresAt);
@@ -696,6 +737,27 @@ public class McpServerEndpoint implements CallBack {
             }
             writeJson(response, 500, failure("文件上传失败：" + (ex.getMessage() == null ? "未知错误" : ex.getMessage())));
         }
+    }
+
+    /** 只接受一个文件字段，普通表单字段不参与存储。 */
+    private static FileUpload singleMultipartFile(HttpPostRequestDecoder decoder) {
+        if (!decoder.isMultipart() || decoder.currentPartialHttpData() != null) {
+            return null;
+        }
+        FileUpload file = null;
+        for (InterfaceHttpData part : decoder.getBodyHttpDatas()) {
+            if (part instanceof FileUpload) {
+                if (file != null) {
+                    return null;
+                }
+                file = (FileUpload) part;
+            }
+        }
+        return file;
+    }
+
+    private void writeUploadTooLarge(Response response, long maxBytes) {
+        writeJson(response, 413, failure("文件过大：上限 " + (maxBytes / (1024L * 1024L)) + " MiB"));
     }
 
     /** 归一化服务基址：去空白与末尾斜杠；null 返回空串。 */

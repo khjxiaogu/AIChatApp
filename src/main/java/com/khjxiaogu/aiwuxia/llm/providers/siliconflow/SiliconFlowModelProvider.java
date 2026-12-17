@@ -39,6 +39,7 @@ import com.google.gson.JsonSerializer;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.AIOutput.StreamedAIOutput;
 import com.khjxiaogu.aiwuxia.llm.AIRequest;
+import com.khjxiaogu.aiwuxia.llm.SessionTitleGenerator;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.ModelCategory;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.MultimodalType;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.ReasoningStrength;
@@ -81,7 +82,11 @@ public class SiliconFlowModelProvider implements ModelProvider{
 	public AIOutput execute(ExecutorService exec,AIRequest request) throws IOException {
 		//if(request.stream) {
 		//deepseek:总是使用流式来加速网络
-		return sendAIStreamedRequest(exec,request);
+		AIOutput output = sendAIStreamedRequest(exec,request);
+		// SiliconFlow 没有官方 title 能力：需要时用该系列最便宜的非推理档（DeepSeek-V3.2）、
+		// 关闭思维链补生成
+		SessionTitleGenerator.attach(output, request, this, "silicon/deepseek3.2");
+		return output;
 		//}
 		//return sendAIRequest(request).toOutput();
 	}

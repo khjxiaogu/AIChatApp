@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -76,6 +77,10 @@ public final class CodexService implements Closeable {
 
     /** threadId -> 线程状态。 */
     private final Map<String, CodexThreadState> threads = new LinkedHashMap<>();
+    /** 仅用于审批路由。原生子线程不进入可操作线程列表，也不覆盖父线程的轮次和输出。 */
+    private final Map<String, String> approvalParents = new ConcurrentHashMap<>();
+    /** 尚在查找父线程的审批请求，收到 resolved 或断线时撤销，避免迟到的审批发给用户。 */
+    private final Map<String, JsonObject> locatingApprovals = new ConcurrentHashMap<>();
     /** 归属键 -> 默认 threadId。 */
     private final Map<String, String> ownerDefault = new LinkedHashMap<>();
     /** taskId -> 待处理交互。 */
@@ -86,6 +91,8 @@ public final class CodexService implements Closeable {
     private final Map<String, TurnTimer> turnTimers = new java.util.concurrent.ConcurrentHashMap<>();
     /** 归属键 -> 审批管理员。 */
     private final Map<String, List<String>> ownerAdmin = new LinkedHashMap<>();
+    private final Map<String, CodexApprovalBridge> ownerBridges = new ConcurrentHashMap<>();
+    private final Map<String, CodexReviewHandler> ownerReviewHandlers = new ConcurrentHashMap<>();
     /** 已打印“对话开始”的轮次，避免 send / turn started 重复。 */
     private final java.util.Set<String> loggedTurnStarts = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** 轮次开始时间，用于结束日志耗时。 */
@@ -95,6 +102,16 @@ public final class CodexService implements Closeable {
     /** 归属键 → Codex 项目名/项目 id（多 agent 里每个用户可不同）。 */
     private final Map<String, String> ownerProject = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, String> ownerProjectId = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 归属键 → 该会话配置的模型（来自 agents.json/multi.json；没有条目表示不指定）。 */
+    private final Map<String, String> ownerModel = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 归属键 → 该会话配置的推理强度；没有条目表示不指定。 */
+    private final Map<String, String> ownerEffort = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 归属键 → 运行时覆盖的模型（MCP 工具写入，落盘；优先级高于会话配置）。 */
+    private final Map<String, String> ownerOverrideModel = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 归属键 → 运行时覆盖的推理强度（落盘）。 */
+    private final Map<String, String> ownerOverrideEffort = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 归属键 → 允许 codex_model 切换的模型（来自会话配置；没有条目表示不限制）。 */
+    private final Map<String, List<String>> ownerAllowedModels = new java.util.concurrent.ConcurrentHashMap<>();
     /** 归属键 → 是否开放审核权限（允许 AI 指定建议审核人）。 */
     private final Map<String, Boolean> ownerOpenApproval = new LinkedHashMap<>();
 
@@ -123,6 +140,7 @@ public final class CodexService implements Closeable {
     public CodexService(CodexConfig config, ObjectStorageProvider storage) {
         this.config = config;
         this.storage = storage;
+        log("审批路由=agent-v2，加载位置=" + CodexService.class.getResource("CodexService.class"));
         this.stateFile = new File(config.dataFolder, "threads.json");
         this.scheduler = Executors.newScheduledThreadPool(2, runnable -> {
             Thread thread = new Thread(runnable, "codex-service");
@@ -170,6 +188,27 @@ public final class CodexService implements Closeable {
         this.bridge = bridge;
     }
 
+    /** QQ 各连接器共享进程，但每个会话必须用自己的机器人发审批。 */
+    public void setOwnerApprovalBridge(String owner, CodexApprovalBridge sender) {
+        if (owner != null && sender != null) {
+            ownerBridges.put(owner, sender);
+        }
+    }
+
+    public void setOwnerReviewHandler(String owner, CodexReviewHandler handler) {
+        if (owner != null && handler != null) {
+            ownerReviewHandlers.put(owner, handler);
+        }
+    }
+
+    private CodexApprovalBridge bridgeFor(CodexThreadState state) {
+        return state == null || state.owner == null ? null : ownerBridges.getOrDefault(state.owner, bridge);
+    }
+
+    private CodexReviewHandler reviewFor(CodexThreadState state) {
+        return state == null || state.owner == null ? null : ownerReviewHandlers.getOrDefault(state.owner, reviewHandler);
+    }
+
     /** 设置对话 AI 预审回调；未设置时审批直接转人工。 */
     public void setReviewHandler(CodexReviewHandler reviewHandler) {
         this.reviewHandler = reviewHandler;
@@ -194,6 +233,250 @@ public final class CodexService implements Closeable {
         if (projectId != null && !projectId.trim().isEmpty()) {
             ownerProjectId.put(owner, projectId.trim());
         }
+    }
+
+    /**
+     * 设置某个归属键**来自配置**的模型（多 agent 里每个用户可不同）。
+     * <p>
+     * 只影响该归属键自己的线程：新建线程时传给 {@code thread/start}，续聊时传给
+     * {@code thread/resume}，每轮投递时传给 {@code turn/start}（该覆盖是粘性的，
+     * 所以每轮都显式带，配置改了下一轮就生效）。运行时用
+     * {@link #setOwnerOverride(String, String, String)} 改的覆盖优先级更高。
+     * </p>
+     *
+     * @param owner 归属键
+     * @param model 模型 id，例如 {@code gpt-6.3-astra}；null/空串表示清除配置值
+     */
+    public void setOwnerModel(String owner, String model) {
+        if (owner == null) {
+            return;
+        }
+        String value = model == null ? "" : model.trim();
+        if (value.isEmpty()) {
+            ownerModel.remove(owner);
+        } else {
+            ownerModel.put(owner, value);
+        }
+    }
+
+    /**
+     * 设置某个归属键**来自配置**的推理强度（low / medium / high / ultra）。
+     *
+     * @param owner  归属键
+     * @param effort 推理强度；null/空串表示清除配置值
+     */
+    public void setOwnerEffort(String owner, String effort) {
+        if (owner == null) {
+            return;
+        }
+        String value = effort == null ? "" : effort.trim();
+        if (value.isEmpty()) {
+            ownerEffort.remove(owner);
+        } else {
+            ownerEffort.put(owner, value);
+        }
+    }
+
+    /**
+     * 设置某个归属键允许 {@code codex_model} 工具切换的模型（多 agent 里每个会话可不同）。
+     * <p>
+     * 限制只来自配置（{@code agents.json}/{@code multi.json} 的 {@code codex.models}），
+     * 代码不内置默认列表；空/不配置表示不限制（工具仍只认三档）。
+     * </p>
+     *
+     * @param owner  归属键
+     * @param models 允许的官方 id 列表；null/空表示不限制
+     */
+    public void setOwnerAllowedModels(String owner, List<String> models) {
+        if (owner == null) {
+            return;
+        }
+        if (models == null || models.isEmpty()) {
+            ownerAllowedModels.remove(owner);
+        } else {
+            ownerAllowedModels.put(owner,
+                    java.util.Collections.unmodifiableList(new ArrayList<>(models)));
+        }
+    }
+
+    /** 该归属键允许 {@code codex_model} 切换的模型；null/空表示不限制。 */
+    public List<String> getOwnerAllowedModels(String owner) {
+        return owner == null ? null : ownerAllowedModels.get(owner);
+    }
+
+    /**
+     * 运行时修改某个归属键的模型/推理强度（MCP 工具用）。
+     * <p>
+     * 覆盖值写入 {@code threads.json} 的 {@code ownerOverrides}，重启后仍然生效，
+     * 且优先级高于会话配置；用 {@link #clearOwnerOverride(String)} 或传空串清除。
+     * 改动对已有线程的下一轮生效（新建线程、续聊立即生效）。
+     * </p>
+     *
+     * @param owner  归属键
+     * @param model  模型 id；null 表示本次不改，空串表示清除该覆盖
+     * @param effort 推理强度；null 表示本次不改，空串表示清除该覆盖
+     * @return 修改后的模型信息
+     */
+    public JsonObject setOwnerOverride(String owner, String model, String effort) {
+        if (owner == null || owner.trim().isEmpty()) {
+            return error("缺少归属键");
+        }
+        if (model != null) {
+            String value = model.trim();
+            String canonical = value.isEmpty() ? "" : CodexModels.resolve(value);
+            if (!value.isEmpty() && canonical == null) {
+                return error("不支持的模型 id；请先调用 codex_models 查看当前会话可用的模型");
+            }
+            List<String> allowed = ownerAllowedModels.get(owner);
+            if (!canonical.isEmpty() && allowed != null && !allowed.isEmpty()
+                    && !allowed.contains(canonical)) {
+                return error("该会话不允许这个模型；可用模型请调用 codex_models 查询");
+            }
+            if (canonical.isEmpty()) {
+                ownerOverrideModel.remove(owner);
+            } else {
+                ownerOverrideModel.put(owner, canonical);
+            }
+        }
+        if (effort != null) {
+            String value = effort.trim();
+            if (value.isEmpty()) {
+                ownerOverrideEffort.remove(owner);
+            } else {
+                ownerOverrideEffort.put(owner, value);
+            }
+        }
+        saveState();
+        log("会话模型覆盖 " + owner + " → model=" + (modelFor(owner).isEmpty() ? "默认" : modelFor(owner))
+                + "，effort=" + (effortFor(owner).isEmpty() ? "默认" : effortFor(owner)));
+        return ownerModelInfo(owner);
+    }
+
+    /**
+     * 清除某个归属键的运行时模型覆盖，回到会话配置（MCP 工具 reset 用）。
+     *
+     * @param owner 归属键
+     * @return 清除后的模型信息
+     */
+    public JsonObject clearOwnerOverride(String owner) {
+        if (owner == null || owner.trim().isEmpty()) {
+            return error("缺少归属键");
+        }
+        ownerOverrideModel.remove(owner);
+        ownerOverrideEffort.remove(owner);
+        saveState();
+        log("已清除会话模型覆盖 " + owner + "，回落到配置");
+        return ownerModelInfo(owner);
+    }
+
+    /**
+     * 枚举某个归属键可用的 Codex 模型（供 {@code codex_models} 工具返回）。
+     * <p>
+     * 来源：会话配置里配了 {@code codex.models} 就返回该列表；没配则返回代码支持的三档枚举。
+     * 每项带 {@code id} / {@code name} / {@code current}，当前模型用 {@code current_model} 标出。
+     * </p>
+     *
+     * @param owner 归属键
+     * @return 模型枚举
+     */
+    public JsonObject ownerModels(String owner) {
+        String key = owner == null ? "" : owner;
+        List<String> allowed = getOwnerAllowedModels(key);
+        boolean restricted = allowed != null && !allowed.isEmpty();
+        List<String> ids = restricted ? allowed : CodexModels.ids();
+        String current = modelFor(key);
+        JsonObject json = new JsonObject();
+        json.addProperty("ok", true);
+        json.addProperty("owner", key);
+        json.addProperty("restricted", restricted);
+        json.addProperty("source", restricted ? "config" : "builtin");
+        JsonArray models = new JsonArray();
+        for (String id : ids) {
+            JsonObject item = new JsonObject();
+            item.addProperty("id", id);
+            item.addProperty("name", CodexModels.display(id));
+            item.addProperty("current", id.equals(current));
+            models.add(item);
+        }
+        json.add("models", models);
+        json.addProperty("current_model", current);
+        json.addProperty("hint", "codex_model 的 model 参数只能填 models 里的 id；"
+                + "除非用户明确要求，否则不要改模型");
+        return json;
+    }
+
+    /**
+     * 查看某个归属键当前的模型来源与生效值。
+     *
+     * @param owner 归属键
+     * @return 模型信息（{@code model}/{@code effort} 为生效值，空串表示 Codex 默认）
+     */
+    public JsonObject ownerModelInfo(String owner) {
+        String key = owner == null ? "" : owner;
+        JsonObject json = new JsonObject();
+        json.addProperty("ok", true);
+        json.addProperty("owner", key);
+        json.addProperty("model", modelFor(key));
+        json.addProperty("effort", effortFor(key));
+        json.addProperty("override_model", key.isEmpty() || ownerOverrideModel.get(key) == null ? ""
+                : ownerOverrideModel.get(key));
+        json.addProperty("override_effort", key.isEmpty() || ownerOverrideEffort.get(key) == null ? ""
+                : ownerOverrideEffort.get(key));
+        json.addProperty("config_model", key.isEmpty() || ownerModel.get(key) == null ? "" : ownerModel.get(key));
+        json.addProperty("config_effort", key.isEmpty() || ownerEffort.get(key) == null ? "" : ownerEffort.get(key));
+        String threadId;
+        String threadModel = "";
+        synchronized (this) {
+            threadId = key.isEmpty() ? null : ownerDefault.get(key);
+            CodexThreadState state = threadId == null ? null : threads.get(threadId);
+            if (state != null && state.model != null) {
+                threadModel = state.model;
+            }
+        }
+        json.addProperty("thread_id", threadId == null ? "" : threadId);
+        json.addProperty("thread_model", threadModel);
+        List<String> allowed = ownerAllowedModels.get(key);
+        JsonArray allowedArray = new JsonArray();
+        if (allowed != null) {
+            for (String value : allowed) {
+                allowedArray.add(CodexModels.display(value));
+            }
+        }
+        json.add("allowed_models", allowedArray);
+        json.addProperty("allowed_hint", allowedArray.size() == 0
+                ? "没有配置 codex.models，不限制档位（仍只认三档）"
+                : "只能在这些档位之间切换（由 codex.models 配置限定）");
+        json.addProperty("model_label", modelFor(key).isEmpty()
+                ? "Codex 默认" : CodexModels.display(modelFor(key)));
+        json.addProperty("hint", "model/effort 为空表示用 Codex 默认；改动对已有线程的下一轮生效，"
+                + "reset=true 可清除运行时覆盖、回到配置；除非用户明确要求，否则不要设置模型");
+        return json;
+    }
+
+    /** 该归属键实际使用的模型：运行时覆盖 > 会话配置；都没有返回空串（交给 Codex 默认）。 */
+    private String modelFor(String owner) {
+        if (owner == null || owner.isEmpty()) {
+            return "";
+        }
+        String override = ownerOverrideModel.get(owner);
+        if (override != null && !override.isEmpty()) {
+            return override;
+        }
+        String value = ownerModel.get(owner);
+        return value == null ? "" : value;
+    }
+
+    /** 该归属键实际使用的推理强度：运行时覆盖 > 会话配置；都没有返回空串（不指定）。 */
+    private String effortFor(String owner) {
+        if (owner == null || owner.isEmpty()) {
+            return "";
+        }
+        String override = ownerOverrideEffort.get(owner);
+        if (override != null && !override.isEmpty()) {
+            return override;
+        }
+        String value = ownerEffort.get(owner);
+        return value == null ? "" : value;
     }
 
     /** 解析线程工作目录：显式 cwd 优先，其次该归属键的默认 cwd，最后全局 cwd。 */
@@ -525,6 +808,9 @@ public final class CodexService implements Closeable {
             ensureStarted();
             CodexThreadState existing = threadOf(id);
             if (existing != null) {
+                if (!java.util.Objects.equals(owner, existing.owner)) {
+                    return error("线程已归属其它会话，不能切换审批归属：" + id);
+                }
                 synchronized (this) {
                     ownerDefault.put(owner, id);
                 }
@@ -556,6 +842,9 @@ public final class CodexService implements Closeable {
             String projectId = JsonConfig.getString(thread, "projectId");
             state.projectId = projectId == null ? "" : projectId;
             synchronized (this) {
+                if (threads.containsKey(id)) {
+                    return error("线程已被接管，请刷新会话列表：" + id);
+                }
                 threads.put(id, state);
                 ownerDefault.put(owner, id);
             }
@@ -614,9 +903,11 @@ public final class CodexService implements Closeable {
                 // 项目名不存在时按当前线程目录自动创建，避免每个用户都要先去 Codex UI 建项目
                 projectId = createProject(project.trim(), target);
             }
+            // 每个归属键可以用自己的模型（多 agent / 多用户各不同；运行时覆盖 > 会话配置 > Codex 默认）
+            String model = modelFor(owner);
             JsonObject result;
             try {
-                result = process.request("thread/start", threadStartParams(target, projectId),
+                result = process.request("thread/start", threadStartParams(target, projectId, model),
                         Math.max(config.requestTimeoutMs, 180000L));
             } catch (IOException ex) {
                 if (projectId == null) {
@@ -625,7 +916,7 @@ public final class CodexService implements Closeable {
                 // 项目被删/没有权限时退化成不挂项目，保证会话仍可用
                 log("挂项目失败（" + ex.getMessage() + "），改为不挂项目重试");
                 projectId = null;
-                result = process.request("thread/start", threadStartParams(target, null),
+                result = process.request("thread/start", threadStartParams(target, null, model),
                         Math.max(config.requestTimeoutMs, 180000L));
             }
             JsonObject thread = result.has("thread") && result.get("thread").isJsonObject()
@@ -732,8 +1023,15 @@ public final class CodexService implements Closeable {
             params.addProperty("approvalPolicy", config.approvalPolicy);
             params.addProperty("approvalsReviewer", config.approvalsReviewer);
             params.add("sandboxPolicy", sandboxPolicy(state));
-            if (!config.effort.isEmpty()) {
-                params.addProperty("effort", config.effort);
+            // 模型/推理强度每轮都显式下发：turn/start 的覆盖对本轮及后续轮次粘性生效，
+            // 会话配置改了以后下一轮就能切过去，也不会把别的归属键的模型带进本线程。
+            String model = modelFor(state.owner);
+            if (!model.isEmpty()) {
+                params.addProperty("model", model);
+            }
+            String effort = effortFor(state.owner);
+            if (!effort.isEmpty()) {
+                params.addProperty("effort", effort);
             }
             JsonObject result = startTurnWithBusyWait(state, params);
             JsonObject turn = result.has("turn") && result.get("turn").isJsonObject()
@@ -1184,18 +1482,19 @@ public final class CodexService implements Closeable {
         CodexThreadState state = threadId == null ? null : threadOf(threadId);
         switch (method) {
             case "thread/started": {
-                if (state == null && params.has("thread") && params.get("thread").isJsonObject()) {
-                    JsonObject thread = params.getAsJsonObject("thread");
-                    String id = JsonConfig.getString(thread, "id");
-                    if (id != null) {
-                        state = threadOf(id);
-                        if (state != null) {
-                            state.model = JsonConfig.getString(thread, "model");
-                        }
-                    }
+                JsonObject thread = JsonConfig.getObject(params, "thread");
+                rememberParent(thread);
+                state = threadOf(JsonConfig.getString(thread, "id"));
+                if (state != null) {
+                    state.model = JsonConfig.getString(thread, "model");
                 }
                 return;
             }
+            case "thread/closed":
+                if (threadId != null) {
+                    approvalParents.remove(threadId);
+                }
+                return;
             case "turn/started": {
                 if (state == null) {
                     return;
@@ -1212,11 +1511,11 @@ public final class CodexService implements Closeable {
             }
             case "item/started":
             case "item/completed": {
+                JsonObject item = JsonConfig.getObjectOrEmpty(params, "item");
+                rememberSpawn(threadId, item, "item/completed".equals(method));
                 if (state == null) {
                     return;
                 }
-                JsonObject item = params.has("item") && params.get("item").isJsonObject()
-                        ? params.getAsJsonObject("item") : new JsonObject();
                 handleItem(state, item, "item/started".equals(method), JsonConfig.getString(params, "turnId"));
                 return;
             }
@@ -1304,18 +1603,29 @@ public final class CodexService implements Closeable {
                 return;
             }
             case "serverRequest/resolved": {
+                JsonElement resolvedId = params.get("requestId");
+                if (resolvedId != null) {
+                    locatingApprovals.remove(resolvedId.toString());
+                }
+                state = approvalThread(threadId, false);
                 if (state != null) {
-                    String requestId = JsonConfig.getString(params, "requestId");
                     CodexThreadState.Pending target = null;
                     synchronized (this) {
                         for (CodexThreadState.Pending item : pendingByTask.values()) {
-                            if (requestId != null && requestId.equals(JsonConfig.getString(item.rpcId))) {
+                            if (state.threadId.equals(item.threadId) && resolvedId != null
+                                    && resolvedId.equals(item.rpcId)) {
                                 target = item;
                                 break;
                             }
                         }
                     }
                     if (target != null) {
+                        synchronized (target) {
+                            if (target.answered) {
+                                return;
+                            }
+                            target.answered = true;
+                        }
                         finishPending(state, target, "resolved", "server");
                     }
                 }
@@ -1473,11 +1783,103 @@ public final class CodexService implements Closeable {
 
     // ==================== 服务端请求（审批/提问） ====================
 
+    /** 子代理可能先于 thread/started 申请审批，嵌套代理的父线程本身也可能没有本地状态。 */
+    private void rememberSpawn(String parent, JsonObject item, boolean completed) {
+        if (parent == null || parent.isEmpty()) {
+            return;
+        }
+        String type = JsonConfig.getString(item, "type");
+        // 多代理 v2 在父线程发送独立活动项。只有 started 表示创建，交互、打断和结束不表示归属。
+        if ("subAgentActivity".equals(type) && "started".equals(JsonConfig.getString(item, "kind"))) {
+            String child = JsonConfig.getNonBlankString(item, "agentThreadId");
+            if (child != null && !parent.equals(child)) {
+                approvalParents.putIfAbsent(child, parent);
+            }
+        } else if (completed && "collabAgentToolCall".equals(type)
+                && "spawnAgent".equals(JsonConfig.getString(item, "tool"))
+                && "completed".equals(JsonConfig.getString(item, "status"))
+                && parent.equals(JsonConfig.getString(item, "senderThreadId"))) {
+            for (String child : JsonConfig.getStringList(item, "receiverThreadIds")) {
+                if (!parent.equals(child)) {
+                    approvalParents.putIfAbsent(child, parent);
+                }
+            }
+        }
+    }
+
+    /** 只认 Codex 明确报告的父子关系，不依据目录、最近活跃会话、fork 来源推断审核人。 */
+    private void rememberParent(JsonObject thread) {
+        String id = JsonConfig.getNonBlankString(thread, "id");
+        String parent = JsonConfig.getNonBlankString(thread, "parentThreadId");
+        if (parent == null) {
+            JsonObject source = JsonConfig.getObject(thread, "source");
+            JsonObject agent = JsonConfig.getObject(source, "subAgent");
+            parent = JsonConfig.getNonBlankString(JsonConfig.getObject(agent, "thread_spawn"), "parent_thread_id");
+        }
+        if (id != null && parent != null && !parent.equals(id)) {
+            approvalParents.put(id, parent);
+        }
+    }
+
+    private CodexThreadState approvalThread(String id, boolean lookup) {
+        for (int depth = 0; id != null && depth < 16; depth++) {
+            CodexThreadState state = threadOf(id);
+            if (state != null) {
+                return state;
+            }
+            if (lookup && !approvalParents.containsKey(id)) {
+                JsonObject query = new JsonObject();
+                query.addProperty("threadId", id);
+                query.addProperty("includeTurns", false);
+                try {
+                    JsonObject result = process.request("thread/read", query, Math.min(config.requestTimeoutMs, 5000L));
+                    JsonObject thread = JsonConfig.getObject(result, "thread");
+                    if (id.equals(JsonConfig.getString(thread, "id"))) {
+                        rememberParent(thread);
+                    }
+                } catch (IOException ex) {
+                    log("无法读取审批线程归属 thread=" + id + "：" + ex.getMessage());
+                }
+                // 查询期间可能已收到 thread/start 响应或父线程的 spawnAgent 通知。
+                state = threadOf(id);
+                if (state != null) {
+                    return state;
+                }
+            }
+            id = approvalParents.get(id);
+        }
+        return null;
+    }
+
     private void handleServerRequest(JsonElement rpcId, String method, JsonObject params) {
         try {
             if ("item/commandExecution/requestApproval".equals(method)
                     || "item/fileChange/requestApproval".equals(method)) {
-                handleApproval(rpcId, method, params);
+                String id = JsonConfig.getNonBlankString(params, "threadId");
+                CodexThreadState state = approvalThread(id, false);
+                if (state == null && id != null && process.isReady()) {
+                    // 新代理的审批可能早于父线程的活动项。短暂等通知到齐，再异步查缺失的元信息。
+                    // 统一数字的不同 Gson 表示，同时区分字符串 "1" 和数字 1。
+                    String requestKey = rpcId.toString();
+                    locatingApprovals.put(requestKey, params);
+                    scheduler.schedule(() -> {
+                        if (locatingApprovals.get(requestKey) != params) {
+                            return;
+                        }
+                        try {
+                            CodexThreadState root = approvalThread(id, true);
+                            if (locatingApprovals.remove(requestKey, params)) {
+                                handleApproval(rpcId, method, params, root);
+                            }
+                        } catch (RuntimeException ex) {
+                            locatingApprovals.remove(requestKey, params);
+                            log("处理审批请求失败 thread=" + id + "：" + ex);
+                            process.respondError(rpcId, -32603, "处理审批请求失败");
+                        }
+                    }, 300, TimeUnit.MILLISECONDS);
+                } else {
+                    handleApproval(rpcId, method, params, state);
+                }
                 return;
             }
             if ("item/tool/requestUserInput".equals(method)) {
@@ -1491,12 +1893,19 @@ public final class CodexService implements Closeable {
         }
     }
 
-    private void handleApproval(JsonElement rpcId, String method, JsonObject params) {
+    private void handleApproval(JsonElement rpcId, String method, JsonObject params, CodexThreadState state) {
         boolean command = method.startsWith("item/commandExecution");
-        String threadId = JsonConfig.getString(params, "threadId");
-        String turnId = JsonConfig.getString(params, "turnId");
-        String itemId = JsonConfig.getString(params, "itemId");
-        CodexThreadState state = threadId == null ? null : threadOf(threadId);
+        String sourceId = JsonConfig.getString(params, "threadId");
+        if (state == null || state.owner == null) {
+            log("审批线程归属未知，按拒绝处理 thread=" + sourceId + " turn=" + JsonConfig.getString(params, "turnId")
+                    + " method=" + method);
+            respondApprovalDirect(rpcId, "decline", null, null, null, "unknown-thread");
+            return;
+        }
+        // 待办挂在可由聊天操作的父线程上，回包仍用子线程发来的原始 RPC id。
+        String threadId = state.threadId;
+        boolean child = !threadId.equals(sourceId);
+        String turnId = child ? state.activeTurnId : JsonConfig.getString(params, "turnId");
         String title;
         String detail;
         String kind = command ? "command" : "file";
@@ -1543,6 +1952,11 @@ public final class CodexService implements Closeable {
             detail = (root == null ? "" : "申请写入：" + root + "\n")
                     + (reason == null ? "" : "原因：" + reason);
         }
+        if (child) {
+            log("子线程审批关联到主会话 thread=" + sourceId + " root=" + threadId + " owner=" + state.owner
+                    + " model=" + modelFor(state.owner));
+            detail = "Codex 子线程：" + sourceId + (detail.isEmpty() ? "" : "\n" + detail);
+        }
         List<String> adminIds = adminOf(state);
         String mode = config.approval;
         if ("allow".equals(mode)) {
@@ -1578,19 +1992,17 @@ public final class CodexService implements Closeable {
                 threadId, turnId, title, detail, adminIds, new JsonArray(), null);
         registerPending(state, pending);
         final CodexThreadState.Pending target = pending;
-        CodexReviewHandler handler = reviewHandler;
+        CodexReviewHandler handler = reviewFor(state);
         if (handler == null) {
             log("没有可用的对话 AI 预审，转人工：" + shorten(title, 120));
-            dropReviewPending(state, target, "no-ai");
-            escalateToAdmin(state, rpcId, kind, title, detail, threadId, turnId, adminIds, "no-ai");
+            escalateReview(taskId, "no-ai");
             return;
         }
         handler.onReview(new CodexReviewHandler.Notice(taskId, state == null ? "" : state.owner, threadId,
                 kind, title, detail, firstAdmin(adminIds)));
         scheduler.schedule(() -> {
-            if (!target.answered) {
+            if (dropReviewPending(state, target, "ai-timeout")) {
                 log("对话 AI 预审超时，转人工：" + shorten(title, 120));
-                dropReviewPending(state, target, "ai-timeout");
                 escalateToAdmin(state, rpcId, kind, title, detail, threadId, turnId, adminIds, "ai-timeout");
             }
         }, config.reviewTimeoutMs, TimeUnit.MILLISECONDS);
@@ -1666,7 +2078,9 @@ public final class CodexService implements Closeable {
             log("忽略建议审核人 " + reviewerId + "：agent 未开启开放审核权限");
         }
         String kind = pending.requestKind == null ? "command" : pending.requestKind;
-        dropReviewPending(state, pending, "escalated");
+        if (!dropReviewPending(state, pending, "escalated")) {
+            return error("预审任务已处理：" + taskId);
+        }
         escalateToAdmin(state, pending.rpcId, kind, pending.title, pending.detail, pending.threadId,
                 pending.turnId, targetAdmins, note);
         log("对话 AI 将审批转人工：" + shorten(pending.title, 120));
@@ -1684,7 +2098,9 @@ public final class CodexService implements Closeable {
         }
         CodexThreadState state = threadOf(pending.threadId);
         String kind = pending.requestKind == null ? "command" : pending.requestKind;
-        dropReviewPending(state, pending, "no-ai:" + reason);
+        if (!dropReviewPending(state, pending, "no-ai:" + reason)) {
+            return;
+        }
         escalateToAdmin(state, pending.rpcId, kind, pending.title, pending.detail, pending.threadId,
                 pending.turnId, pending.adminIds, "ai:" + (reason == null ? "" : reason));
     }
@@ -1701,10 +2117,10 @@ public final class CodexService implements Closeable {
     }
 
     /** 预审结束但未回包（超时/转人工）：从待办里移除并记一条事件。 */
-    private void dropReviewPending(CodexThreadState state, CodexThreadState.Pending pending, String note) {
+    private boolean dropReviewPending(CodexThreadState state, CodexThreadState.Pending pending, String note) {
         synchronized (pending) {
             if (pending.answered) {
-                return;
+                return false;
             }
             pending.answered = true;
         }
@@ -1719,6 +2135,7 @@ public final class CodexService implements Closeable {
             event.addProperty("status", note);
             event.addProperty("title", pending.title);
         }
+        return true;
     }
 
     private static String firstAdmin(List<String> adminIds) {
@@ -1785,9 +2202,11 @@ public final class CodexService implements Closeable {
     private void escalateToAdmin(final CodexThreadState state, final JsonElement rpcId, final String kind,
             final String title, final String detail, final String threadId, final String turnId,
             final List<String> adminIds, final String note) {
-        if (bridge == null || adminIds == null || adminIds.isEmpty()) {
-            log("需要人工审批但没有可用的管理员/审批桥，按拒绝处理：" + shorten(title, 120));
-            respondApprovalDirect(rpcId, "decline", state, kind, title, "no-admin");
+        CodexApprovalBridge sender = bridgeFor(state);
+        if (sender == null || adminIds == null || adminIds.isEmpty()) {
+            log("人工审批缺少" + (sender == null ? "审批桥" : "管理员") + "，按拒绝处理 thread="
+                    + threadId + " owner=" + (state == null ? "" : state.owner));
+            respondApprovalDirect(rpcId, "decline", state, kind, title, sender == null ? "no-bridge" : "no-admin");
             return;
         }
         String taskId = "codex-" + taskSeq.incrementAndGet() + "-" + UUID.randomUUID().toString().substring(0, 8);
@@ -1799,7 +2218,7 @@ public final class CodexService implements Closeable {
         if (note != null && !note.isEmpty()) {
             questionDetail = questionDetail + (questionDetail.isEmpty() ? "" : "\n") + "预审：" + note;
         }
-        CodexThreadState.Pending pending = new CodexThreadState.Pending(taskId, "approval", rpcId,
+        CodexThreadState.Pending pending = new CodexThreadState.Pending(taskId, "approval", kind, rpcId,
                 threadId, turnId, title, questionDetail, adminIds, options, null);
         registerPending(state, pending);
         final CodexThreadState.Pending target = pending;
@@ -1807,7 +2226,9 @@ public final class CodexService implements Closeable {
                 kind, title, questionDetail, adminIds, Arrays.asList("accept", "acceptForSession", "decline", "cancel"));
         scheduler.execute(() -> {
             try {
-                bridge.onAsked(notice);
+                if (!target.answered) {
+                    sender.onAsked(notice);
+                }
             } catch (Throwable t) {
                 log("审批提问发送失败，按拒绝处理：" + t);
                 if (state != null) {
@@ -1894,17 +2315,17 @@ public final class CodexService implements Closeable {
                 event.addProperty("note", note);
             }
         }
-        CodexApprovalBridge current = bridge;
+        CodexApprovalBridge current = bridgeFor(state);
         if (current != null && "approval".equals(pending.kind)) {
             try {
                 current.onResolved(new CodexApprovalBridge.Notice(pending.taskId, pending.threadId,
-                        pending.turnId, "approval".equals(pending.kind) ? "command" : "question",
+                        pending.turnId, pending.requestKind,
                         pending.title, pending.detail, pending.adminIds, new ArrayList<String>()), decision, note);
             } catch (Throwable t) {
                 log("审批结果回调失败：" + t);
             }
         }
-        CodexReviewHandler handler = reviewHandler;
+        CodexReviewHandler handler = reviewFor(state);
         if (handler != null && state != null) {
             try {
                 handler.onResolved(new CodexReviewHandler.Notice(pending.taskId, state.owner,
@@ -1988,8 +2409,13 @@ public final class CodexService implements Closeable {
         params.addProperty("approvalPolicy", config.approvalPolicy);
         params.addProperty("approvalsReviewer", config.approvalsReviewer);
         params.addProperty("sandbox", config.sandbox);
-        if (!config.model.isEmpty()) {
-            params.addProperty("model", config.model);
+        // 续聊也要带上该归属键的模型；没配置时保留线程自己记录过的模型，避免被 Codex 默认换掉
+        String model = modelFor(state.owner);
+        if (model.isEmpty() && state.model != null && !state.model.trim().isEmpty()) {
+            model = state.model.trim();
+        }
+        if (!model.isEmpty()) {
+            params.addProperty("model", model);
         }
         process.request("thread/resume", params, Math.max(config.requestTimeoutMs, 120000L));
         state.loaded = true;
@@ -2901,7 +3327,15 @@ public final class CodexService implements Closeable {
         return json;
     }
 
-    private JsonObject threadStartParams(File cwd, String projectId) {
+    /**
+     * 组装 {@code thread/start} 参数。
+     *
+     * @param cwd       工作目录
+     * @param projectId Codex 项目 id，可为 null
+     * @param model     该归属键使用的模型，空串表示用 Codex 默认
+     * @return 参数对象
+     */
+    private JsonObject threadStartParams(File cwd, String projectId, String model) {
         JsonObject params = new JsonObject();
         params.addProperty("cwd", cwd.getAbsolutePath());
         params.addProperty("approvalPolicy", config.approvalPolicy);
@@ -2910,8 +3344,8 @@ public final class CodexService implements Closeable {
         params.addProperty("ephemeral", config.ephemeral);
         params.addProperty("serviceName", "codex-connector");
         params.addProperty("developerInstructions", instructions());
-        if (!config.model.isEmpty()) {
-            params.addProperty("model", config.model);
+        if (model != null && !model.isEmpty()) {
+            params.addProperty("model", model);
         }
         if (projectId != null && !projectId.isEmpty()) {
             params.addProperty("projectId", projectId);
@@ -2973,6 +3407,8 @@ public final class CodexService implements Closeable {
     }
 
     private void resetLoaded() {
+        approvalParents.clear();
+        locatingApprovals.clear();
         synchronized (this) {
             for (CodexThreadState state : threads.values()) {
                 state.loaded = false;
@@ -3214,14 +3650,9 @@ public final class CodexService implements Closeable {
                     respondApproval(state, pending, "cancel", note);
                 } else {
                     // review 预审：已经进入答复流程的不再动，还挂着的直接作废、Codex 侧按拒绝处理
-                    boolean waiting;
-                    synchronized (pending) {
-                        waiting = !pending.answered;
-                    }
-                    if (!waiting) {
+                    if (!dropReviewPending(state, pending, "aborted:" + note)) {
                         continue;
                     }
-                    dropReviewPending(state, pending, "aborted:" + note);
                     JsonObject result = new JsonObject();
                     result.addProperty("decision", "decline");
                     process.respond(pending.rpcId, result);
@@ -3248,13 +3679,26 @@ public final class CodexService implements Closeable {
     }
 
     private List<String> adminOf(CodexThreadState state) {
-        if (state == null) {
-            return java.util.Collections.emptyList();
+        if (state == null || state.owner == null) {
+            return Collections.emptyList();
         }
         synchronized (ownerAdmin) {
             List<String> admins = ownerAdmin.get(state.owner);
-            return admins == null ? java.util.Collections.<String>emptyList() : admins;
+            if (admins != null && !admins.isEmpty()) {
+                return admins;
+            }
         }
+        // 只对当前已绑定发送器的 QQ 私聊按本人兜底，群聊、外部 MCP 和未接入的旧存档不推断管理员。
+        if (ownerBridges.containsKey(state.owner)) {
+            String[] parts = state.owner.split(":", 4);
+            if (parts.length == 4 && "qq".equals(parts[0]) && "private".equals(parts[2])) {
+                String peer = parts[3].trim();
+                if (!peer.isEmpty() && !"0".equals(peer)) {
+                    return Collections.singletonList(peer);
+                }
+            }
+        }
+        return Collections.emptyList();
     }
 
     private int clampWait(int waitSeconds) {
@@ -3296,11 +3740,33 @@ public final class CodexService implements Closeable {
             if (root.has("owners") && root.get("owners").isJsonObject()) {
                 for (Map.Entry<String, JsonElement> entry : root.getAsJsonObject("owners").entrySet()) {
                     if (entry.getValue().isJsonPrimitive()) {
-                        ownerDefault.put(entry.getKey(), entry.getValue().getAsString());
+                        String id = entry.getValue().getAsString();
+                        CodexThreadState state = threads.get(id);
+                        if (state != null && entry.getKey().equals(state.owner)) {
+                            ownerDefault.put(entry.getKey(), id);
+                        }
                     }
                 }
             }
-            log("已载入 " + threads.size() + " 条 Codex 线程映射");
+            // 运行时用 codex_model 工具改的模型覆盖：重启后继续生效（优先级高于会话配置）
+            if (root.has("ownerOverrides") && root.get("ownerOverrides").isJsonObject()) {
+                for (Map.Entry<String, JsonElement> entry : root.getAsJsonObject("ownerOverrides").entrySet()) {
+                    if (!entry.getValue().isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject item = entry.getValue().getAsJsonObject();
+                    String model = JsonConfig.getString(item, "model");
+                    if (model != null && !model.trim().isEmpty()) {
+                        ownerOverrideModel.put(entry.getKey(), model.trim());
+                    }
+                    String effort = JsonConfig.getString(item, "effort");
+                    if (effort != null && !effort.trim().isEmpty()) {
+                        ownerOverrideEffort.put(entry.getKey(), effort.trim());
+                    }
+                }
+            }
+            log("已载入 " + threads.size() + " 条 Codex 线程映射，模型覆盖 "
+                    + ownerOverrideModel.size() + " 条");
         } catch (Throwable t) {
             log("载入线程映射失败：" + t);
         }
@@ -3310,6 +3776,7 @@ public final class CodexService implements Closeable {
         JsonObject root = new JsonObject();
         JsonObject owners = new JsonObject();
         JsonObject threadObjects = new JsonObject();
+        JsonObject overrides = new JsonObject();
         synchronized (this) {
             for (Map.Entry<String, String> entry : ownerDefault.entrySet()) {
                 owners.addProperty(entry.getKey(), entry.getValue());
@@ -3323,9 +3790,20 @@ public final class CodexService implements Closeable {
                 item.addProperty("created_at", state.createdAt);
                 threadObjects.add(state.threadId, item);
             }
+            java.util.Set<String> overrideKeys = new java.util.LinkedHashSet<>(ownerOverrideModel.keySet());
+            overrideKeys.addAll(ownerOverrideEffort.keySet());
+            for (String key : overrideKeys) {
+                JsonObject item = new JsonObject();
+                String model = ownerOverrideModel.get(key);
+                String effort = ownerOverrideEffort.get(key);
+                item.addProperty("model", model == null ? "" : model);
+                item.addProperty("effort", effort == null ? "" : effort);
+                overrides.add(key, item);
+            }
         }
         root.add("owners", owners);
         root.add("threads", threadObjects);
+        root.add("ownerOverrides", overrides);
         try {
             config.dataFolder.mkdirs();
             FileUtil.transfer(root.toString(), stateFile);
@@ -3495,7 +3973,7 @@ public final class CodexService implements Closeable {
         }
         turnStartTimes.put(id, System.currentTimeMillis());
         log("对话开始 id=" + id + " thread=" + state.threadId
-                + " owner=" + state.owner + " cwd=" + state.cwd);
+                + " owner=" + state.owner + " model=" + modelFor(state.owner) + " cwd=" + state.cwd);
     }
 
     /** 输出“对话结束”日志，带同一个唯一 id、状态和耗时。 */

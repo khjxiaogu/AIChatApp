@@ -1,0 +1,6 @@
+{
+	"//": "模型折扣配置：键是站点里的模型提示（meta.json 的 models 里那种完整标识），值是折扣系数(0~1，1 或未配置 = 原价)；也可以写 \"7折\"、\"70%\"。改完执行应用 reload 或重启服务生效。",
+	"volces/ds4.1flash": 0.7,
+	"volces/ds4pro": 0.7,
+	"volces/ds4.1flash-economy": 0.6
+}

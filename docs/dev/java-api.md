@@ -20,7 +20,7 @@
 |---|---|---|
 | `String getName()` | 应用列表（`/applist`）、存档页（`/archiveApplist`）、日志 | **UI 上显示的应用名就是它**（`ApplicationAttributes.getName()` 直接转发到这里）。`meta.json` 的 `name` 只用于"加载门槛"和传给工厂，**不影响显示**——两者不一致是常见困惑来源 |
 | `String constructSystem(ApplicationState state)` | 框架内部在需要"纯状态版"系统提示时调用 | 绝大多数 app 直接 `return ""`，真正的系统提示在自己的 `constructSystem(AISession)` 重载里拼 |
-| `String getBrief(AISession state)` | 对话标题（未手动重命名时） | 一句话标题；`custom` 用存档里的 `brief`，角色类 app 用应用名 |
+| `String getBrief(AISession state)` | 对话显示标题：存档名（`chats.brief`）、导出文件名 | 一句话标题；返回 `null`/空串表示"还没有标题"，调用方应保留已有标题或等标题生成后补上。**不要返回应用名或玩家名**——玩家显示名请用 `state.getUserName()`（配合 `getRoleName`） |
 | `String getMemory(AISession state)` | 记忆导出（`/exportMemory`）、记忆页 | 记忆文本，通常 `return state.getLastSummary()` |
 | `void provideInitial(AISession state)` | **每次 WebSocket 连上时**都会跑（`WebSocketAISession.onOpen` → `prepareInitialHint`），加载已有存档时 `onLoad` 还会再跑一次 | 初始化阶段与首条提示。**必须用 `stage` 守卫**，否则重连会重复弹窗/重复开局，见 [§3](#sec-lifecycle) |
 
@@ -29,7 +29,7 @@
 | 钩子 | 用途 |
 |---|---|
 | `void prepareScene(AISession state)` | 准备场景图片数据（要求线程安全、只读），配合 `state.sendSceneContent(...)` |
-| `String getRoleName(AISession state, Role role)` | 自定义角色显示名（`Role.ASSISTANT` 换成角色名） |
+| `String getRoleName(AISession state, Role role)` | 自定义角色显示名（`Role.ASSISTANT` 换成角色名）；`Role.USER` 请用 `state.getUserName()`，不要拿 `getBrief`（那是对话标题） |
 | `CompletableFuture<Boolean> generateVoice(AISession state, String text, String audioId)` | 生成语音，默认返回 `false`（不生成） |
 | `boolean supportsVoice()` | 是否声明本应用包含朗读服务；默认 `false`，`talk` 返回 `true`。前端据此展示朗读入口，与语音服务是否在线无关 |
 | `void onload(AISession state)` | 默认实现就是 `provideInitial(state)`，一般不用覆写 |
@@ -230,6 +230,7 @@ resp.addUsageListener(state::addUsage);               // ← 计费/用量统计
 | `temperature(float)` / `maxTokens(int)` | — | 采样温度与上限 |
 | `enableDeepThink()` | — | 开启深度思考 |
 | `prefix(String)` | — | 续写前缀 |
+| `title(boolean)` / `enableTitle()` | — | 请求会话标题（DeepSeek 官方顺带生成；其它提供商轮末用最便宜模型兜底，有少量用量，建议只在会话第一次请求开启） |
 | `toolCallManager(...)` | — | 显式指定工具集；`builder(state)` 已自动取 |
 | `storage(...)` | `ObjectStorageProvider` | 对象存储；`builder(state)` 自动取 `state.getObjectStorage()` |
 
@@ -256,6 +257,7 @@ AIOutput resp = LLMConnector.call(b.build(), tos);
 | `MessageReader getContent()` | 正文内容流，逐段 `read()` 成 `MessageContent`（纯文本、图片等），可直接 `write.append(content, true)` 写入历史 |
 | `Reader getContentReader()` | 过渡适配器：把正文还原成旧的逐字符/逐行 `Reader`（已有的按字符流处理正文的 app 用这个，行为与旧版一致） |
 | `MessageReader getReasoner()` | 思维链流，逐段 `read()` 成 `MessageContent` |
+| `String getTitle()` | 官方顺带生成的会话标题；未请求或不支持时为 `null`，流式下通常在轮末才可用 |
 | `String getContentText()` | 一次读完全部正文（非流式/摘要场景用） |
 | `boolean isEnded()` | 流是否已结束 |
 | `void interrupt()` | 中断生成：是否提前结束当前这一轮取决于提供者的计费方式（见下方说明）；工具处理不再发起新轮次 |
@@ -265,6 +267,36 @@ AIOutput resp = LLMConnector.call(b.build(), tos);
 | `List<UsageIntf<?>> getUsages()` | 当前累计用量的只读快照 |
 | `ToolResult` 结果内容 | 工具返回给模型的结果，类型为 `MessageContents`，可按顺序包含文本、图片等；默认不展示给用户 |
 | `ToolResult` 附件 | 工具返回给用户的图片/音频/视频等附件；`ToolCallManager` 交给会话的 `handleToolAttachments(...)`，由会话写入当前上下文并按需发送 |
+
+**会话标题（官方顺带生成 / 其它提供商兜底）**：请求打开 `title(true)`（或 `enableTitle()`）后：
+
+- DeepSeek 官方：`deepseek-flash` 在请求体带上 `"title":{"enabled":true}`，由模型在回答时顺带返回标题；
+  `deepseek-v4-pro` 暂不支持内置工具（标题/搜索/拉取），这类请求改用下面的兜底生成；
+- 其它提供商（火山方舟 / Agent Plan、MiMo、SiliconFlow、Grok）以及 pro，由各自的模型管理类
+  在主轮次生成完之后才补生成（**不与主回答并发**）：用该系列**最便宜的模型**、**关闭思维链**、
+  **JSON 输出**（格式固定为 `{"title":"..."}`）；输入取**最近 2 轮**的用户输入与 AI 正文，
+  并拼上本轮刚产出的正文，整段文本放进单条 USER 消息。
+
+调用方都从 `AIOutput#getTitle()` 读取：
+
+```java
+AIOutput resp = LLMConnector.call(AIRequest.builder(state).enableTitle().streamed().build());
+// 读完整轮输出后再取标题（兜底生成在轮末完成）
+String title = resp.getTitle();                       // 可能为 null
+if (title == null) title = fallbackTitle(firstUserMessage);   // 自行兜底
+```
+
+- 标题**不计费**（官方能力），但官方不保证一定下发（被拒答或出错时可能没有）；
+- 官方建议**只在会话第一次请求**开启，拿到标题后就不再开启；何时开启、标题怎么用（展示、落库、
+  覆盖已有标题）由调用方决定；
+- 兜底生成的那次调用会产生真实用量，会补记到同一个 `AIOutput` 上，计费与统计不会漏；
+- 标题不会进入会话历史，也不占用工具调用轮次。
+
+已接入的两处：
+
+- 绘画存档：存档没有标题（`chats.brief` 为空或仍是应用默认名且未被用户改名）时，下一轮生成标题并写回 `chats.brief`；
+- QQ 群会话：会话没有标题时，下一轮生成标题并存入会话 `extra` 的 `chatTitle`（群会话没有 `chats` 记录，
+  标题不进入模型上下文、历史与摘要）。
 
 **中断（用户停止生成）**：中断的作用范围是"不再继续"，是否截断当前这一轮由提供者的计费方式决定：
 
@@ -434,10 +466,12 @@ state.registerTool(t);                       // 挂到会话，随后 AIRequest.
   `putParam` 的第三个参数就是该文本里的参数名，省略时回退为参数名本身；
 - 内置联网工具：`FetchMcp` 提供 `web_view` / `moegirl_search`；`DeepseekSearchMcp` 提供 `web_search`
   （DeepSeek 官方 Search API，需要 `-Ddeepseektoken`，未配置时不注册，见 README「网页搜索」一节）。
+  **火山方舟**（按量调用与 Agent Plan）使用 OpenAI 兼容的函数工具：请求下发 `tools`，流式响应里的
+  `tool_calls` 由客户端执行、结果按 `tool` 消息回写，并支持多轮工具续跑；有工具时提供商内部改用流式请求。
   **DeepSeek `deepseek-flash` 请求不会真正调用这个工具**：提供者会把它换成官方服务端工具 `deepseek_web_search`
   （搜索在服务端完成，客户端不执行工具，也不产生按次用量）；`deepseek-v4-pro` 不使用该优化，它与其它模型、
   以及 DeepSeek 的 JSON 输出 / `prefix` 续写请求一样走 MCP 工具。服务端调用记录保存在 `ServerToolUseContent` 里，
-  下一轮原样回传 `server_tool_calls`，其它模型则降级成占位文本。
+  下一轮原样回传 `server_tool_calls`；不支持内置工具的 `deepseek-v4-pro` 与其它模型一样降级成占位文本。
   **按次计费**的外部接口要等确认成功后再记账：搜索每次成功请求折算 2500 等效 token（0.005 元），
   失败、超时与空结果不记账（见 `DeepseekSearchUsage`）；
 - 注意：**内置 app 一个工具都没挂**（`apps/` 里没有 `registerTool` 调用），工具只在群聊侧

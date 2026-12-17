@@ -2145,7 +2145,8 @@ public class LocalModelClient {
 		if (response.data.length <= threshold) {
 			return null;
 		}
-		String extension = response.format == null ? "" : response.format.trim();
+		// Foley 等结果会把元数据附在 format 后面；对象键只使用格式的扩展名。
+		String extension = response.format == null ? "" : response.format.split(";", 2)[0].trim();
 		try {
 			String id = storage.uploadIfNotExists(response.data, extension, null);
 			if (id == null || id.isEmpty()) {

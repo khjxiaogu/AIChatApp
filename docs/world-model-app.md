@@ -305,7 +305,7 @@ INITIALIZE / 未开始
 
 - 只有导演能移动角色、设置显隐、推进时间；
 - 演员不能移动自己；场外角色只能私信/短信，不能公开发言；
-- 1 AP = 15 分钟；移动只消耗该角色自己的 idle，不推进世界时间；idle 不足会被拒绝，可先 `advance_time`；非主角角色移动到主角所在舞台（前台）时 idle 直接归零；
+- 1 AP = 15 分钟；移动只消耗该角色自己的 idle，不推进世界时间；idle 不足会被拒绝，可先 `advance_time`；非主角角色移动到主角所在舞台（前台）时 idle 直接归零；`advance_time` 的 `ap`/`hours`/`days` 三选一，单次 `ap` ≤ 8、`hours` ≤ 24、`days` 不限；
 - `cue` 会等待演员返回 JSON，并把结果作为工具结果返回；
 - 导演不要输出 `==场景== / ==对话== / ==操作==` 标记；
 - 本轮必须实际调用工具推进，而不是只在旁白里描述；
@@ -333,7 +333,7 @@ INITIALIZE / 未开始
 
 | 工具 | 参数 | 行为 |
 |---|---|---|
-| `advance_time` | `ap`，正整数；`pause_at_boundary` 可选 | 消耗 AP 推进世界时间；按时段预算自动跨段；`pause_at_boundary=true` 时跨过时段边界且还有剩余 AP 就停下 |
+| `advance_time` | `ap` / `hours` / `days` 三选一；`pause_at_boundary` 可选 | 推进世界时间（1 AP=15 分钟，1 小时=4 AP，1 天=96 AP）；按时段预算自动跨段；单次 `ap` 限 1-8、`hours` 限 1-24（一天）、`days` 不限；`pause_at_boundary=true` 时跨过时段边界且还有剩余 AP 就停下 |
 | `move_character` | `character_id`（id/姓名）、`to`、`via?` | Dijkstra 找最短路径；要求 `idle >= 路径cost`，成功后 `lastActionAP += cost`（该角色 idle 减少 cost），**不推进世界时钟**；不支持强制/传送移动；例外：非主角角色落到主角所在舞台（同 POI 且 PRESENT，站位=后也算）时 idle 直接归零；主角自己不受此例外影响 |
 | `set_presence` | `character_id`、`state` | 只能设置当前舞台 POI 上的角色；PC 不能隐藏；`present/show/出现`、`hidden/hide/隐藏` |
 | `set_character_scene` | `character_id`、`expression?`、`outfit?`、`position?` | 改角色的表情/服装/站位；不改时间、POI、显隐；三个参数至少一个；`position` 只接受 `前/侧/不在身边`（英文别名 `front/side/off` 等）；值必须通过 `chara.json` 的可用值集合和 `validator.json` 校验 |
@@ -566,7 +566,7 @@ INITIALIZE / 未开始
 4. 若刚好到达时段上限：切换时段，记录 `crossed`；
 5. 若 `pause_at_boundary=true` 且还有剩余：停下，未消耗的 AP 通过 `remaining` 返回。
 
-单次 `advance_time` 上限 100000 AP，防止一次调用把进程卡死。
+MCP 层限制单次 `advance_time`：`ap` 最多 8（2 小时）、`hours` 最多 24（一天）、`days` 不限；`ap`/`hours`/`days` 三选一。引擎内部仍保留 100000 AP 的防卡死上限。
 
 ### 5.3 idle 与移动
 

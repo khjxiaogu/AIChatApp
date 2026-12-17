@@ -37,6 +37,7 @@ import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.llm.AIOutput.StreamedAIOutput;
 import com.khjxiaogu.aiwuxia.llm.AIRequest;
+import com.khjxiaogu.aiwuxia.llm.SessionTitleGenerator;
 import com.khjxiaogu.aiwuxia.llm.HistoryRequestBuilder;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.ModelCategory;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.MultimodalType;
@@ -64,17 +65,46 @@ public class DeepseekModelProvider implements ModelProvider{
 	private static final String PHASE_CHAT="对话请求";
 	/** 参数错误时打印请求体的最大长度，避免日志被完整历史淹没 */
 	private static final int MAX_LOGGED_REQUEST=2000;
+	/**
+	 * 官方标题兜底生成用的模型提示：本系列最便宜的是 flash，提示里不能带 {@code pro}，
+	 * 否则又会被路由到不支持内置工具的专业模型上。
+	 */
+	private static final String TITLE_MODEL_HINT="deepseek";
 	SimpleLogger logger=new SimpleLogger("Deepseek");
 	@Override
 	public boolean supports(AIRequest request) {
 		return request.multimodal==MultimodalType.TEXT_ONLY;
 	}
 
+	/**
+	 * 该请求能否使用 DeepSeek 官方的内置能力（会话标题、服务端搜索、链接拉取）。
+	 * <p>
+	 * {@code deepseek-v4-pro} 暂不支持内置工具：对它下发 {@code title}、服务端联网工具等会被拒绝
+	 * （整个请求失败）。这类请求一律采用默认处理：
+	 * </p>
+	 * <ul>
+	 *   <li>搜索：保持客户端的 {@code web_search} 工具，不用服务端联网；</li>
+	 *   <li>标题：不下发 {@code title}，改由 {@link SessionTitleGenerator} 在轮末用该系列最便宜的
+	 *       flash、关闭思维链、JSON 输出兜底生成；</li>
+	 *   <li>拉取：{@code deepseek_read_url} 目前未启用，将来启用时同样受本判定约束。</li>
+	 * </ul>
+	 *
+	 * @param request 请求
+	 * @return 支持内置工具时返回 true
+	 */
+	private static boolean supportsBuiltinTools(AIRequest request) {
+		return !request.hasModelProperty("pro");
+	}
+
 	@Override
 	public AIOutput execute(ExecutorService exec,AIRequest request) throws IOException {
 		//if(request.stream) {
 		//deepseek:总是使用流式来加速网络
-		return sendAIStreamedRequest(exec,request);
+		AIOutput output=sendAIStreamedRequest(exec,request);
+		// pro 不支持官方内置工具：标题按默认处理，在轮末用 flash 兜底生成一次
+		if(request.title&&!supportsBuiltinTools(request))
+			SessionTitleGenerator.attach(output, request, this, TITLE_MODEL_HINT);
+		return output;
 		//}
 		//return sendAIRequest(request).toOutput();
 	}
@@ -218,9 +248,9 @@ public class DeepseekModelProvider implements ModelProvider{
 			return false;
 		if(!request.getTools().containsKey(DeepseekServerTools.CLIENT_SEARCH_TOOL))
 			return false;
-		// 专业模型不使用该优化：官方文档要求联网工具配合 deepseek-flash，
-		// pro 继续走客户端 web_search（含 strict 在内的一切行为保持原样）
-		if(request.hasModelProperty("pro"))
+		// 不支持内置工具的模型（deepseek-v4-pro）不使用该优化：继续走客户端 web_search，
+		// 含 strict 在内的一切行为保持原样
+		if(!supportsBuiltinTools(request))
 			return false;
 		if(request.format==ResponseFormat.JSON)
 			return false;
@@ -241,8 +271,8 @@ public class DeepseekModelProvider implements ModelProvider{
 		JsonObject jo=new JsonObject();
 		
 		// 服务端联网工具的调用记录（server_tool_calls）按官方要求原样回传，read_link 的网页正文
-		// （signature）靠它拼回上下文；其它提供商走默认分支，把这类记录降级成占位文本
-		jo.add("messages", HistoryRequestBuilder.createRequest(request, true));
+		// （signature）靠它拼回上下文；不支持内置工具的 pro 走默认分支，把这类记录降级成占位文本
+		jo.add("messages", HistoryRequestBuilder.createRequest(request, supportsBuiltinTools(request)));
 		if(request.hasModelProperty("pro"))
 			jo.addProperty("model", "deepseek-v4-pro");
 		else
@@ -267,6 +297,11 @@ public class DeepseekModelProvider implements ModelProvider{
 		}
 		
 		jo.add("stream_options", JsonBuilder.object().add("include_usage", true).end());
+		// 官方会话标题：由模型在回答时顺带生成，不计费、不需要额外请求；
+		// 官方建议只在会话第一次请求开启，拿不到标题时由调用方兜底。
+		// pro 不支持内置工具，这里不下发；由 execute 里的兜底生成顶上。
+		if(request.title&&supportsBuiltinTools(request))
+			jo.add("title", JsonBuilder.object().add("enabled", true).end());
 		if(request.format==ResponseFormat.JSON)
 			jo.add("response_format", JsonBuilder.object("type", "json_object"));
 		if(request.category==ModelCategory.REASONING) {
@@ -327,6 +362,9 @@ public class DeepseekModelProvider implements ModelProvider{
 					// 上一轮的 assistant(tool_calls) 与 tool 结果已由 ToolCallHistory 写进 jo 的 messages 数组，
 					// 若沿用同一个字符串，模型就看不到工具结果，只会反复请求同一次调用（死循环）
 					String requestJson=gs.toJson(jo);
+					// 会话标题只在本次请求的第一个 HTTP 轮次里要：工具轮次重复开启没有意义，
+					// 还会让每一轮都多等最多 5 秒（官方建议只在会话第一次请求开启）
+					jo.remove("title");
 					//System.out.println(ja);
 					DeepseekV4Usage crnusage=createUsage(request);
 					MutableMessageContents reasoner=new MutableMessageContents();
@@ -360,6 +398,12 @@ public class DeepseekModelProvider implements ModelProvider{
 									}
 									if (scheme.choices != null && !scheme.choices.isEmpty()) {
 										Choice choice=scheme.choices.get(0);
+										// 官方会话标题：流式在最后一个 chunk 的 delta.title 下发（可能缺失），
+										// 非流式形态则在 message.title；两处都收一下，空值由 putTitle 忽略
+										if(choice.delta!=null)
+											readable.putTitle(choice.delta.title);
+										if(choice.message!=null)
+											readable.putTitle(choice.message.title);
 										if(choice.delta.reasoning_content!=null&&!choice.delta.reasoning_content.isEmpty()) {
 											readable.putReasoner(new PlainText(choice.delta.reasoning_content));
 											reasoner.append(choice.delta.reasoning_content);
