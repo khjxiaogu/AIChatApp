@@ -169,6 +169,7 @@
 						<p v-if="!aiConnected" class="setting-hint">连接断开，暂时无法切换模型</p>
 						<model-tree v-model="aiModel" :nodes="aiModelTree" :default-name="aiDefaultModelName" :default-key="aiDefaultModel" :default-discount="aiDefaultModelDiscount" @change="aiSetModel"></model-tree>
 					</div>
+					<ai-thinking-settings></ai-thinking-settings>
 					<!-- 导出按钮（原功能保留） -->
 					<button class="btn setting-export-btn" @click="exportHistory" :disabled="!aiConnected">
 						<i data-feather="download"></i> 导出对话记录

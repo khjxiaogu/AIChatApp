@@ -212,8 +212,13 @@ public class AICharaTalkMain extends AIApplication {
 	public String constructNameState(String name){
 		return "用户是主角，姓名为"+name+"，请直接用姓名称呼主角，不要用“主角”二字指代主角。";
 	}
+	@Override
+	protected ReasoningStrength defaultReplyStrength() {
+		return ReasoningStrength.WEAK;
+	}
+
 	public AIRequest constructAIrequest(AISession state) throws IOException {
-		Builder b=AIRequest.builder(state).taskType(TaskType.STORY).strength(ReasoningStrength.WEAK).temperature(1.3f).maxTokens(1000);
+		Builder b=replyRequest(state).taskType(TaskType.STORY).temperature(1.3f).maxTokens(1000);
 		b.addHistoryItem(Role.SYSTEM, system+constructNameState(state.getUserName()));
 
 		// if (status != null&&!status.isEmpty())

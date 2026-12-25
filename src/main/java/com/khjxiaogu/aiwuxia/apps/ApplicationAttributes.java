@@ -3,6 +3,8 @@ package com.khjxiaogu.aiwuxia.apps;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.khjxiaogu.aiwuxia.llm.AIRequest;
+
 public class ApplicationAttributes {
 
 	/** 应用可见性：不在任何列表中显示，也不允许新建对话（已存在的对话仍可按对话ID打开） */
@@ -118,6 +120,22 @@ public class ApplicationAttributes {
 		return models!=null&&!models.isEmpty()
 				&&defaultModel!=null&&!defaultModel.isEmpty()
 				&&!models.contains(defaultModel);
+	}
+
+	/** 解析模型选择。纯模型标识优先匹配原配置，兼容只配置了旧思考后缀的模型。 */
+	public static String modelHintForChoice(List<String> models, String requested, String defaultHint) {
+		if (requested.isEmpty() || models.contains(requested)) {
+			return requested;
+		}
+		if (requested.equals(AIRequest.modelIdentifier(defaultHint))) {
+			return defaultHint;
+		}
+		for (String model : models) {
+			if (requested.equals(AIRequest.modelIdentifier(model))) {
+				return model;
+			}
+		}
+		return null;
 	}
 
 }

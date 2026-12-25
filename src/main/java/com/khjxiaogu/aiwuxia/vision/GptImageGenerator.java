@@ -95,8 +95,9 @@ import com.khjxiaogu.aiwuxia.utils.HttpRequestBuilder;
  * </p>
  * <p>
  * 计费：中转站相关计费逻辑（分组排队、计费日志匹配、quota 换算、折扣）集中在
- * {@link OpenAiRelayGptImageAdapter}：优先查询 {@code GET {protocol:host}/api/log/token}
- * 的 {@code quota}（500000 quota = 1 USD），查不到日志时回退固定按张价。
+ * {@link OpenAiRelayGptImageAdapter}：登录后查询同一主机的 Key 用量记录接口
+ * {@code GET {protocol:host}/api/key-usage/records}，优先使用记录里的 {@code cost}，
+ * 没有时按 {@code quota / 500000} 换算，查不到日志时回退固定按张价。
  * OpenAI 官方与 OpenRouter 按响应里的 {@code usage.cost} 或 token 用量计算成本；
  * 默认汇率 OpenRouter 为 7.2，OpenAI/中转站为 7。
  * </p>

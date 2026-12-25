@@ -2,7 +2,9 @@ package com.khjxiaogu.aiwuxia.state.session;
 
 import java.io.File;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -49,6 +51,13 @@ public class WorldSession extends WebSocketAISession {
         // 世界专用会话没有聊天记录，不写聊天库
     }
 
+    @Override
+    protected JsonObject defaultThinkingState(String modelHint) {
+        JsonObject thinking = super.defaultThinkingState(modelHint);
+        thinking.addProperty("scope", "导演");
+        return thinking;
+    }
+
     /** 在 status 帧里附带世界模型设置（导演/选项/演员的当前模型）。 */
     @Override
     protected JsonObject statusExtras() {
@@ -59,7 +68,7 @@ public class WorldSession extends WebSocketAISession {
         if (extra == null) {
             extra = new JsonObject();
         }
-        JsonObject worldModels = ((AIWorldMain) getAiapp()).worldModelsState(this, modelNameMap());
+        JsonObject worldModels = worldModelsState((AIWorldMain) getAiapp());
         if (worldModels != null) {
             extra.add("worldModels", worldModels);
         }
@@ -71,14 +80,31 @@ public class WorldSession extends WebSocketAISession {
         if (!(getAiapp() instanceof AIWorldMain)) {
             return;
         }
-        JsonObject worldModels = ((AIWorldMain) getAiapp()).worldModelsState(this, modelNameMap());
+        JsonObject worldModels = worldModelsState((AIWorldMain) getAiapp());
         if (worldModels == null) {
             return;
         }
         JsonObject frame = new JsonObject();
         frame.addProperty("type", "worldModels");
         frame.add("worldModels", worldModels);
+        frame.add("defaultThinking", defaultThinkingState(getModelHint()));
         sendFrame(frame.toString());
+    }
+
+    private JsonObject worldModelsState(AIWorldMain app) {
+        JsonObject worldModels = app.worldModelsState(this, modelNameMap());
+        if (worldModels == null) {
+            return null;
+        }
+        for (String role : new String[] {"director", "option", "actor"}) {
+            JsonObject roleState = worldModels.getAsJsonObject(role);
+            Set<String> modelIds = new LinkedHashSet<>();
+            for (JsonElement option : roleState.getAsJsonArray("options")) {
+                modelIds.add(option.getAsJsonObject().get("id").getAsString());
+            }
+            roleState.add("modelTree", buildModelTree(modelIds));
+        }
+        return worldModels;
     }
 
     /** 模型标识 → 显示名（来自应用可用模型列表；缺失时由页面回退为 id）。 */

@@ -468,19 +468,21 @@ public class AIWorldMain extends AIApplication {
         model = model == null ? "" : model.trim();
         WorldModel world = runtime(state).world();
         if ("director".equals(role)) {
-            if (!model.isEmpty() && !directorModelChoices.contains(model)) {
+            String hint = ApplicationAttributes.modelHintForChoice(directorModelChoices, model, directorModel);
+            if (hint == null) {
                 state.sendNotice("未知的导演模型：" + model);
                 sendWorldModels(state);
                 return;
             }
-            state.getExtraData().worldDirectorModel = model;
+            state.getExtraData().worldDirectorModel = hint;
         } else if ("option".equals(role)) {
-            if (!model.isEmpty() && !optionModelChoices.contains(model)) {
+            String hint = ApplicationAttributes.modelHintForChoice(optionModelChoices, model, optionModel);
+            if (hint == null) {
                 state.sendNotice("未知的选项模型：" + model);
                 sendWorldModels(state);
                 return;
             }
-            state.getExtraData().worldOptionModel = model;
+            state.getExtraData().worldOptionModel = hint;
         } else {
             WorldModel.CharacterState character = world.character(role);
             if (character == null || role.equals(world.pcId())) {
@@ -488,7 +490,8 @@ public class AIWorldMain extends AIApplication {
                 sendWorldModels(state);
                 return;
             }
-            if (!model.isEmpty() && !actorModelChoices.contains(model)) {
+            String hint = ApplicationAttributes.modelHintForChoice(actorModelChoices, model, actorModel);
+            if (hint == null) {
                 state.sendNotice("未知的演员模型：" + model);
                 sendWorldModels(state);
                 return;
@@ -501,7 +504,7 @@ public class AIWorldMain extends AIApplication {
             if (model.isEmpty()) {
                 overrides.remove(role);
             } else {
-                overrides.put(role, model);
+                overrides.put(role, hint);
             }
         }
         state.flush();
@@ -533,7 +536,7 @@ public class AIWorldMain extends AIApplication {
         root.add("director", roleModelState(directorModelFor(state), directorModel, directorModelChoices, modelNames));
         root.add("option", roleModelState(optionModelFor(state), optionModel, optionModelChoices, modelNames));
         root.add("actor", roleModelState(actorModel, actorModel, actorModelChoices, modelNames));
-        root.addProperty("actorDefault", actorModel);
+        root.addProperty("actorDefault", AIRequest.modelIdentifier(actorModel));
         Map<String, String> overrides = state.getExtraData().worldActorModels;
         JsonArray actors = new JsonArray();
         for (WorldModel.CharacterState character : world.characters().values()) {
@@ -545,7 +548,8 @@ public class AIWorldMain extends AIApplication {
             actor.addProperty("name", character.name == null ? "" : character.name);
             actor.addProperty("presence", characterPresence(world, character));
             String selected = overrides == null ? null : overrides.get(character.id);
-            actor.addProperty("model", selected != null && actorModelChoices.contains(selected) ? selected : "");
+            actor.addProperty("model", selected != null && actorModelChoices.contains(selected)
+                    ? AIRequest.modelIdentifier(selected) : "");
             actor.addProperty("voiceModel", state.getVoiceModelHint(character.name));
             actors.add(actor);
         }
@@ -565,10 +569,15 @@ public class AIWorldMain extends AIApplication {
     private static JsonObject roleModelState(String current, String defaultModel, List<String> choices,
             Map<String, String> modelNames) {
         JsonObject state = new JsonObject();
-        state.addProperty("current", current == null ? "" : current);
-        state.addProperty("default", defaultModel == null ? "" : defaultModel);
+        state.addProperty("current", AIRequest.modelIdentifier(current));
+        state.addProperty("default", AIRequest.modelIdentifier(defaultModel));
         JsonArray options = new JsonArray();
-        for (String id : choices) {
+        Set<String> modelIds = new LinkedHashSet<>();
+        for (String hint : choices) {
+            String id = AIRequest.modelIdentifier(hint);
+            if (id.isEmpty() || !modelIds.add(id)) {
+                continue;
+            }
             JsonObject option = new JsonObject();
             option.addProperty("id", id);
             String name = modelNames == null ? null : modelNames.get(id);
@@ -1305,6 +1314,16 @@ public class AIWorldMain extends AIApplication {
         return list;
     }
 
+    @Override
+    protected AIRequest.ReasoningStrength defaultReplyStrength() {
+        return AIRequest.ReasoningStrength.WEAK;
+    }
+
+    @Override
+    public AIRequest.ThinkingSettings getDefaultThinking(AISession state, String modelHint) {
+        return super.getDefaultThinking(state, directorModelFor(state));
+    }
+
     private String directorModelFor(AISession state) {
         if (state == null) {
             return directorModel;
@@ -1386,10 +1405,9 @@ public class AIWorldMain extends AIApplication {
     private AgentOutput requestSceneInit(AISession state, WorldAppRuntime runtime, String model, String userText,
             StringBuilder narrationSink) throws IOException {
         ToolCallManager sceneManager = buildSceneInitManager(runtime, narrationSink);
-        AIRequest.Builder builder = AIRequest.builder(state)
+        AIRequest.Builder builder = replyRequest(state)
                 .modelHint(model)
                 .taskType(AIRequest.TaskType.STORY)
-                .strength(AIRequest.ReasoningStrength.WEAK)
                 .temperature(1.0f)
                 .maxTokens(800)
                 .toolCallManager(sceneManager);
@@ -1718,10 +1736,9 @@ public class AIWorldMain extends AIApplication {
 
     private AgentOutput callDirectorWithModel(AISession state, WorldAppRuntime runtime, String directorUser,
             String pendingText, ToolCallManager directorManager, String model) throws IOException {
-        AIRequest.Builder builder = AIRequest.builder(state)
+        AIRequest.Builder builder = replyRequest(state)
                 .modelHint(model)
                 .taskType(AIRequest.TaskType.STORY)
-                .strength(AIRequest.ReasoningStrength.WEAK)
                 .temperature(1.2f)
                 .maxTokens(DIRECTOR_MAX_TOKENS)
                 .toolCallManager(directorManager);
@@ -2294,11 +2311,9 @@ public class AIWorldMain extends AIApplication {
             MessageContents lastReasoner = MessageContents.EMPTY;
             // 首次 + 最多两次 JSON 修正重试
             for (int attempt = 0; attempt <= ACTOR_JSON_RETRIES; attempt++) {
-                AIRequest.Builder builder = AIRequest.builder(state)
+                AIRequest.Builder builder = replyRequest(state)
                         .modelHint(actorModelFor(state, character.id))
                         .taskType(AIRequest.TaskType.STORY)
-                        // 演员使用 WEAK；是否真正生效取决于是否进入 reasoning 类别（当前默认非 reasoning）
-                        .strength(AIRequest.ReasoningStrength.WEAK)
                         .format(AIRequest.ResponseFormat.JSON)
                         .temperature(1.2f)
                         .maxTokens(ACTOR_MAX_TOKENS)

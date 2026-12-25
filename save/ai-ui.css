@@ -5,6 +5,159 @@
  * 主题约定与其它共享样式一致：默认深色，html.day-mode 为浅色。
  */
 
+/* 会话设置中的思考开关与离散档位。 */
+.thinking-settings {
+    --thinking-accent: #8fc9ff;
+    --thinking-track: #465469;
+    --thinking-tick: #b4bdcf;
+    --thinking-thumb: #fff;
+}
+
+html.day-mode .thinking-settings {
+    --thinking-accent: #2169c9;
+    --thinking-track: rgba(0, 45, 100, 0.18);
+    --thinking-tick: #64748b;
+    --thinking-thumb: #fff;
+}
+
+.thinking-settings .thinking-level {
+    display: block;
+}
+
+.thinking-switch-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.thinking-switch-row > .setting-row-label {
+    margin-right: auto;
+}
+
+.thinking-inherited {
+    font-size: 0.8rem;
+    opacity: 0.7;
+    text-align: right;
+}
+
+.thinking-level.is-disabled {
+    opacity: 0.45;
+}
+
+.thinking-range {
+    --thinking-thumb-size: 16px;
+    position: relative;
+    margin-top: 2px;
+}
+
+.thinking-range-track {
+    position: absolute;
+    top: 50%;
+    right: calc(var(--thinking-thumb-size) / 2);
+    left: calc(var(--thinking-thumb-size) / 2);
+    height: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-radius: 4px;
+    background: var(--thinking-track);
+    transform: translateY(-50%);
+    pointer-events: none;
+}
+
+.thinking-range-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    border-radius: inherit;
+    background: var(--thinking-accent);
+}
+
+.thinking-range-track i {
+    position: relative;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--thinking-tick);
+}
+
+.thinking-range-track i.is-filled {
+    background: var(--thinking-accent);
+}
+
+.thinking-range input[type="range"] {
+    position: relative;
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    height: 32px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    -webkit-appearance: none;
+    appearance: none;
+    cursor: pointer;
+}
+
+.thinking-range input[type="range"]:focus-visible {
+    outline: 2px solid var(--thinking-accent);
+    outline-offset: 1px;
+}
+
+.thinking-range input[type="range"]:disabled {
+    cursor: not-allowed;
+}
+
+.thinking-range input::-webkit-slider-runnable-track {
+    background: transparent;
+}
+
+.thinking-range input::-moz-range-track,
+.thinking-range input::-moz-range-progress {
+    background: transparent;
+}
+
+.thinking-range input::-webkit-slider-thumb {
+    box-sizing: border-box;
+    width: var(--thinking-thumb-size);
+    height: var(--thinking-thumb-size);
+    border: 2px solid var(--thinking-accent);
+    border-radius: 50%;
+    background: var(--thinking-thumb);
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+.thinking-range input::-moz-range-thumb {
+    box-sizing: border-box;
+    width: var(--thinking-thumb-size);
+    height: var(--thinking-thumb-size);
+    border: 2px solid var(--thinking-accent);
+    border-radius: 50%;
+    background: var(--thinking-thumb);
+}
+
+.thinking-level-labels {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.8rem;
+}
+
+.thinking-level-labels span {
+    flex: 0 0 2em;
+    text-align: center;
+    opacity: 0.7;
+}
+
+.thinking-level-labels .is-active {
+    color: var(--thinking-accent);
+    font-weight: 600;
+    opacity: 1;
+}
+
 /* ---------- 连接提示条 ---------- */
 .ai-conn-tip {
     position: fixed;

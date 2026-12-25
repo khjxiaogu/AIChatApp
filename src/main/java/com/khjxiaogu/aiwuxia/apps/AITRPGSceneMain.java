@@ -201,9 +201,14 @@ public class AITRPGSceneMain extends AIApplication {
 	public String constructNameState(String name){
 		return "用户是主角，姓名为"+name+"，请直接用姓名称呼主角，不要用“主角”二字指代主角。";
 	}
+	@Override
+	protected ReasoningStrength defaultReplyStrength() {
+		return ReasoningStrength.WEAK;
+	}
+
 	public AIRequest constructAIrequest(AISession state) throws IOException {
 
-		Builder builder=AIRequest.builder(state).taskType(TaskType.CODE).strength(ReasoningStrength.WEAK).streamed();
+		Builder builder=replyRequest(state).taskType(TaskType.CODE).streamed();
 		builder.addHistoryItem(Role.SYSTEM,system+constructNameState(state.getUserName()));
 		HistoryHolder history = state.getHistory();
 		if (history != null && !history.isEmpty()) {

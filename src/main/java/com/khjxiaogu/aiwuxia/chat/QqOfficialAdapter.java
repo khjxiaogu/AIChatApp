@@ -780,6 +780,12 @@ public class QqOfficialAdapter implements ChatAdapter {
 		if (ref.isEmpty()) {
 			throw new IOException("文件引用为空：请传入群文件名、消息 id 或下载链接");
 		}
+		String chat = chatId == null ? "" : chatId.trim();
+		// 多 agent 私聊会话内部用 private:<用户> 当 groupId，而协议里文件按真实 openid 记录，
+		// 这里统一剥掉前缀再匹配，避免私聊永远“找不到对应的群文件”。
+		if (chat.startsWith("private:")) {
+			chat = chat.substring("private:".length()).trim();
+		}
 		long maxBytes = Long.getLong("qqbot_group_file_max_bytes", 100L * 1024 * 1024);
 		if (ref.startsWith("http://") || ref.startsWith("https://") || ref.startsWith("data:")) {
 			byte[] data = readMedia(ref);
@@ -789,7 +795,7 @@ public class QqOfficialAdapter implements ChatAdapter {
 			}
 			return data;
 		}
-		IncomingGroupFile file = resolveIncomingFile(chatId, ref);
+		IncomingGroupFile file = resolveIncomingFile(chat, ref);
 		if (file == null) {
 			throw new IOException("没有找到对应的群文件「" + describe(ref)
 					+ "」：请传入群文件名、消息 id 或下载链接；QQ 官方接口只能下载最近收到的群文件，"

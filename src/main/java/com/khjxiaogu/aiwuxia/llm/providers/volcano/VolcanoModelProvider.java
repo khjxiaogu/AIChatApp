@@ -39,6 +39,7 @@ import com.khjxiaogu.aiwuxia.llm.AIRequest.ModelCategory;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.ReasoningStrength;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.ResponseFormat;
 import com.khjxiaogu.aiwuxia.llm.AttachmentResolver;
+import com.khjxiaogu.aiwuxia.llm.HistoryRequestBuilder;
 import com.khjxiaogu.aiwuxia.llm.ModelProvider;
 import com.khjxiaogu.aiwuxia.llm.ModelBudget;
 import com.khjxiaogu.aiwuxia.llm.ModelDiscounts;
@@ -48,7 +49,6 @@ import com.khjxiaogu.aiwuxia.llm.scheme.Choice.Message;
 import com.khjxiaogu.aiwuxia.llm.scheme.RespScheme;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallContext;
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallHistory;
-import com.khjxiaogu.aiwuxia.state.history.HistoryItem;
 import com.khjxiaogu.aiwuxia.state.history.message.ImageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MessageContent;
 import com.khjxiaogu.aiwuxia.state.history.message.MutableMessageContents;
@@ -78,7 +78,7 @@ public class VolcanoModelProvider implements ModelProvider{
 	 * 可用系统属性 {@code volcModelDsFlash} 覆盖。
 	 * </p>
 	 */
-	private static final String DEFAULT_DS_FLASH_MODEL = "deepseek-v4-1-flash-261017";
+	private static final String DEFAULT_DS_FLASH_MODEL = "deepseek-v4-1-flash-261214";
 	/**
 	 * 按量调用的 DeepSeek V4.1 Flash 经济版模型 ID
 	 * （提示 {@code volces/ds4.1flash-economy}），折扣同样单独配置。
@@ -218,53 +218,60 @@ public class VolcanoModelProvider implements ModelProvider{
 		}
 		return "low";
 	}
-	private JsonObject createRequest(AIRequest request) {
-		JsonArray messages=new JsonArray();
-		// 消息里只保存对象存储 ID，真正可访问的图片/视频地址在模型调用层解析
-		AttachmentResolver resolver=AttachmentResolver.of(request);
-		for(HistoryItem hi:request.history) {
-			JsonObject msg=new JsonObject();
-			msg.addProperty("role", hi.getRole().getRoleName());
-			JsonArray contents=new JsonArray();
-			for(MessageContent msgc:hi.getContextContent()) {
-				JsonObject msgjo=new JsonObject();
-				if(msgc instanceof VideoContent) {
-					msgjo.addProperty("type", "video_url");
-					// 方舟 Chat Completions 的 video_url 是对象（{"url": ...}，可选 fps），
-					// 与 Responses API 直接给字符串不同；对象存储 id 在这里解析成可访问地址
-					JsonObject video = new JsonObject();
-					video.addProperty("url", resolver.resolveUrl(((VideoContent)msgc).getVideoUrl()));
-					msgjo.add("video_url", video);
-				}else if(msgc instanceof ImageContent) {
-					
-					msgjo.addProperty("type", "image_url");
-					String imageUrl = ((ImageContent) msgc).getImageUrl();
-					String resolved = resolver.resolveUrl(imageUrl);
-					String payload = imagePayload(resolved);
-					// 有些存储拿不到 http 地址，或返回的是存储 id/本地路径；
-					// 火山只接受 http(s)/base64，这里退回收取原始字节转 base64。
-					if (!isHttpUrl(resolved) && !resolved.regionMatches(true, 0, "data:", 0, 5)) {
-						String base64 = resolver.resolveBase64(imageUrl);
-						if (base64 != null && !base64.isEmpty() && !base64.equals(imageUrl)) {
-							payload = imagePayload(base64);
-						}
-					}
-					msgjo.addProperty("image_url", payload);
-				}else{
+	/**
+	 * 火山的多模态内容项序列化策略：图片保持方舟接受的 {@code image_url} 字符串，
+	 * 视频为 {@code video_url} 对象；其余类型返回 null，由公共构造器降级成文本标签。
+	 */
+	private static final HistoryRequestBuilder.MediaPartSerializer MEDIA_PARTS = VolcanoModelProvider::serializeMediaPart;
 
-					msgjo.addProperty("type", "text");
-					msgjo.addProperty("text", msgc.toText());
-				}
-				contents.add(msgjo);
-			}
-			msg.add("content",contents);
-			messages.add(msg);
+	/**
+	 * 把历史消息里的图片或视频内容项转换成方舟 Chat Completions 要求的格式。
+	 *
+	 * @param msgc     内容项
+	 * @param resolver 附件解析器：对象存储 ID → 可访问地址
+	 * @return 内容项；不是火山支持的媒体时返回 null
+	 */
+	private static JsonObject serializeMediaPart(MessageContent msgc, AttachmentResolver resolver) {
+		if (msgc instanceof VideoContent) {
+			JsonObject msgjo = new JsonObject();
+			msgjo.addProperty("type", "video_url");
+			// 方舟 Chat Completions 的 video_url 是对象（{"url": ...}，可选 fps），
+			// 与 Responses API 直接给字符串不同；对象存储 id 在这里解析成可访问地址
+			JsonObject video = new JsonObject();
+			video.addProperty("url", resolver.resolveUrl(((VideoContent) msgc).getVideoUrl()));
+			msgjo.add("video_url", video);
+			return msgjo;
 		}
-		if(request.prefix!=null&&request.category!=ModelCategory.REASONING) {
-			JsonObject msg=new JsonObject();
-			msg.addProperty("role", "assistant");
-			msg.addProperty("content", request.prefix);
-			messages.add(msg);
+		if (msgc instanceof ImageContent) {
+			JsonObject msgjo = new JsonObject();
+			msgjo.addProperty("type", "image_url");
+			String imageUrl = ((ImageContent) msgc).getImageUrl();
+			String resolved = resolver.resolveUrl(imageUrl);
+			String payload = imagePayload(resolved);
+			// 有些存储拿不到 http 地址，或返回的是存储 id/本地路径；
+			// 火山只接受 http(s)/base64，这里退回收取原始字节转 base64。
+			if (!isHttpUrl(resolved) && (resolved == null || !resolved.regionMatches(true, 0, "data:", 0, 5))) {
+				String base64 = resolver.resolveBase64(imageUrl);
+				if (base64 != null && !base64.isEmpty() && !base64.equals(imageUrl)) {
+					payload = imagePayload(base64);
+				}
+			}
+			msgjo.addProperty("image_url", payload);
+			return msgjo;
+		}
+		return null;
+	}
+	private JsonObject createRequest(AIRequest request) {
+		// 历史消息统一交给 HistoryRequestBuilder 构造：除普通正文外，还要把会话历史里保存的
+		// reasoning_content、assistant(tool_calls) 与工具结果（tool）成对重建；
+		// 否则跨请求后模型只看到最终正文，看不到上一轮调用过什么工具、结果是什么。
+		// 附件地址解析和纯文本/多模态内容项的降级也由公共构造器统一处理。
+		JsonArray messages = HistoryRequestBuilder.createRequest(request, false, MEDIA_PARTS);
+		// 方舟的续写前缀不需要官方续写的 prefix 标记（方舟原生请求没有这个字段）；
+		// HISTORY 构造器把前缀消息追加在最后，这里只去掉该标记，保留其 role/content 与位置。
+		if (request.prefix != null && request.category != ModelCategory.REASONING && messages.size() > 0
+				&& messages.get(messages.size() - 1).isJsonObject()) {
+			messages.get(messages.size() - 1).getAsJsonObject().remove("prefix");
 		}
 		
 		JsonObject jo=new JsonObject();
@@ -330,10 +337,12 @@ public class VolcanoModelProvider implements ModelProvider{
 	public RespScheme sendAIRequest(AIRequest request) throws IOException {
 		VolcanoUsage realUsage=getModelUsage(request);
 		JsonObject jo=createRequest(request);
+		String requestedModel = jo.get("model").getAsString();
 		String tosend = gs.toJson(jo);
 		JsonObject retjs = createChatRequest().post().send(tosend).readJson();
 		//System.out.println(ppgs.toJson(retjs));
 		VolcanoRespScheme resp = gs.fromJson(retjs, VolcanoRespScheme.class);
+		resp.requestedModel = requestedModel;
 		if(resp.choices.get(0).message.reasoning_content!=null) {
 			logger.info("=================Reasoner===============");
 			logger.info(resp.choices.get(0).message.reasoning_content);
@@ -352,6 +361,7 @@ public class VolcanoModelProvider implements ModelProvider{
 		jo.addProperty("stream", true);
 		jo.add("stream_options", JsonBuilder.object().add("include_usage", true).add("chunk_include_usage", true).end());
 		StreamedAIOutput readable=new StreamedAIOutput();
+		readable.putResponseModel(jo.get("model").getAsString());
 		// 有工具时推理流要一直开着：工具调用与结果由 ToolCallContext 实时写进推理流与请求历史
 		boolean usesTool=!request.getTools().isEmpty();
 		// 工具调用的收集、次数限制、权限、许可与执行统一交给 ToolCallManager
@@ -400,6 +410,7 @@ public class VolcanoModelProvider implements ModelProvider{
 										return false;
 									}
 									VolcanoRespScheme scheme=gs.fromJson(s, VolcanoRespScheme.class);
+									readable.putResponseModel(scheme.model);
 									if(scheme.choices!=null&&scheme.choices.size()>0) {
 										Choice choice=scheme.choices.get(0);
 										Message delta=choice.delta;

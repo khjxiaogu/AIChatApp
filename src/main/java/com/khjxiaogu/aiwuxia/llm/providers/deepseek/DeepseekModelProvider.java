@@ -339,6 +339,7 @@ public class DeepseekModelProvider implements ModelProvider{
 		JsonArray ja=jo.get("messages").getAsJsonArray();
 		jo.addProperty("stream", true);
 		StreamedAIOutput readable=new StreamedAIOutput();
+		readable.putResponseModel(jo.get("model").getAsString());
 		DeepseekV4Usage usage=createUsage(request);
 		// 服务端联网工具也算“有工具”：推理流要一直开着，等最后一个 chunk 的 server_tool_calls
 		boolean usesTool=!request.getTools().isEmpty()||serverSearch;
@@ -396,6 +397,7 @@ public class DeepseekModelProvider implements ModelProvider{
 										streamError.set(DeepseekApiError.fromText(s, PHASE_STREAM));
 										return false;
 									}
+									readable.putResponseModel(scheme.model);
 									if (scheme.choices != null && !scheme.choices.isEmpty()) {
 										Choice choice=scheme.choices.get(0);
 										// 官方会话标题：流式在最后一个 chunk 的 delta.title 下发（可能缺失），

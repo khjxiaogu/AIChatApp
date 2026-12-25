@@ -80,6 +80,16 @@ public interface AIOutput {
     }
 
     /**
+     * 本次请求的模型标识，初始值为发送给供应商的 {@code model} 参数。
+     * 供应商返回非空模型标识时更新。多轮工具调用后取最后一次上报的标识。
+     *
+     * @return 模型标识，没有关联模型时为 {@code null}
+     */
+    public default String getResponseModel() {
+        return null;
+    }
+
+    /**
      * 获取最终输出内容的读取器。
      * <p>
      * 这是模型生成的最终回答或结果，通常直接呈现给用户。内容按段给出，纯文本段与图片等
@@ -236,6 +246,7 @@ public interface AIOutput {
 		 * </p>
 		 */
 		private volatile String title;
+		private volatile String responseModel;
 		/** 中断回调：模型请求被取消时执行一次（用于取消正在执行的工具/本地模型任务）。 */
 		private final List<Runnable> interruptListeners = new CopyOnWriteArrayList<>();
 		/**
@@ -382,6 +393,19 @@ public interface AIOutput {
 		public String getTitle() {
 			return title;
 		}
+
+		/** 写入请求模型或响应分块上报的模型，忽略空值。 */
+		public void putResponseModel(String model) {
+			if (model != null && !model.trim().isEmpty()) {
+				responseModel = model.trim();
+			}
+		}
+
+		@Override
+		public String getResponseModel() {
+			return responseModel;
+		}
+
 		public void exception(IOException ex) {
 			reasoner.putException(ex);
 			content.putException(ex);
@@ -521,6 +545,7 @@ public interface AIOutput {
 		private final List<Consumer<UsageIntf<?>>> usageListener = new ArrayList<>();
 		/** 官方顺带生成的会话标题，没有时为 null。 */
 		private volatile String title;
+		private final String responseModel;
 		/** 本轮正文的有限副本：轮末生成会话标题时用来回看这一轮回复了什么。 */
 		private final String capturedText;
 		/** 正文副本的最大字符数。 */
@@ -548,9 +573,16 @@ public interface AIOutput {
 		 */
 		public FilledAIOutput(MessageContents reasoning,MessageContents content,UsageIntf<?> usage,
 				String title) {
+			this(reasoning, content, usage, title, null);
+		}
+
+		/** 供应商一次性响应中的正文、用量、标题和实际模型。 */
+		public FilledAIOutput(MessageContents reasoning, MessageContents content, UsageIntf<?> usage,
+				String title, String responseModel) {
 			this.reasoner=new MessageReader(reasoning);
 			this.content=new MessageReader(content);
 			this.capturedText=capture(content);
+			this.responseModel = responseModel == null || responseModel.trim().isEmpty() ? null : responseModel.trim();
 			setTitle(title);
 			// 内容在构造时就已经全部给出，直接标记结束，读取方读完后能正常收工
 			this.reasoner.setEnded();
@@ -589,6 +621,10 @@ public interface AIOutput {
 		@Override
 		public String getTitle() {
 			return title;
+		}
+		@Override
+		public String getResponseModel() {
+			return responseModel;
 		}
 		@Override
 		public MessageReader getReasoner() {

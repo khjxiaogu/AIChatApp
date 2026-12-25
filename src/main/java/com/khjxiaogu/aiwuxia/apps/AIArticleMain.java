@@ -30,7 +30,6 @@ import java.util.Iterator;
 import java.util.List;
 
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
-import com.khjxiaogu.aiwuxia.llm.AIRequest;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.Builder;
 import com.khjxiaogu.aiwuxia.llm.AIRequest.TaskType;
 import com.khjxiaogu.aiwuxia.llm.LLMConnector;
@@ -120,7 +119,7 @@ public class AIArticleMain extends AIApplication {
 	}
 
 	public Builder constructAIrequest(AISession state, String status) {
-		Builder b = AIRequest.builder(state).taskType(TaskType.STORY).temperature(1.7f).maxTokens(8192);
+		Builder b = replyRequest(state).taskType(TaskType.STORY).temperature(1.7f).maxTokens(8192);
 		b.addHistoryItem(Role.SYSTEM,system);
 		if (status != null && !status.isEmpty())
 			b.addHistoryItem(Role.SYSTEM,status);

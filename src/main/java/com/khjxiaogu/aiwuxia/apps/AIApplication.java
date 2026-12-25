@@ -39,6 +39,11 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
+import com.khjxiaogu.aiwuxia.llm.AIRequest;
+import com.khjxiaogu.aiwuxia.llm.AIRequest.Builder;
+import com.khjxiaogu.aiwuxia.llm.AIRequest.ModelCategory;
+import com.khjxiaogu.aiwuxia.llm.AIRequest.ReasoningStrength;
+import com.khjxiaogu.aiwuxia.llm.AIRequest.ThinkingSettings;
 import com.khjxiaogu.aiwuxia.state.ApplicationStage;
 import com.khjxiaogu.aiwuxia.state.GsonHelper;
 import com.khjxiaogu.aiwuxia.state.ISaveData;
@@ -582,6 +587,28 @@ public abstract class AIApplication {
 	 */
 	public void onAppFrame(AISession state, JsonObject frame) {
 	}
+
+	/** 生成主回复时的默认思考档位，null 表示默认关闭。 */
+	protected ReasoningStrength defaultReplyStrength() {
+		return null;
+	}
+
+	/** 构建主回复请求，应用默认值与会话自定义设置均参与推理参数解析。 */
+	protected Builder replyRequest(AISession state) {
+		return applyDefaultReplyStrength(AIRequest.builder(state));
+	}
+
+	private Builder applyDefaultReplyStrength(Builder builder) {
+		ReasoningStrength strength = defaultReplyStrength();
+		return strength == null ? builder : builder.strength(strength);
+	}
+
+	/** 取得关闭自定义时主回复实际采用的思考设置，包含旧模型标识中的思考参数。 */
+	public ThinkingSettings getDefaultThinking(AISession state, String modelHint) {
+		AIRequest request = applyDefaultReplyStrength(AIRequest.builder(state.user)).modelHint(modelHint).build();
+		return new ThinkingSettings(false, request.category == ModelCategory.REASONING, request.strength);
+	}
+
 	/**
 	 * 本应用是否包含朗读（语音合成）服务。
 	 * <p>

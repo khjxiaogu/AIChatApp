@@ -1762,12 +1762,13 @@
                 threshold: 0.2
             };
         }
+        var size = await sdxlImageSize(req, image);
         var payload = {
             prompt: req.prompt || '',
             negative_prompt: req.negativePrompt || req.negative_prompt || '',
             steps: number(req.steps, 20),
-            width: number(req.width, 1200),
-            height: number(req.height, 1200),
+            width: size.width,
+            height: size.height,
             restore_faces: false,
             sampler_name: action === 'txt2img' ? 'Euler a' : 'DPM++ 2M',
             scheduler: 'Karras'
@@ -1781,6 +1782,91 @@
             payload.alwayson_scripts = regionalArgs(!!req.is_row, typeof req.ratio === 'string' ? req.ratio : '');
         }
         return payload;
+    }
+
+    /* ===================== “原比例”：沿用参考图宽高比 ===================== */
+
+    /** 与 Java 侧 SDXLApi 保持一致：目标像素总量约 1920×1080，边长按 8 对齐。 */
+    var SDXL_ORIGINAL_TARGET_PIXELS = 1920 * 1080;
+    var SDXL_ORIGINAL_SIZE_ALIGN = 8;
+
+    /** 求本次请求的生成尺寸：宽高为 0 表示“原比例”，由本页拿到的参考图换算。 */
+    async function sdxlImageSize(req, image) {
+        var width = Number(req.width);
+        var height = Number(req.height);
+        if (!isFinite(width) || !isFinite(height)) {
+            // 没有尺寸字段时沿用旧默认值，与原比例无关
+            return { width: number(req.width, 1200), height: number(req.height, 1200) };
+        }
+        if (isFinite(width) && isFinite(height) && width > 0 && height > 0) {
+            return { width: width, height: height };
+        }
+        var source = await sdxlReferenceImageSize(image);
+        var scale = Math.sqrt(SDXL_ORIGINAL_TARGET_PIXELS / (source.width * source.height));
+        return {
+            width: sdxlAlignSize(source.width * scale),
+            height: sdxlAlignSize(source.height * scale)
+        };
+    }
+
+    /** 边长按 8 对齐，且不小于 8。 */
+    function sdxlAlignSize(value) {
+        return Math.max(SDXL_ORIGINAL_SIZE_ALIGN,
+            Math.round(value / SDXL_ORIGINAL_SIZE_ALIGN) * SDXL_ORIGINAL_SIZE_ALIGN);
+    }
+
+    /** 读取 Base64 参考图的宽高；不是 Base64 时给出可读错误。 */
+    async function sdxlReferenceImageSize(image) {
+        if (!image) {
+            throw new Error('原比例需要参考图');
+        }
+        var value = image;
+        if (/^data:/.test(value)) {
+            value = value.slice(value.indexOf(',') + 1);
+        }
+        if (value.indexOf('://') >= 0 || value.charAt(0) === '/') {
+            throw new Error('原比例无法读取参考图尺寸：参考图不是可直接解析的 Base64');
+        }
+        var binary;
+        try {
+            binary = atob(value.replace(/\s+/g, ''));
+        } catch (e) {
+            throw new Error('原比例无法读取参考图尺寸：参考图不是有效的 Base64');
+        }
+        var bytes = new Uint8Array(binary.length);
+        for (var i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        var blob = new Blob([bytes], { type: 'application/octet-stream' });
+        if (typeof createImageBitmap === 'function') {
+            var bitmap = await createImageBitmap(blob);
+            var size = { width: bitmap.width, height: bitmap.height };
+            if (typeof bitmap.close === 'function') {
+                bitmap.close();
+            }
+            if (!size.width || !size.height) {
+                throw new Error('原比例无法读取参考图尺寸');
+            }
+            return size;
+        }
+        return await sdxlImageSizeByUrl(blob);
+    }
+
+    /** 浏览器不支持 createImageBitmap 时，用 Image 读取宽高。 */
+    function sdxlImageSizeByUrl(blob) {
+        return new Promise(function (resolve, reject) {
+            var url = URL.createObjectURL(blob);
+            var img = new Image();
+            img.onload = function () {
+                URL.revokeObjectURL(url);
+                resolve({ width: img.naturalWidth, height: img.naturalHeight });
+            };
+            img.onerror = function () {
+                URL.revokeObjectURL(url);
+                reject(new Error('原比例无法读取参考图尺寸'));
+            };
+            img.src = url;
+        });
     }
 
     /* ===================== 附件拉取（WebSocket / LMA1） ===================== */

@@ -78,6 +78,12 @@ public class ToolJob<T> extends CompletableFuture<T> implements Consumer<ToolPro
 
 	/** 状态：由 job 与所有派生 job 共享。 */
 	private final Status status;
+	/** 保护取消回调的注册与触发，确保取消早于注册时也能执行。 */
+	private final Object cancelLock = new Object();
+	/** 取消时要执行一次的回调；在 cancelLock 之外调用，避免与状态锁互相等待。 */
+	private Runnable cancelAction;
+	private boolean cancelFired;
+	private boolean cancelRequested;
 
 	/**
 	 * 本轮工具调用的用量接收方。
@@ -293,6 +299,70 @@ public class ToolJob<T> extends CompletableFuture<T> implements Consumer<ToolPro
 		}
 	}
 
+	/**
+	 * 注册取消回调，job 被 {@link #cancel(boolean)} 时执行一次。
+	 * <p>
+	 * 如果 job 已经取消，回调会立即执行；回调在锁外运行，可以安全地终止子进程等资源。
+	 * 重复注册会覆盖之前的回调。
+	 * </p>
+	 *
+	 * @param action 取消回调，可为 null
+	 */
+	public void onCancel(Runnable action) {
+		if (action == null) {
+			return;
+		}
+		boolean fire = false;
+		boolean cancelNow = false;
+		synchronized (cancelLock) {
+			if (cancelFired || isCancelled()) {
+				cancelFired = true;
+				fire = true;
+			} else if (!isDone()) {
+				cancelAction = action;
+				if (cancelRequested) {
+					cancelFired = true;
+					cancelAction = null;
+					fire = true;
+					cancelNow = true;
+				}
+			}
+		}
+		if (cancelNow) {
+			if (cancel(true)) {
+				runCancelAction(action);
+			}
+		} else if (fire) {
+			runCancelAction(action);
+		}
+	}
+
+	/**
+	 * 请求取消任务，但只有注册过取消回调的 job 才真正取消。
+	 * <p>
+	 * 回调尚未注册时先记下请求，等 {@link #onCancel(Runnable)} 注册时立即取消并执行回调；
+	 * 没有取消回调的工具保持原有取消路径（例如先向本地模型下发取消请求）。
+	 * </p>
+	 *
+	 * @param mayInterruptIfRunning 是否允许中断任务线程
+	 * @return 是否已经取消
+	 */
+	public boolean requestCancellation(boolean mayInterruptIfRunning) {
+		synchronized (cancelLock) {
+			if (cancelFired || isCancelled()) {
+				return true;
+			}
+			if (cancelAction == null) {
+				if (isDone()) {
+					return false;
+				}
+				cancelRequested = true;
+				return false;
+			}
+		}
+		return cancel(mayInterruptIfRunning);
+	}
+
 	@Override
 	public boolean complete(T value) {
 		boolean done = super.complete(value);
@@ -316,8 +386,34 @@ public class ToolJob<T> extends CompletableFuture<T> implements Consumer<ToolPro
 		boolean cancelled = super.cancel(mayInterruptIfRunning);
 		if (cancelled) {
 			close();
+			fireCancel();
 		}
 		return cancelled;
+	}
+
+	/** 执行并清除取消回调；与 {@link #onCancel(Runnable)} 竞争时保证只执行一次。 */
+	private void fireCancel() {
+		Runnable action;
+		synchronized (cancelLock) {
+			if (cancelFired) {
+				return;
+			}
+			cancelFired = true;
+			action = cancelAction;
+			cancelAction = null;
+		}
+		runCancelAction(action);
+	}
+
+	private static void runCancelAction(Runnable action) {
+		if (action == null) {
+			return;
+		}
+		try {
+			action.run();
+		} catch (Throwable ex) {
+			ex.printStackTrace();
+		}
 	}
 
 	/**

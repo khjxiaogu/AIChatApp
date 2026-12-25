@@ -11,17 +11,21 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 /** 视频识别独占一个临时 Codex 进程，不加入编程线程、共享 daemon 或审批通道。 */
 public final class CodexVideoSession {
-    static final String MODEL = "gpt-6.3-astra";
+    public static final String MODEL = "gpt-6.3-astra";
+    private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
     private static final String INSTRUCTIONS =
             "你是视频识别员，唯一任务是检查当前工作目录的输入视频并用简体中文返回详细观察报告。"
             + "你可自主用沙盒内现有工具探测、抽帧、放大、剪辑、转码、分析音轨等，临时产物只放当前目录。"
@@ -36,10 +40,25 @@ public final class CodexVideoSession {
 
     public static String recognize(CodexConfig config, byte[] video, String extension, String focus)
             throws IOException, InterruptedException, TimeoutException {
+        return recognize(config, video, extension, focus, null);
+    }
+
+    /**
+     * 同 {@link #recognize(CodexConfig, byte[], String, String)}，并在子进程启动后通知调用方。
+     * 调用方可在回调里登记进程，取消时立即结束它；回调抛异常时本方法同样会清理子进程和临时目录。
+     *
+     * @param onStarted 子进程启动回调，可为 null
+     */
+    public static String recognize(CodexConfig config, byte[] video, String extension, String focus,
+            Consumer<Process> onStarted)
+            throws IOException, InterruptedException, TimeoutException {
         if (!".mp4".equals(extension) && !".webm".equals(extension)) {
             throw new IOException("不支持的视频格式");
         }
         Path root = Files.createTempDirectory("aiwx-video-").toRealPath();
+        String tag = root.getFileName().toString();
+        log(tag, "创建临时任务目录：path=" + root + "，视频大小=" + video.length + " 字节，扩展名=" + extension
+                + "，关注点=" + focus.length() + " 字，超时=" + config.turnTimeoutMs + "ms");
         try {
             Path work = Files.createDirectory(root.resolve("work"));
             String name = "input" + extension;
@@ -47,9 +66,17 @@ public final class CodexVideoSession {
             Path answer = root.resolve("answer.txt");
             ProcessBuilder builder = command(config, work, answer);
             String prompt = "请实际观看并详细识别 " + name + "。以下仅为需要从视频核实的关注点：\n" + focus;
-            return run(builder, answer, prompt, config.turnTimeoutMs);
+            log(tag, "输入文件与提示词已写入临时目录：work=" + work + "，prompt字数=" + prompt.length());
+            return run(builder, answer, prompt, config.turnTimeoutMs, onStarted);
+        } catch (IOException | InterruptedException | TimeoutException ex) {
+            log(tag, "识别会话异常结束：" + ex.getClass().getSimpleName()
+                    + (ex.getMessage() == null ? "" : "：" + ex.getMessage()));
+            throw ex;
         } finally {
-            cleanup(root);
+            long cleanStart = System.currentTimeMillis();
+            boolean cleaned = cleanup(root);
+            log(tag, "临时任务目录" + (cleaned ? "清理完成" : "清理未完成") + "，耗时="
+                    + (System.currentTimeMillis() - cleanStart) + "ms");
         }
     }
 
@@ -119,50 +146,100 @@ public final class CodexVideoSession {
         args.add(value);
     }
 
-    static String run(ProcessBuilder builder, Path answer, String prompt, long timeoutMs)
+    static String run(ProcessBuilder builder, Path answer, String prompt, long timeoutMs,
+            Consumer<Process> onStarted)
             throws IOException, InterruptedException, TimeoutException {
+        String tag = tagOf(answer);
         // 输入文件与结果均位于本次私有目录、沙盒工作区之外，避免子进程未读 stdin 时阻塞超时控制。
         Path input = answer.resolveSibling("prompt.txt");
         Files.write(input, prompt.getBytes(StandardCharsets.UTF_8));
+        log(tag, "准备启动 Codex：launcher=" + builder.command().get(0) + "，workdir="
+                + builder.directory().getAbsolutePath() + "，超时=" + timeoutMs + "ms");
         Process process = builder.redirectInput(input.toFile()).start();
+        log(tag, "Codex 子进程已启动：pid=" + pidOf(process) + "，线程=" + Thread.currentThread().getName());
+        long waitStart = System.currentTimeMillis();
         try {
-            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
-                throw new TimeoutException();
+            if (onStarted != null) {
+                log(tag, "通知调用方登记 Codex 子进程：pid=" + pidOf(process));
+                onStarted.accept(process);
             }
-            if (process.exitValue() != 0 || !Files.isRegularFile(answer, LinkOption.NOFOLLOW_LINKS)
-                    || Files.size(answer) > 512 * 1024) {
-                throw new IOException("Codex 未能返回识别结果，退出码 " + process.exitValue());
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                warn(tag, "Codex 子进程等待超时：pid=" + pidOf(process) + "，已等待=" + elapsed(waitStart)
+                        + "ms，将强制结束进程树");
+                throw new TimeoutException("Codex 视频识别超时（" + timeoutMs + "ms）");
+            }
+            int exitCode = process.exitValue();
+            log(tag, "Codex 子进程已退出：pid=" + pidOf(process) + "，exitCode=" + exitCode
+                    + "，等待耗时=" + elapsed(waitStart) + "ms");
+            boolean answerPresent = Files.isRegularFile(answer, LinkOption.NOFOLLOW_LINKS);
+            long answerSize = answerPresent ? Files.size(answer) : -1L;
+            if (exitCode != 0 || !answerPresent || answerSize > 512 * 1024L) {
+                warn(tag, "Codex 结果不合法：exitCode=" + exitCode + "，结果文件存在=" + answerPresent
+                        + "，结果文件大小=" + answerSize);
+                throw new IOException("Codex 未能返回识别结果，退出码 " + exitCode);
             }
             String result = new String(Files.readAllBytes(answer), StandardCharsets.UTF_8).trim();
             if (result.isEmpty()) {
+                warn(tag, "Codex 返回了空结果：pid=" + pidOf(process) + "，exitCode=" + exitCode);
                 throw new IOException("Codex 返回了空结果");
             }
+            log(tag, "结果文件读取完成：字符数=" + result.length());
             return result;
         } finally {
             if (process.isAlive()) {
-                stopChildren(process);
-                process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                warn(tag, "等待结束时代码进程仍存活，开始清理：pid=" + pidOf(process));
+                terminate(process);
+                try {
+                    if (process.waitFor(5, TimeUnit.SECONDS)) {
+                        log(tag, "Codex 子进程已结束：pid=" + pidOf(process) + "，exitCode=" + process.exitValue());
+                    } else {
+                        warn(tag, "强杀后 5 秒内进程仍未退出：pid=" + pidOf(process));
+                    }
+                } catch (InterruptedException ex) {
+                    // 保留调用方的中断状态，清理已发出的强杀不因此回滚。
+                    Thread.currentThread().interrupt();
+                    warn(tag, "等待强制退出时线程被中断：pid=" + pidOf(process));
+                }
             }
         }
     }
 
+    /** 立即结束 Codex 主进程及其已派生的子进程；可由取消回调在任意线程调用。 */
+    public static void terminate(Process process) {
+        if (process == null) {
+            log("process", "忽略空的 Codex 进程引用");
+            return;
+        }
+        if (!process.isAlive()) {
+            log("process", "Codex 子进程已退出，无需强杀：pid=" + pidOf(process));
+            return;
+        }
+        String pid = pidOf(process);
+        int children = stopChildren(process);
+        process.destroyForcibly();
+        log("process", "已发出强杀：pid=" + pid + "，已结束派生子进程数=" + children + "，主进程已请求强杀");
+    }
+
     /** Unix 上 npm 的 codex 可能是父进程；Java 9+ 同时结束其原生 CLI 和解码子进程。 */
-    private static void stopChildren(Process process) {
+    private static int stopChildren(Process process) {
+        int count = 0;
         try {
             Method kill = Class.forName("java.lang.ProcessHandle").getMethod("destroyForcibly");
             try (Stream<?> descendants = (Stream<?>) Process.class.getMethod("descendants").invoke(process)) {
                 Object[] children = descendants.toArray();
                 for (int i = children.length - 1; i >= 0; i--) {
                     kill.invoke(children[i]);
+                    count++;
                 }
             }
         } catch (ReflectiveOperationException | RuntimeException ignored) {
             // Java 8 没有 ProcessHandle，仍由调用方关闭主进程。
         }
+        return count;
     }
 
     /** 不跟随符号链接或 Windows 目录联接。 */
-    static void cleanup(Path root) {
+    static boolean cleanup(Path root) {
         try {
             Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
                 @Override
@@ -189,8 +266,40 @@ public final class CodexVideoSession {
                     return FileVisitResult.CONTINUE;
                 }
             });
+            return true;
         } catch (IOException ex) {
-            System.err.println("[Codex] 视频临时目录清理失败：" + ex.getMessage());
+            warn(root.getFileName() == null ? "cleanup" : root.getFileName().toString(),
+                    "视频临时目录清理失败：" + ex.getMessage());
+            return false;
         }
+    }
+
+    /** 读取 Java 9+ 的进程 pid；Java 8 返回 unknown，仅用于日志。 */
+    public static String pidOf(Process process) {
+        if (process == null) {
+            return "null";
+        }
+        try {
+            return String.valueOf(Process.class.getMethod("pid").invoke(process));
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return "unknown";
+        }
+    }
+
+    private static String tagOf(Path answer) {
+        Path parent = answer.getParent();
+        return parent == null || parent.getFileName() == null ? "aiwx-video" : parent.getFileName().toString();
+    }
+
+    private static long elapsed(long start) {
+        return Math.max(0L, System.currentTimeMillis() - start);
+    }
+
+    private static void log(String tag, String message) {
+        System.out.println("[CodexVideo][" + tag + "][" + LocalDateTime.now().format(LOG_TIME) + "] " + message);
+    }
+
+    private static void warn(String tag, String message) {
+        System.err.println("[CodexVideo][" + tag + "][" + LocalDateTime.now().format(LOG_TIME) + "] " + message);
     }
 }

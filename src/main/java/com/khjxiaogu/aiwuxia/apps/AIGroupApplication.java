@@ -117,11 +117,15 @@ public class AIGroupApplication extends AIApplication {
 			});
 		}
 	}
+	@Override
+	protected ReasoningStrength defaultReplyStrength() {
+		return ReasoningStrength.WEAK;
+	}
+
 	public AIRequest constructAIrequest(AISession state) throws IOException {
 
-		// 工具由会话持有的 ToolCallManager 提供（AIRequest.builder(state) 已取用）
-		Builder builder=AIRequest.builder(state).taskType(TaskType.STORY)
-			.strength(ReasoningStrength.WEAK).multimodal(MultimodalType.TEXT_ONLY);
+		// 工具由会话持有的 ToolCallManager 提供。
+		Builder builder=replyRequest(state).taskType(TaskType.STORY).multimodal(MultimodalType.TEXT_ONLY);
 		// 群聊会话还没有标题时，本轮顺带生成一个，轮末由 AIGroupSession#onGenComplete 存进会话 extra。
 		// DeepSeek 官方顺带生成；其它提供商在轮末用该系列最便宜模型、关闭思维链、JSON 输出兜底生成
 		if (state.needsChatTitle())

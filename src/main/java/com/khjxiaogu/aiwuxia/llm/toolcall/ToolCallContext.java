@@ -346,6 +346,15 @@ public class ToolCallContext {
 		if (manager != null) {
 			manager.cancelAllRunning(reason);
 		}
+		// 同步工具不登记为 ToolTask，必须通知它的 job 才能取消子进程等耗时操作。
+		// requestCancellation 只取消显式注册了取消回调的 job，不改变本地模型工具的取消与返还流程。
+		for (ToolJob<?> job : runningJobs) {
+			try {
+				job.requestCancellation(true);
+			} catch (Throwable ignored) {
+				// 取消是尽力而为：任务可能刚好已经结束
+			}
+		}
 	}
 
 	/**

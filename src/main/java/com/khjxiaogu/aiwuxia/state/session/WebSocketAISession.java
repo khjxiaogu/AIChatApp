@@ -49,12 +49,16 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.khjxiaogu.aiwuxia.AIChatService;
 import com.khjxiaogu.aiwuxia.apps.AIApplication;
 import com.khjxiaogu.aiwuxia.apps.ApplicationAttributes;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
+import com.khjxiaogu.aiwuxia.llm.AIRequest;
+import com.khjxiaogu.aiwuxia.llm.AIRequest.ReasoningStrength;
+import com.khjxiaogu.aiwuxia.llm.AIRequest.ThinkingSettings;
 import com.khjxiaogu.aiwuxia.llm.ModelDiscounts;
 import com.khjxiaogu.aiwuxia.llm.scheme.Choice.ToolCall;
 import com.khjxiaogu.aiwuxia.llm.scheme.UsageIntf;
@@ -325,9 +329,9 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 				.add("modelTree", buildModelTree())
 				// model 只表示会话的显式选择（空串 = 跟随应用默认模型）；应用默认模型本身与
 				// 它的显示名单独下发，前端据此把首行显示成“默认模型（xxx）”并正确回显选中项
-				.add("model", super.getModelHint())
-				.add("defaultModel", getDefaultModelHint())
-				.add("defaultModelName", modelDisplayName(getDefaultModelHint()))
+				.add("model", AIRequest.modelIdentifier(super.getModelHint()))
+				.add("defaultModel", AIRequest.modelIdentifier(getDefaultModelHint()))
+				.add("defaultModelName", modelDisplayName(AIRequest.modelIdentifier(getDefaultModelHint())))
 				.add("defaultModelDiscount", ModelDiscounts.label(getDefaultModelHint()))
 				// 上行帧回执能力：前端看到 seqAck=true 才启用“停等 + 同 seq 重发”，
 				// 看不到就退回旧行为（不等回执、靠 msgId/历史对账），避免新旧版本互锁。
@@ -336,6 +340,8 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		// 语音模型列表：普通应用按助手角色解析，世界演出（按说话人分音色）列出全部已配置音色
 		openingStatus.add("voiceModels", buildVoiceModelList(voiceRoleName()));
 		openingStatus.add("voiceSpeakers", buildVoiceSpeakerList());
+		openingStatus.add("thinkingSettings", thinkingSettingsState());
+		openingStatus.add("defaultThinking", defaultThinkingState(getModelHint()));
 		openingStatus.add("toolCalls", buildToolCallSnapshot());
 		appendStatusExtras(openingStatus);
 		conn.writeAndFlush(new TextWebSocketFrame(openingStatus.toString()));
@@ -547,9 +553,7 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	 */
 	protected JsonArray buildModelList() {
 		JsonArray models=new JsonArray();
-		for(String s:attributes.models) {
-			if(s==null||s.isEmpty())
-				continue;
+		for(String s:selectableModelIds()) {
 			JsonObject item=new JsonObject();
 			item.addProperty("key", s);
 			item.addProperty("name", modelDisplayName(s));
@@ -558,6 +562,17 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 			if(!discountLabel.isEmpty())
 				item.addProperty("discountLabel", discountLabel);
 			models.add(item);
+		}
+		return models;
+	}
+
+	private Set<String> selectableModelIds() {
+		Set<String> models = new LinkedHashSet<>();
+		for (String hint : attributes.models) {
+			String id = AIRequest.modelIdentifier(hint);
+			if (!id.isEmpty()) {
+				models.add(id);
+			}
 		}
 		return models;
 	}
@@ -591,21 +606,23 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	/**
 	 * 构建当前应用可用模型的目录树。
 	 * <p>
-	 * 模型标识按 "/" 切分成分层节点，公共前缀合并为同一个目录节点；
-	 * 每个节点自身也是一个合法的模型标识（即该节点的完整路径），
-	 * 因此中间层目录同样可以被选中。
+	 * 模型标识按 "/" 切分成分层节点，公共前缀合并为同一个目录节点。
+	 * 未列入应用模型列表的中间层仅用于展开和折叠。
 	 * 节点默认全部展开，折叠状态由前端各自维护，这里只输出结构与翻译后的显示名。
 	 * </p>
 	 *
 	 * @return 树形结构的 JSON 数组，每项包含 key（完整路径）、name（显示名）与 children（子节点）
 	 */
 	protected JsonArray buildModelTree() {
+		return buildModelTree(selectableModelIds());
+	}
+
+	/** 根据调用方提供的可选模型标识构建目录树。 */
+	protected JsonArray buildModelTree(Set<String> models) {
 		JsonArray tree=new JsonArray();
 		// 以完整路径为键，保证不同模型共用的前缀只生成一个节点
 		Map<String,JsonObject> known=new LinkedHashMap<>();
-		for(String model:attributes.models) {
-			if(model==null||model.isEmpty())
-				continue;
+		for(String model:models) {
 			NameTranslator helper=parent.modelTranslations.get(model.split("/")[0]);
 			JsonArray siblings=tree;
 			StringBuilder path=new StringBuilder();
@@ -621,6 +638,7 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 					String translate=helper==null?segment:helper.translate(segment);
 					node=new JsonObject();
 					node.addProperty("key", current);
+					node.addProperty("selectable", models.contains(current));
 					// 无翻译（例如服务商本身的译名为空）时回退为原始片段，避免出现无名节点
 					node.addProperty("name", translate==null||translate.isEmpty()?segment:translate);
 					// 该路径本身是配置了折扣的模型时带上折扣标签（例如“7折”）
@@ -665,9 +683,10 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 	 * @param model 模型标识（按 "/" 分层的完整路径）
 	 */
 	public void setModel(String model) {
-		final String requested=model==null?"":model;
-		if(!requested.isEmpty()&&!attributes.models.contains(requested)) {
-			sendModelHint(getExtraData().modelHint);
+		String requested = ApplicationAttributes.modelHintForChoice(attributes.models, model == null ? "" : model,
+				getDefaultModelHint());
+		if (requested == null) {
+			sendModelHint(super.getModelHint());
 			return;
 		}
 		getCommandExec().submit(()->{
@@ -677,18 +696,68 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		sendModelHint(requested);
 	}
 
+	protected JsonObject defaultThinkingState(String modelHint) {
+		ThinkingSettings thinking = getAiapp().getDefaultThinking(this, modelHint);
+		return JsonBuilder.object().add("enabled", thinking.enabled).add("strength", thinking.strength.name()).end();
+	}
+
+	private JsonElement thinkingSettingsState() {
+		ThinkingSettings thinking = getExtraData().thinkingSettings;
+		if (thinking == null || thinking.strength == null) {
+			return JsonNull.INSTANCE;
+		}
+		return JsonBuilder.object().add("override", thinking.override).add("enabled", thinking.enabled)
+				.add("strength", thinking.strength.name()).end();
+	}
+
+	private void sendThinkingSettings() {
+		JsonObject frame = JsonBuilder.object().add("type", "thinkingSettings").end();
+		frame.add("thinkingSettings", thinkingSettingsState());
+		sendFrame(frame.toString());
+	}
+
+	private void setThinkingSettings(JsonElement value) {
+		final ThinkingSettings settings;
+		try {
+			if (value != null && value.isJsonObject()) {
+				JsonObject object = value.getAsJsonObject();
+				JsonElement override = object.get("override");
+				JsonElement enabled = object.get("enabled");
+				JsonElement strength = object.get("strength");
+				if (override == null || !override.isJsonPrimitive() || !override.getAsJsonPrimitive().isBoolean()
+						|| enabled == null || !enabled.isJsonPrimitive() || !enabled.getAsJsonPrimitive().isBoolean()
+						|| strength == null || !strength.isJsonPrimitive() || !strength.getAsJsonPrimitive().isString()) {
+					throw new IllegalArgumentException();
+				}
+				settings = new ThinkingSettings(override.getAsBoolean(), enabled.getAsBoolean(),
+						ReasoningStrength.valueOf(strength.getAsString()));
+			} else {
+				throw new IllegalArgumentException();
+			}
+		} catch (IllegalArgumentException ex) {
+			sendNotice("无效的思考设置");
+			sendThinkingSettings();
+			return;
+		}
+		getCommandExec().submit(() -> {
+			getExtraData().thinkingSettings = settings;
+			flush();
+			sendThinkingSettings();
+		});
+	}
+
 	/**
 	 * 把会话当前的模型选择回发给前端。
 	 * <p>
-	 * 默认按对话前端的帧格式下发 {@code model} 字段；使用其它帧协议的前端（如绘画前端按 {@code type} 分发）
-	 * 可重写本方法。字段值只表示会话的显式选择，空串表示已恢复为跟随应用默认模型，
-	 * 应用默认模型本身由 status 帧的 {@code defaultModel}/{@code defaultModelName} 提供。
+	 * {@code model} 为会话的显式模型选择，{@code defaultThinking} 为该模型跟随应用时的思考设置。
 	 * </p>
 	 *
-	 * @param model 会话显式选择的模型标识，空串表示跟随应用默认
+	 * @param model 会话保存的模型标识，空串表示跟随应用默认
 	 */
 	protected void sendModelHint(String model) {
-		sendFrame(JsonBuilder.object().add("type", "model").add("model", model).end().toString());
+		JsonObject frame = JsonBuilder.object().add("type", "model").add("model", AIRequest.modelIdentifier(model)).end();
+		frame.add("defaultThinking", defaultThinkingState(model.isEmpty() ? getDefaultModelHint() : model));
+		sendFrame(frame.toString());
 	}
 	
 	/**
@@ -938,6 +1007,7 @@ public class WebSocketAISession extends AISession implements WebsocketEvents,Cha
 		frameHandlers.put("model", (jo,state)->{
 			state.setModel(jo.has("model")&&!jo.get("model").isJsonNull()?jo.get("model").getAsString():"");
 		});
+		frameHandlers.put("thinkingSettings", (jo, state) -> state.setThinkingSettings(jo.get("thinkingSettings")));
 		frameHandlers.put("genVoice", (jo,state)->{
 			// 上行帧：genVoice{id?,regenerate?}
 			//   id        目标历史条目标识符；省略或 <=0 表示最新一条（兼容旧前端）

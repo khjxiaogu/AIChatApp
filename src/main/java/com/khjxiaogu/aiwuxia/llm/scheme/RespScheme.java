@@ -29,12 +29,16 @@ import com.khjxiaogu.aiwuxia.llm.AIOutput;
 import com.khjxiaogu.aiwuxia.state.history.message.MutableMessageContents;
 
 public abstract class RespScheme {
+	public String model;
+	/** 请求发给供应商的模型标识，供响应缺少 model 时回退。 */
+	public transient String requestedModel;
 	public List<Choice> choices;
 	public abstract UsageIntf<?> getUsage();
 	public AIOutput toOutput(){
 		Choice.Message message=choices.get(0).message;
+		String responseModel = model == null || model.trim().isEmpty() ? requestedModel : model;
 		return new AIOutput.FilledAIOutput(new MutableMessageContents(message.reasoning_content),
-				message.content,getUsage(),message.title);
+				new MutableMessageContents(message.content), getUsage(), message.title, responseModel);
 
 	}
 }

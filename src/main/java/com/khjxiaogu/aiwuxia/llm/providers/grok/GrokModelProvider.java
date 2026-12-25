@@ -185,6 +185,7 @@ public class GrokModelProvider implements ModelProvider {
 		logger.info("trigger generation");
 
 		StreamedAIOutput readable = new StreamedAIOutput();
+		readable.putResponseModel(jo.get("model").getAsString());
 		GrokUsage usage = new GrokUsage();
 		// 有工具时推理流要一直开着：工具调用与结果由 ToolCallContext 实时写进推理流
 		boolean usesTool = !request.getTools().isEmpty();
@@ -244,6 +245,7 @@ public class GrokModelProvider implements ModelProvider {
 									return false;
 								}
 								GrokRespScheme scheme = gs.fromJson(s, GrokRespScheme.class);
+								readable.putResponseModel(scheme.model);
 								if (scheme.usage != null) {
 									roundUsage.set(scheme.usage);
 									usageReported.set(true);

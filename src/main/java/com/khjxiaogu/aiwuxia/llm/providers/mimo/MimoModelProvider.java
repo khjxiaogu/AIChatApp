@@ -202,6 +202,7 @@ public class MimoModelProvider implements ModelProvider{
 		JsonArray ja=jo.get("messages").getAsJsonArray();
 		jo.addProperty("stream", true);
 		StreamedAIOutput readable=new StreamedAIOutput();
+		readable.putResponseModel(jo.get("model").getAsString());
 		MimoUsage usage=createUsage(request);
 		boolean usesTool=!request.getTools().isEmpty();
 		// 工具调用的收集、次数限制、权限、许可与执行统一交给 ToolCallManager
@@ -234,7 +235,8 @@ public class MimoModelProvider implements ModelProvider{
 									//if(readable.isEnded())
 									//	throw new ClientTruncatedException();
 									MimoRespScheme scheme=gs.fromJson(s, MimoRespScheme.class);
-									if(!scheme.choices.isEmpty()) {
+									readable.putResponseModel(scheme.model);
+									if(scheme.choices!=null&&!scheme.choices.isEmpty()) {
 										Choice choice=scheme.choices.get(0);
 										if(choice.delta.reasoning_content!=null&&!choice.delta.reasoning_content.isEmpty()) {
 											readable.putReasoner(new PlainText(choice.delta.reasoning_content));

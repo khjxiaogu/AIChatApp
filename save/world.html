@@ -884,6 +884,7 @@
 						</button>
 					</div>
 					<p class="setting-hint" v-if="optionsEnabled">开启后每轮结束会生成可点击选项；点击或手动发送后清空。</p>
+					<ai-thinking-settings></ai-thinking-settings>
 					<!-- 世界模型：导演/选项模型 + 演员逐个调整入口（演员列表放在固定尺寸弹层里，不撑长设置面板） -->
 					<div class="setting-subhead">世界模型</div>
 					<div class="setting-row" v-if="aiWorldModels && aiWorldModels.director">
@@ -1609,7 +1610,7 @@
 						}
 						return id;
 					},
-					// 按 "a/b" 层级把扁平模型列表组装成目录树；父节点本身也是合法模型
+					// 兼容只下发扁平模型列表的旧服务端
 					buildModelTree(options){
 						var roots=[];
 						var byKey={};
@@ -1626,11 +1627,14 @@
 								path = path ? path+'/'+segment : segment;
 								var node=byKey[path];
 								if(!node) {
-									node={key:path,name:segment,children:[]};
+									node={key:path,name:segment,children:[],selectable:false};
 									byKey[path]=node;
 									siblings.push(node);
 								}
-								if(j===parts.length-1 && item.name) node.name=item.name;
+								if(j===parts.length-1) {
+									node.selectable=true;
+									if(item.name) node.name=item.name;
+								}
 								siblings=node.children;
 							}
 						}
@@ -1670,7 +1674,7 @@
 						this.modelTreeRole=role;
 						this.modelTreeTitle=title;
 						this.modelTreeDefaultLabel=defaultLabel;
-						this.modelTreeNodes=this.buildModelTree(roleState.options||[]);
+						this.modelTreeNodes=roleState.modelTree||this.buildModelTree(roleState.options||[]);
 						this.modelTreeSelected=current;
 						this.showModelTree=true;
 					},

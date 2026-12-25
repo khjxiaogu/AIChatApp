@@ -884,8 +884,8 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
      */
     private boolean handleRoutedPrivateMessage(IncomingMessage msg) {
         String userId = msg.getSenderId();
-        boolean hasVideo = msg.getContents().stream().anyMatch(IncomingContent.VideoBlock.class::isInstance);
-        if (userId == null || userId.isEmpty() || (!hasVideo && msg.getPlainText().trim().isEmpty())) {
+        boolean hasMedia = hasMediaContent(msg);
+        if (userId == null || userId.isEmpty() || (!hasMedia && msg.getPlainText().trim().isEmpty())) {
             return false;
         }
         rememberPrivateUserName(userId, msg.getSenderName());
@@ -944,7 +944,7 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
         if (owner instanceof MultiAgentSession) {
             ((MultiAgentSession) owner).getVideoRecognition().remember(msg);
         }
-        String text = hasVideo ? buildBody(msg) : msg.getPlainText();
+        String text = hasMedia ? buildBody(msg) : msg.getPlainText();
         final AIGroupSession session = deliveryTarget(owner);
         privatePeers.put(session, userId);
         privatePeers.put(owner, userId);
@@ -1761,11 +1761,16 @@ public class MultiAgentConnector extends NapCatAIConnector implements PersonaCha
                     text.append("（视频缺少下载地址）");
                 }
             } else if (content instanceof IncomingContent.FileBlock) {
-                // 群文件只给引用，下载交给 download_group_file 工具按需进行
+                // 文件只给引用，下载交给 download_group_file 按需进行；同时带上附件链接，
+                // 这样按文件名/消息 id 定位不到时（例如私聊）模型还能直接按链接下载。
                 IncomingContent.FileBlock file = (IncomingContent.FileBlock) content;
                 text.append("<file name=\"").append(escape(file.getFileName())).append("\" size=\"")
                         .append(file.getSize()).append("\" messageId=\"")
-                        .append(escape(msg.getMessageId())).append("\" />");
+                        .append(escape(msg.getMessageId())).append("\"");
+                if (!file.getUrl().isEmpty()) {
+                    text.append(" url=\"").append(escape(file.getUrl())).append("\"");
+                }
+                text.append(" />");
             } else if (content instanceof IncomingContent.QuoteBlock) {
                 String quoted = ((IncomingContent.QuoteBlock) content).getText();
                 if (quoted != null && !quoted.trim().isEmpty()) {

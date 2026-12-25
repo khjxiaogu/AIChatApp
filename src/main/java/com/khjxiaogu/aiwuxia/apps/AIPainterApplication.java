@@ -115,11 +115,15 @@ public class AIPainterApplication extends AIApplication {
 
 		return oldstate;
 	}
+	@Override
+	protected ReasoningStrength defaultReplyStrength() {
+		return ReasoningStrength.WEAK;
+	}
+
 	public AIRequest constructAIrequest(AISession state) throws IOException {
 
-		// 工具由会话持有的 ToolCallManager 提供（AIRequest.builder(state) 已取用）
-		Builder builder=AIRequest.builder(state).taskType(TaskType.STORY)
-			.strength(ReasoningStrength.WEAK).multimodal(MultimodalType.TEXT_ONLY);
+		// 工具由会话持有的 ToolCallManager 提供。
+		Builder builder=replyRequest(state).taskType(TaskType.STORY).multimodal(MultimodalType.TEXT_ONLY);
 		// 存档还没有标题（首次使用，或仍是应用默认名）：本轮顺带生成一个，轮末由
 		// PainterSession#persistChatMeta 写回存档名。DeepSeek 官方顺带生成；
 		// 其它提供商在轮末用该系列最便宜模型、关闭思维链、JSON 输出兜底生成

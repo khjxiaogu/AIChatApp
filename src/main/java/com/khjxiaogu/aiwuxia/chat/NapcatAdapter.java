@@ -5,16 +5,21 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.framing.CloseFrame;
@@ -51,6 +56,8 @@ public class NapcatAdapter implements ChatAdapter {
 	private static final int CALLBACK_TIMEOUT_MINUTES = 1;
 	/** 机器人收到的消息上点的表情 id（与改造前的行为保持一致）。 */
 	private static final String DEFAULT_EMOJI = "424";
+	/** 内存里最多保留多少个最近收到的文件（供 {@code download_group_file} 定位）。 */
+	private static final int MAX_TRACKED_FILES = 100;
 
 	private final String url;
 	private final WebSocketClient client;
@@ -60,6 +67,8 @@ public class NapcatAdapter implements ChatAdapter {
 	private final Object lock = new Object();
 	/** echo -> 回执回调。 */
 	private final Map<String, BotCallback> callBack = new ConcurrentHashMap<>();
+	/** 最近收到的群文件/私聊文件：OneBot 只给文件名与 file_id，下载时要再换直链。 */
+	private final Deque<IncomingFile> incomingFiles = new ArrayDeque<>();
 	private volatile ChatEventHandler handler;
 
 	/**
@@ -347,6 +356,210 @@ public class NapcatAdapter implements ChatAdapter {
 			return FileUtil.readAll(file);
 		}
 		throw new IOException("无法读取媒体引用：" + ref);
+	}
+
+	// ==================== 文件下载 ====================
+
+	/**
+	 * NapCat 支持按文件名/消息 id/file_id/链接下载最近收到的文件。
+	 * <p>
+	 * OneBot v11 的 {@code file} 消息段只给文件名与 {@code file_id}，没有直链；群文件上传事件
+	 * （{@code group_upload}）的 {@code file.id} 也当作 {@code file_id} 使用。真正下载前会调
+	 * {@code get_group_file_url} / {@code get_private_file_url} 换取一次性直链，再读成字节。
+	 * </p>
+	 */
+	@Override
+	public boolean supportsGroupFileDownload() {
+		return true;
+	}
+
+	@Override
+	public byte[] downloadGroupFile(String chatId, String reference) throws IOException {
+		String ref = reference == null ? "" : reference.trim();
+		if (ref.isEmpty()) {
+			throw new IOException("文件引用为空：请传入文件名、消息 id、file_id 或下载链接");
+		}
+		if (ref.startsWith("http://") || ref.startsWith("https://") || ref.startsWith("data:")
+				|| ref.startsWith("base64://")) {
+			return fetchChecked(ref);
+		}
+		String chat = chatId == null ? "" : chatId.trim();
+		// 多 agent 私聊会话内部用 private:<用户> 当 groupId，文件按真实用户 id 记录
+		if (chat.startsWith("private:")) {
+			chat = chat.substring("private:".length()).trim();
+		}
+		IncomingFile file = resolveIncomingFile(chat, ref);
+		if (file == null) {
+			throw new IOException("没有找到对应的文件「" + ref
+					+ "」：只能下载最近收到的文件，请让用户重新上传，或传文件名/消息 id/下载链接");
+		}
+		String link = file.url;
+		if (link.isEmpty()) {
+			link = requestFileUrl(file);
+		}
+		if (link.isEmpty()) {
+			throw new IOException("NapCat 没有返回文件「" + file.fileName
+					+ "」的下载地址，可能文件已过期；请让用户重新上传");
+		}
+		return fetchChecked(link);
+	}
+
+	/** 读取文件内容并检查大小上限（默认 100MB，可用 {@code -Dnapcat_file_max_bytes} 调整）。 */
+	private byte[] fetchChecked(String ref) throws IOException {
+		byte[] data;
+		try {
+			if (ref.startsWith("base64://")) {
+				data = Base64.getDecoder().decode(ref.substring("base64://".length()));
+			} else {
+				data = fetchMedia(ref);
+			}
+		} catch (Exception e) {
+			throw new IOException("下载文件失败：" + describeError(e), e);
+		}
+		long maxBytes = Long.getLong("napcat_file_max_bytes", 100L * 1024 * 1024);
+		if (maxBytes > 0 && data != null && data.length > maxBytes) {
+			throw new IOException("文件实际大小 " + data.length + " 字节，超过下载上限 " + maxBytes
+					+ " 字节（可用 -Dnapcat_file_max_bytes 调整）");
+		}
+		return data;
+	}
+
+	/** 用 file_id 换取一次性下载直链：群文件需要 busid，私聊文件只认 user_id。 */
+	private String requestFileUrl(IncomingFile file) throws IOException {
+		if (file.fileId.isEmpty()) {
+			return "";
+		}
+		JsonObject action = action(file.group ? "get_group_file_url" : "get_private_file_url");
+		JsonObject params = action.getAsJsonObject("params");
+		if (file.group) {
+			setGroupId(params, file.chatId);
+			params.addProperty("file_id", file.fileId);
+			if (file.busid >= 0) {
+				params.addProperty("busid", file.busid);
+			}
+		} else {
+			setUserId(params, file.chatId);
+			params.addProperty("file_id", file.fileId);
+		}
+		try {
+			JsonObject data = callData(action).get(90, TimeUnit.SECONDS);
+			String link = data == null ? null : JsonConfig.getNonBlankString(data, "url");
+			return link == null ? "" : link;
+		} catch (Exception e) {
+			throw new IOException("获取文件下载地址失败：" + describeError(e), e);
+		}
+	}
+
+	/** 在最近收到的文件里定位：链接/消息 id/file_id 精确匹配，再按文件名精确、包含匹配。 */
+	private IncomingFile resolveIncomingFile(String chatId, String reference) {
+		synchronized (incomingFiles) {
+			for (Iterator<IncomingFile> it = incomingFiles.descendingIterator(); it.hasNext();) {
+				IncomingFile file = it.next();
+				if (!sameChat(chatId, file.chatId)) {
+					continue;
+				}
+				if (reference.equals(file.url) || reference.equals(file.messageId)
+						|| (!file.fileId.isEmpty() && reference.equals(file.fileId))) {
+					return file;
+				}
+			}
+			for (Iterator<IncomingFile> it = incomingFiles.descendingIterator(); it.hasNext();) {
+				IncomingFile file = it.next();
+				if (sameChat(chatId, file.chatId) && reference.equalsIgnoreCase(file.fileName)) {
+					return file;
+				}
+			}
+			for (Iterator<IncomingFile> it = incomingFiles.descendingIterator(); it.hasNext();) {
+				IncomingFile file = it.next();
+				if (sameChat(chatId, file.chatId) && !file.fileName.isEmpty()
+						&& file.fileName.toLowerCase(Locale.ROOT).contains(reference.toLowerCase(Locale.ROOT))) {
+					return file;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static boolean sameChat(String chatId, String fileChatId) {
+		return chatId == null || chatId.isEmpty() || fileChatId == null || fileChatId.isEmpty()
+				|| chatId.equals(fileChatId);
+	}
+
+	/**
+	 * 把协议里的文件对象（消息段 data 或通知里的 {@code file}）记入最近文件列表并归一化成文件块。
+	 * <p>
+	 * 兼容不同版本的字段名：文件名 {@code file_name/name/file}、文件 id {@code file_id/id}、
+	 * 大小 {@code file_size/size}，以及群文件的 {@code busid}。
+	 * </p>
+	 */
+	private IncomingContent.FileBlock recordIncomingFile(JsonObject data, String chatId, String messageId,
+			boolean group) {
+		String fileName = firstNonBlank(data, "file_name", "name", "file");
+		String fileId = firstNonBlank(data, "file_id", "id");
+		String fileUrl = JsonConfig.getStringOrEmpty(data, "url");
+		long size = JsonConfig.getLong(data, "file_size", JsonConfig.getLong(data, "size", -1L));
+		int busid = JsonConfig.getInt(data, "busid", -1);
+		IncomingFile file = new IncomingFile(chatId, messageId, fileName == null ? "" : fileName,
+				fileId == null ? "" : fileId, fileUrl, size, group, busid);
+		synchronized (incomingFiles) {
+			incomingFiles.addLast(file);
+			while (incomingFiles.size() > MAX_TRACKED_FILES) {
+				incomingFiles.removeFirst();
+			}
+		}
+		System.out.println("[NapCat] 收到文件：" + (file.fileName.isEmpty() ? "未命名" : file.fileName)
+				+ (size >= 0 ? "（" + size + " 字节）" : "") + (fileUrl.isEmpty() ? "" : "（带下载地址）"));
+		return new IncomingContent.FileBlock(fileUrl, file.fileName, size);
+	}
+
+	/** 按顺序取第一个非空字符串字段（不同 NapCat 版本的文件字段名不一致）。 */
+	private static String firstNonBlank(JsonObject data, String... keys) {
+		if (data == null) {
+			return null;
+		}
+		for (String key : keys) {
+			String value = JsonConfig.getNonBlankString(data, key);
+			if (value != null) {
+				return value;
+			}
+		}
+		return null;
+	}
+
+	private static String describeError(Throwable t) {
+		if (t == null) {
+			return "未知错误";
+		}
+		Throwable cause = t;
+		while (cause.getCause() != null && cause.getCause() != cause) {
+			cause = cause.getCause();
+		}
+		String message = cause.getMessage();
+		return message == null || message.trim().isEmpty() ? cause.getClass().getSimpleName() : message;
+	}
+
+	/** 最近收到的文件：OneBot 只给文件名与 file_id，下载时靠这些引用再换直链。 */
+	private static final class IncomingFile {
+		final String chatId;
+		final String messageId;
+		final String fileName;
+		final String fileId;
+		final String url;
+		final long size;
+		final boolean group;
+		final int busid;
+
+		IncomingFile(String chatId, String messageId, String fileName, String fileId, String url, long size,
+				boolean group, int busid) {
+			this.chatId = chatId == null ? "" : chatId;
+			this.messageId = messageId == null ? "" : messageId;
+			this.fileName = fileName;
+			this.fileId = fileId;
+			this.url = url == null ? "" : url;
+			this.size = size;
+			this.group = group;
+			this.busid = busid;
+		}
 	}
 
 	// ==================== 用户资料 ====================
@@ -655,10 +868,12 @@ public class NapcatAdapter implements ChatAdapter {
 	}
 
 	/**
-	 * 分派通知类事件：目前处理群/私聊撤回。
+	 * 分派通知类事件：撤回与文件上传。
 	 * <p>
 	 * OneBot v11 的撤回事件是 {@code post_type=notice}，{@code notice_type=group_recall/friend_recall}，
-	 * 携带 {@code message_id}；拿到后交给控制器决定是否从待处理缓冲区移除。
+	 * 携带 {@code message_id}；拿到后交给控制器决定是否从待处理缓冲区移除。群文件上传是
+	 * {@code notice_type=group_upload}，NapCat 不再额外发消息事件，这里把 {@code file} 对象
+	 * 归一化成一条群文件消息交给控制器；私聊文件通知（{@code offline_file} 等）同样兜底接收。
 	 * </p>
 	 */
 	private void dispatchNotice(JsonObject message) {
@@ -673,7 +888,46 @@ public class NapcatAdapter implements ChatAdapter {
 					JsonConfig.getStringOrEmpty(message, "operator_id"), JsonConfig.getStringOrEmpty(message, "user_id"));
 		} else if ("friend_recall".equals(noticeType)) {
 			current.onPrivateRecall(JsonConfig.getStringOrEmpty(message, "user_id"), messageId);
+		} else if ("group_upload".equals(noticeType)) {
+			// 群文件上传事件：NapCat 只发通知、不再发消息事件，归一化成一条群消息交给控制器
+			IncomingMessage parsed = parseFileNotice(message, true);
+			if (parsed != null) {
+				current.onGroupMessage(parsed);
+			}
+		} else if ("offline_file".equals(noticeType) || "online_file_receive".equals(noticeType)) {
+			// 私聊文件通知的兼容分支：多数 NapCat 版本走 file 消息段，这里兜底接收
+			IncomingMessage parsed = parseFileNotice(message, false);
+			if (parsed != null) {
+				current.onPrivateMessage(parsed);
+			}
 		}
+	}
+
+	/**
+	 * 把文件通知（{@code group_upload} / 私聊文件通知）归一化成一条入站消息。
+	 * <p>
+	 * 通知里没有 message_id 与昵称：message_id 留空，昵称按缓存补；文件信息来自 {@code file} 对象。
+	 * </p>
+	 */
+	private IncomingMessage parseFileNotice(JsonObject notice, boolean group) {
+		JsonObject file = notice.has("file") && notice.get("file").isJsonObject()
+				? notice.getAsJsonObject("file")
+				: null;
+		if (file == null) {
+			return null;
+		}
+		String chatId = group ? JsonConfig.getStringOrEmpty(notice, "group_id")
+				: JsonConfig.getStringOrEmpty(notice, "user_id");
+		if (chatId.isEmpty()) {
+			return null;
+		}
+		String senderId = JsonConfig.getStringOrEmpty(notice, "user_id");
+		String senderName = group ? profileCache.memberName(chatId, senderId) : profileCache.userName(senderId);
+		IncomingContent.FileBlock block = recordIncomingFile(file, chatId, "", group);
+		return IncomingMessage.builder().chatId(chatId)
+				.selfId(JsonConfig.getStringOrEmpty(notice, "self_id"))
+				.senderId(senderId).senderName(senderName == null ? "" : senderName)
+				.messageId("").raw(notice).content(block).build();
 	}
 
 	/** 分派 OneBot API 回执。 */
@@ -739,6 +993,7 @@ public class NapcatAdapter implements ChatAdapter {
 		Set<String> mentioned = new LinkedHashSet<>();
 		Map<String, String> imageUrls = new HashMap<>();
 		List<IncomingContent.VideoBlock> videos = new ArrayList<>();
+		List<IncomingContent.FileBlock> files = new ArrayList<>();
 		if (segments != null) {
 			for (JsonElement element : segments) {
 				if (element == null || !element.isJsonObject()) {
@@ -749,7 +1004,9 @@ public class NapcatAdapter implements ChatAdapter {
 				JsonObject data = segment.has("data") && segment.get("data").isJsonObject()
 						? segment.getAsJsonObject("data")
 						: new JsonObject();
-				if ("image".equals(type)) {
+				if ("file".equals(type)) {
+					files.add(recordIncomingFile(data, chatId, messageId, true));
+				} else if ("image".equals(type)) {
 					String file = JsonConfig.getStringOrEmpty(data, "file");
 					String imageUrl = JsonConfig.getStringOrEmpty(data, "url");
 					if (!file.isEmpty() && !imageUrl.isEmpty()) {
@@ -842,6 +1099,8 @@ public class NapcatAdapter implements ChatAdapter {
 
 		// 部分版本只在标准消息段提供视频。
 		contents.addAll(videos.subList(nextVideo, videos.size()));
+		// 群文件只在标准消息段里出现（raw.elements 不保证带文件元素），统一补到内容末尾
+		contents.addAll(files);
 		IncomingMessage.Builder builder = IncomingMessage.builder().chatId(chatId).selfId(selfId)
 				.senderId(senderId).senderName(senderName).senderRole(senderRole)
 				.messageId(messageId).replyToMessageId(replyTo)
@@ -891,6 +1150,7 @@ public class NapcatAdapter implements ChatAdapter {
 		if (senderName.isEmpty()) {
 			senderName = JsonConfig.getStringOrEmpty(sender, "nickname");
 		}
+		String messageId = JsonConfig.getStringOrEmpty(message, "message_id");
 		profileCache.rememberUser(senderId, null, senderName, null);
 		List<IncomingContent> contents = new ArrayList<>();
 		if (message.has("message") && message.get("message").isJsonArray()) {
@@ -899,24 +1159,31 @@ public class NapcatAdapter implements ChatAdapter {
 					continue;
 				}
 				JsonObject segment = element.getAsJsonObject();
-				if ("video".equals(JsonConfig.getStringOrEmpty(segment, "type"))) {
-					contents.add(videoBlock(JsonConfig.getObject(segment, "data")));
-					continue;
-				}
-				if (!"text".equals(JsonConfig.getStringOrEmpty(segment, "type"))) {
-					continue;
-				}
-				if (segment.has("data") && segment.get("data").isJsonObject()) {
-					String text = JsonConfig.getStringOrEmpty(segment.getAsJsonObject("data"), "text");
+				String type = JsonConfig.getStringOrEmpty(segment, "type");
+				JsonObject data = segment.has("data") && segment.get("data").isJsonObject()
+						? segment.getAsJsonObject("data")
+						: new JsonObject();
+				if ("text".equals(type)) {
+					String text = JsonConfig.getStringOrEmpty(data, "text");
 					if (!text.isEmpty()) {
 						contents.add(new IncomingContent.TextBlock(text));
 					}
+				} else if ("image".equals(type)) {
+					// 私聊图片也要归一化成 ImageBlock，否则多 agent 私聊只看到空消息或 CQ 码
+					String imageRef = firstNonBlank(data, "url", "file");
+					contents.add(new IncomingContent.ImageBlock(imageRef == null ? "" : imageRef,
+							JsonConfig.getStringOrEmpty(data, "summary")));
+				} else if ("video".equals(type)) {
+					contents.add(videoBlock(data));
+				} else if ("file".equals(type)) {
+					// 私聊文件：OneBot 只给文件名与 file_id，记录后由 download_group_file 换直链
+					contents.add(recordIncomingFile(data, senderId, messageId, false));
 				}
 			}
 		}
 		IncomingMessage.Builder builder = IncomingMessage.builder().chatId(senderId)
 				.selfId(JsonConfig.getStringOrEmpty(message, "self_id")).senderId(senderId).senderName(senderName)
-				.messageId(JsonConfig.getStringOrEmpty(message, "message_id")).raw(message);
+				.messageId(messageId).raw(message);
 		if (contents.isEmpty()) {
 			// 没有消息段时退回 raw_message，保证管理员短答复也能识别
 			builder.content(new IncomingContent.TextBlock(JsonConfig.getStringOrEmpty(message, "raw_message")));

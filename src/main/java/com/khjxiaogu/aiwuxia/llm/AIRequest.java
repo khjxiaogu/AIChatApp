@@ -26,7 +26,10 @@ package com.khjxiaogu.aiwuxia.llm;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.StringJoiner;
 
 import com.khjxiaogu.aiwuxia.llm.toolcall.ToolCallManager;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
@@ -91,7 +94,7 @@ public class AIRequest {
      * 推理强度，控制模型在生成回答前进行思考的深度。
      */
     public static enum ReasoningStrength {
-        /** 不需要思维链，直接生成回答 */
+        /** 启用推理时使用最小档位 */
         NONE,
         /** 简单推理，适合快速响应 */
         WEAK,
@@ -99,6 +102,19 @@ public class AIRequest {
         MEDIUM,
         /** 深度思考，适合复杂逻辑问题 */
         STRONG
+    }
+
+    /** 会话自定义的思考设置。关闭时仍保留档位，供下次开启使用。 */
+    public static final class ThinkingSettings {
+        public final boolean override;
+        public final boolean enabled;
+        public final ReasoningStrength strength;
+
+        public ThinkingSettings(boolean override, boolean enabled, ReasoningStrength strength) {
+            this.override = override;
+            this.enabled = enabled;
+            this.strength = Objects.requireNonNull(strength);
+        }
     }
 
     /**
@@ -221,23 +237,53 @@ public class AIRequest {
         this.budget=builder.budget;
         this.toolCallManager=builder.toolCallManager;
         this.storage=builder.storage;
-        if(hasModelProperty("reasoning"))
-			category=ModelCategory.REASONING;
-		else if(hasModelProperty("non-reasoning"))
-			category=ModelCategory.NON_REASONING;
-        this.category=category;
-        for(String s:modelHint) {
-			if(s.endsWith("-strength")) {
-				try {
-					ReasoningStrength rs=ReasoningStrength.valueOf(s.split("-")[0].toUpperCase());
-					strength=rs;
-					break;
-				}catch(IllegalArgumentException ex) {
-					
-				}
-			}
-		}
-        this.strength=strength;
+        ThinkingSettings thinking = builder.thinkingSettings;
+        if (thinking != null && thinking.override && thinking.strength != null) {
+            category = thinking.enabled ? ModelCategory.REASONING : ModelCategory.NON_REASONING;
+            strength = thinking.enabled ? thinking.strength : ReasoningStrength.NONE;
+        } else {
+            // 旧配置和未自定义的会话继续按原来的模型标识解析思考参数。
+            if (hasModelProperty("reasoning")) {
+                category = ModelCategory.REASONING;
+            } else if (hasModelProperty("non-reasoning")) {
+                category = ModelCategory.NON_REASONING;
+            }
+            for (String segment : modelHint) {
+                ReasoningStrength legacy = legacyStrength(segment);
+                if (legacy != null) {
+                    strength = legacy;
+                    break;
+                }
+            }
+        }
+        this.category = category;
+        this.strength = strength;
+    }
+
+    private static ReasoningStrength legacyStrength(String segment) {
+        if (!segment.endsWith("-strength")) {
+            return null;
+        }
+        try {
+            return ReasoningStrength.valueOf(segment.substring(0, segment.indexOf('-')).toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    /** 给网页模型选择器使用的标识，去除旧的思考模式和档位片段。 */
+    public static String modelIdentifier(String hint) {
+        if (hint == null || hint.isEmpty()) {
+            return "";
+        }
+        StringJoiner id = new StringJoiner("/");
+        for (String segment : hint.split("/")) {
+            if (!segment.isEmpty() && !"reasoning".equals(segment) && !"non-reasoning".equals(segment)
+                    && legacyStrength(segment) == null) {
+                id.add(segment);
+            }
+        }
+        return id.toString();
     }
 
     /**
@@ -333,6 +379,7 @@ public class AIRequest {
      * {@link AISession#getToolCallManager()}（其中已集成工具注册表与调用次数、权限、许可规则）。
      * <p>
      * 模型标识统一取自 {@link AISession#getModelHint()}：会话未指定模型时由会话实现决定默认模型。
+     * 会话的自定义思考设置优先于应用默认与旧模型标识中的思考参数。
      * </p>
      *
      * @param session 会话
@@ -340,6 +387,7 @@ public class AIRequest {
      */
     public static Builder builder(AISession session) {
         Builder builder = new Builder(session.user).modelHint(session.getModelHint())
+                .thinking(session.getExtraData().thinkingSettings)
                 .toolCallManager(session.getToolCallManager())
                 .storage(session.getObjectStorage());
         // 会话级系统提示词：放在请求历史最开头，不写进持久化历史
@@ -372,6 +420,7 @@ public class AIRequest {
         private ModelCategory category = ModelCategory.NON_REASONING;
         /** 推理强度，默认为 NONE */
         private ReasoningStrength strength = ReasoningStrength.NONE;
+        private ThinkingSettings thinkingSettings;
         /** 任务类型，默认为 ANALYSIS */
         private TaskType taskType = TaskType.ANALYSIS;
         /** 是否流式输出，默认为 false */
@@ -417,6 +466,12 @@ public class AIRequest {
         public Builder strength(ReasoningStrength strength) {
             this.strength = strength;
             this.category = ModelCategory.REASONING;
+            return this;
+        }
+
+        /** 设置独立的思考开关与档位。传入 null 使用应用与旧模型标识的默认行为。 */
+        public Builder thinking(ThinkingSettings settings) {
+            this.thinkingSettings = settings;
             return this;
         }
         /**

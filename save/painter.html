@@ -704,20 +704,6 @@
             font-size: 0.85rem;
             color: #5b6e8c;
         }
-        .url-modal input {
-            width: 100%;
-            border: 1px solid #cbd5e6;
-            border-radius: 10px;
-            padding: 10px 14px;
-            font-size: 0.9rem;
-            font-family: monospace;
-            outline: none;
-            transition: 0.2s;
-        }
-        .url-modal input:focus {
-            border-color: #1e6fdf;
-            box-shadow: 0 0 0 2px rgba(30,111,223,0.2);
-        }
         .url-modal .btn-row {
             display: flex;
             justify-content: flex-end;
@@ -1199,14 +1185,10 @@
         html:not(.day-mode) .input-area {
             border-top-color: #2a323d;
         }
-        html:not(.day-mode) .input-row textarea,
-        html:not(.day-mode) .url-modal input {
+        html:not(.day-mode) .input-row textarea {
             background: #232b35;
             border-color: #33404e;
             color: #e6edf6;
-        }
-        html:not(.day-mode) .url-modal input:focus {
-            border-color: #3b82f6;
         }
         html:not(.day-mode) .upload-btn,
         html:not(.day-mode) .url-modal .btn-cancel,
@@ -1536,6 +1518,7 @@
                 <p v-if="!aiConnected" class="setting-hint">连接断开，暂时无法切换模型</p>
                 <model-tree v-model="aiModel" :nodes="aiModelTree" :default-name="aiDefaultModelName" :default-key="aiDefaultModel" :default-discount="aiDefaultModelDiscount" @change="aiSetModel"></model-tree>
             </div>
+            <ai-thinking-settings></ai-thinking-settings>
             <div class="btn-row">
                 <button class="btn-cancel" @click="closeSettings">关闭</button>
             </div>

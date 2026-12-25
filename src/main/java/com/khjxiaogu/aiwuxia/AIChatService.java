@@ -450,6 +450,9 @@ public class AIChatService implements ServiceClass, CommandHandler {
 				.add("pro", "专家").add("flash", "对话")
 				.add("reasoning", "推理型").add("non-reasoning", "非推理型")
 				);
+		modelTranslations.put("openrouter",new NameTranslator().add("openrouter", "OpenRouter")
+				.add("flash", "DeepSeek V4.1 Flash").add("pro", "DeepSeek V4 Pro")
+				.add("default", "可信低价").add("flex", "全网最低"));
 		modelTranslations.put("grok",new NameTranslator().add("grok", "Grok")
 				.add("reasoning", "推理型").add("non-reasoning", "非推理型")
 				);

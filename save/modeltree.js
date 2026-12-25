@@ -2,8 +2,7 @@
  * 模型选择组件（custom.html / ptrpg.html / galgame.html / painter.html 共用）。
  *
  * 后端下发的模型标识按 "/" 分层（例如 deepseek/pro/flash），本组件把它渲染成目录树：
- * 每个节点自身也是一个可选的模型（选中值即该节点的完整路径），
- * 默认全部展开，点击箭头折叠/展开，点击名称即选中。
+ * 节点可以是可选模型或目录，默认全部展开，点击箭头折叠/展开，点击模型名称即选中。
  *
  * 用法（需先引入 vue.js）：
  *   <model-tree v-model="model" :nodes="modelTree" :default-name="aiDefaultModelName"
@@ -56,6 +55,10 @@
                 this.$set(this.node, 'collapsed', !this.collapsed);
             },
             select: function () {
+                if (this.node.selectable === false) {
+                    if (this.hasChildren) this.toggle();
+                    return;
+                }
                 this.$emit('select', this.node.key);
             },
             // 子节点选中后继续向上传递，最终由根组件抛出

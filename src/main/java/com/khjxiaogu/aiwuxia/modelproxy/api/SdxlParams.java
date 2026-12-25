@@ -17,9 +17,9 @@ public final class SdxlParams {
 	public final String negativePrompt;
 	/** 采样步数。 */
 	public final int steps;
-	/** 宽度。 */
+	/** 宽度；{@code 0} 表示按参考图原比例，由本地模型客户端按参考图换算。 */
 	public final int width;
-	/** 高度。 */
+	/** 高度；{@code 0} 表示按参考图原比例，由本地模型客户端按参考图换算。 */
 	public final int height;
 	/** 参考图附件 id；没有参考图时为 null。 */
 	public final String image;
@@ -59,7 +59,12 @@ public final class SdxlParams {
 				throw new LocalModelApiException("SDXL 的 steps 必须大于 0：" + steps);
 			}
 			if (width <= 0 || height <= 0) {
-				throw new LocalModelApiException("SDXL 的尺寸非法：" + width + "x" + height);
+				// 0×0 是“原比例”标记：只有带参考图的图生图/分区图生图成立，尺寸由客户端按参考图换算
+				boolean originalRatio = image != null
+						&& (action == SdxlAction.IMG2IMG || action == SdxlAction.REGIONAL);
+				if (!originalRatio) {
+					throw new LocalModelApiException("SDXL 的尺寸非法：" + width + "x" + height);
+				}
 			}
 		}
 		if (action == SdxlAction.REGIONAL && (ratio.isEmpty() || !ratio.contains(","))) {

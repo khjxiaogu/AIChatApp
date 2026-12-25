@@ -274,15 +274,6 @@ public class PainterSession extends WebSocketAISession {
 	}
 
 	/**
-	 * 绘画前端的帧全部按 {@code type} 分发，因此模型回发也带上 type，
-	 * 避免无 type 的帧被前端当成消息内容处理。
-	 */
-	@Override
-	protected void sendModelHint(String model) {
-		sendFrame(JsonBuilder.object().add("type", "model").add("model", model).end().toString());
-	}
-
-	/**
 	 * 记录一条待生成的用户文本输入。
 	 * <p>
 	 * 与 {@link #addPendingUserMessage(MessageContent)} 相同，写入动作同样排到会话命令线程上执行。

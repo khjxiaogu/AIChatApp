@@ -300,7 +300,7 @@ public class HistoryCompacter {
 	public static AIRequest constructSummaryrequest(AISession state,String prompt,String input,String modelHint) {
 		// 摘要请求与主请求现在是并行的：清掉工具管理器，避免两个请求并发共用同一份可变的管理器，
 		// 也避免摘要模型误调工具污染“==分段==”格式（摘要只要正文）
-		Builder b=AIRequest.builder(state).modelHint(modelHint == null ? "" : modelHint)
+		Builder b=AIRequest.builder(state).thinking(null).modelHint(modelHint == null ? "" : modelHint)
 				.taskType(TaskType.STORY).strength(ReasoningStrength.STRONG).temperature(1.3f).maxTokens(16384)
 				.toolCallManager(null);
 		b.addHistoryItem(Role.SYSTEM, prompt);

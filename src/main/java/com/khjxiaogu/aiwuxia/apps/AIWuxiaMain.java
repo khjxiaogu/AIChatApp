@@ -176,7 +176,7 @@ public class AIWuxiaMain extends AIApplication {
 	}
 
 	public AIRequest constructAIrequest(AISession state, String status) {
-		Builder builder=AIRequest.builder(state).taskType(TaskType.STORY);
+		Builder builder=replyRequest(state).taskType(TaskType.STORY);
 		builder.addHistoryItem(Role.SYSTEM, system);
 		//if (status != null && !status.isEmpty())
 		//	b.object().add("role", "system").add("content", status).end();

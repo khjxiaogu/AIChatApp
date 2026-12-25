@@ -35,6 +35,7 @@ import com.khjxiaogu.aiwuxia.llm.providers.arkplan.AgentPlanModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.deepseek.DeepseekModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.grok.GrokModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.mimo.MimoModelProvider;
+import com.khjxiaogu.aiwuxia.llm.providers.openrouter.OpenRouterModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.siliconflow.SiliconFlowModelProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.volcano.VolcanoModelProvider;
 import com.khjxiaogu.aiwuxia.objectstorage.ObjectStorageProvider;
@@ -69,6 +70,7 @@ public class LLMConnector {
      *   <li>如果系统属性 "deepseektoken" 存在，则添加 {@link DeepseekModelProvider}。</li>
      *   <li>如果系统属性 "agentplantoken" 存在，则添加 {@link AgentPlanModelProvider}（方舟 Agent Plan 订阅）。</li>
      *   <li>如果系统属性 "volcmodeltoken" 存在，则添加 {@link VolcanoModelProvider}。</li>
+     *   <li>如果系统属性 "openrouterApiKey" 存在，则添加 {@link OpenRouterModelProvider}。</li>
      * </ul>
      * 然后使用 {@link DefaultModelRouter} 包装这些提供商作为默认路由器。
      * 该方法应在应用启动时调用一次，以确保路由器已初始化。
@@ -90,6 +92,9 @@ public class LLMConnector {
 
         if (hasToken("silicontoken"))
             providers.add(new SiliconFlowModelProvider());
+
+        if (hasToken(OpenRouterModelProvider.KEY_PROPERTY))
+            providers.add(new OpenRouterModelProvider());
         
         router = new DefaultModelRouter(providers);
     }

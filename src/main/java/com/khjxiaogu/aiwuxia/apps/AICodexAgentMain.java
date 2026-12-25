@@ -126,13 +126,17 @@ public class AICodexAgentMain extends AIApplication {
 
     // ==================== 请求构造 ====================
 
+    @Override
+    protected ReasoningStrength defaultReplyStrength() {
+        return ReasoningStrength.MEDIUM;
+    }
+
     /**
      * 构造本轮请求：系统提示 + 压缩后的历史。工具由会话的 {@code ToolCallManager} 提供。
      */
     public AIRequest constructAIrequest(AISession state) throws IOException {
-        Builder builder = AIRequest.builder(state)
+        Builder builder = replyRequest(state)
                 .taskType(TaskType.CODE)
-                .strength(ReasoningStrength.MEDIUM)
                 .streamed()
                 .temperature(0.6f)
                 .maxTokens(8192);
@@ -193,7 +197,7 @@ public class AICodexAgentMain extends AIApplication {
      */
     public String makeSummaryrequest(AISession state, String previousSummary, String summary) throws IOException {
         // 摘要请求与主请求并行：不共用会话的可变工具管理器，摘要只要正文
-        Builder builder = AIRequest.builder(state).taskType(TaskType.CODE)
+        Builder builder = AIRequest.builder(state).thinking(null).taskType(TaskType.CODE)
                 .strength(ReasoningStrength.MEDIUM).temperature(0.3f).maxTokens(2048)
                 .toolCallManager(null);
         builder.addHistoryItem(Role.SYSTEM,

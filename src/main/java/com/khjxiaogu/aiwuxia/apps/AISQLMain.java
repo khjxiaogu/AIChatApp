@@ -115,9 +115,14 @@ public class AISQLMain extends AIApplication {
 
 	}
 
+	@Override
+	protected ReasoningStrength defaultReplyStrength() {
+		return ReasoningStrength.WEAK;
+	}
+
 	public AIRequest constructAIrequest(AISession state, String status) {
 
-		Builder builder=AIRequest.builder(state).taskType(TaskType.CODE).strength(ReasoningStrength.WEAK).streamed();
+		Builder builder=replyRequest(state).taskType(TaskType.CODE).streamed();
 		builder.addHistoryItem(Role.SYSTEM,system);
 		if (status != null && !status.isEmpty())
 			builder.addHistoryItem(Role.SYSTEM,status);

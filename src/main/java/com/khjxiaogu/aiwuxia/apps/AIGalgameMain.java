@@ -134,8 +134,13 @@ public class AIGalgameMain extends AIApplication {
 	public void onload(AISession state) {
 		super.onload(state);
 	}
+	@Override
+	protected ReasoningStrength defaultReplyStrength() {
+		return ReasoningStrength.WEAK;
+	}
+
 	public AIRequest constructAIrequest(AISession state) throws IOException {
-		Builder b = AIRequest.builder(state).taskType(TaskType.STORY).streamed().temperature(1.3f).maxTokens(8192).strength(ReasoningStrength.WEAK);
+		Builder b = replyRequest(state).taskType(TaskType.STORY).streamed().temperature(1.3f).maxTokens(8192);
 		b.addHistoryItem(Role.SYSTEM, system+constructNameState(state.getUserName()));
 		// if (status != null&&!status.isEmpty())
 		// b.object().add("role", "system").add("content", "目前对话轮次："+row).end();

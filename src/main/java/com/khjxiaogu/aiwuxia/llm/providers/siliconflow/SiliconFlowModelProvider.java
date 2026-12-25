@@ -92,12 +92,7 @@ public class SiliconFlowModelProvider implements ModelProvider{
 	}
 	static Gson gs=new GsonBuilder().registerTypeHierarchyAdapter(ToolCall.class, new ToolCallSerilizer()).create();
 	public RespScheme sendAIRequest(AIRequest request) throws IOException {
-		ModelCategory category;
-		if(request.hasModelProperty("reasoning"))
-			category=ModelCategory.REASONING;
-		else
-			category=request.category;
-		JsonObject jo=createRequest(request,category);
+		JsonObject jo=createRequest(request,request.category);
 		jo.addProperty("stream", true);
 		String tosend = gs.toJson(jo);
 		JsonObject retjs = HttpRequestBuilder.create("api.siliconflow.cn").url("/v1/chat/completions")
@@ -194,15 +189,12 @@ public class SiliconFlowModelProvider implements ModelProvider{
 		return jo;
 	}
 	public AIOutput sendAIStreamedRequest(ExecutorService exec,AIRequest request) throws IOException {
-		ModelCategory category;
-		if(request.hasModelProperty("reasoning"))
-			category=ModelCategory.REASONING;
-		else
-			category=request.category;
+		ModelCategory category=request.category;
 		JsonObject jo=createRequest(request,category);
 		JsonArray ja=jo.get("messages").getAsJsonArray();
 		jo.addProperty("stream", true);
 		StreamedAIOutput readable=new StreamedAIOutput();
+		readable.putResponseModel(jo.get("model").getAsString());
 		SiliconUsage usage=createUsage(request,category);
 		boolean usesTool=!request.getTools().isEmpty();
 		// 工具调用的收集、次数限制、权限、许可与执行统一交给 ToolCallManager
@@ -235,6 +227,7 @@ public class SiliconFlowModelProvider implements ModelProvider{
 									//if(readable.isEnded())
 									//	throw new ClientTruncatedException();
 									SiliconRespScheme scheme=gs.fromJson(s, SiliconRespScheme.class);
+									readable.putResponseModel(scheme.model);
 									if(scheme.choices!=null&&scheme.choices.size()>0) {
 										Choice choice=scheme.choices.get(0);
 										if(choice.delta.reasoning_content!=null&&!choice.delta.reasoning_content.isEmpty()) {
@@ -302,8 +295,7 @@ public class SiliconFlowModelProvider implements ModelProvider{
 	@Override
 	public double budget(AIRequest request) {
 		// 与 createUsage/mapModelName 的模型选择保持一致
-		ModelCategory category = request.hasModelProperty("reasoning") ? ModelCategory.REASONING
-				: request.category;
+		ModelCategory category = request.category;
 		String model = request.modelHint.length > 1 ? request.modelHint[1] : "";
 		switch (model) {
 		case "deepseek3.2":

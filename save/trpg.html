@@ -178,6 +178,7 @@
 					<button class="btn setting-export-btn" @click="exportMemory" :disabled="!aiConnected">
 						<i data-feather="download"></i> 导出记忆
 					</button>
+					<ai-thinking-settings></ai-thinking-settings>
 					<!-- 语音开关：开启后新回复会自动朗读 -->
 					<div class="setting-row" v-show="aiVoiceSupported">
 						<span class="setting-row-label">默认使用朗读</span>

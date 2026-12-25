@@ -19,12 +19,15 @@
  *
  * 统一下行协议（服务端 -> 浏览器，全部带 type）：
  *   status{generating,[conversation_id,price,tokens,isVoiceEnabled,isVoiceSupported,isVoiceUsable,
- *          voiceModel,voiceModels,voiceSpeakers,models,modelTree,model,defaultModel,defaultModelName,defaultModelDiscount,tasks[],toolCalls[]]}
+ *          voiceModel,voiceModels,voiceSpeakers,models,modelTree,model,defaultModel,defaultModelName,defaultModelDiscount,
+ *          thinkingSettings,defaultThinking,tasks[],toolCalls[]]}
  *     model 为会话的显式模型选择（空 = 跟随应用默认模型）；defaultModel 是应用默认模型标识，
  *     defaultModelName 是它的显示名（供模型选择器显示“默认模型（xxx）”），
  *     defaultModelDiscount 是它的折扣标签（如“7折”，未配置折扣时为空）；
  *     models / modelTree 的条目在配置了折扣时另带 discountLabel（同一标签文案）。
  *   model{model} / voice{isVoiceEnabled?|isVoiceSupported?|isVoiceUsable?|voiceModel|voiceModels|voiceSpeakers} / notice{content}
+ *   thinkingSettings{thinkingSettings:{override,enabled,strength}}（同名上行帧更新设置，status 中 null 表示未设置）
+ *   status、model 和 worldModels 可带 defaultThinking{enabled,strength,scope?}，表示跟随应用时的思考设置。
  *     语音模型：voiceModel 为当前默认语音模型（"gptsovits"/"mimo"/"volcano"，空为自动）；
  *     voiceModels 为该角色支持的模型 [{id,name,configured,available,default}]；
  *     voiceSpeakers 只在按说话人分音色的应用（世界演出）下发，每项 {name,model,models[]}，
@@ -265,6 +268,8 @@
 				aiDefaultModel: '',        // 应用默认模型标识（status.defaultModel，空 = 应用没有默认模型）
 				aiDefaultModelName: '',    // 应用默认模型的显示名（status.defaultModelName），供“默认模型（xxx）”展示
 				aiDefaultModelDiscount: '',// 应用默认模型的折扣标签（status.defaultModelDiscount，如“7折”；未配置折扣时为空）
+				aiThinkingSettings: undefined,
+				aiDefaultThinking: null,
 				// ---- 异步工具任务（视频生成等长任务）：由 task 帧增量维护，status.tasks 恢复全量 ----
 				// [{id,tool,name,elapsedBaseMs,remainingBaseMs,etaMs,progress,stage,receivedAt}]，空数组表示没有运行中的任务
 				aiTasks: [],
@@ -1672,6 +1677,10 @@
 			aiSetModel: function (model) {
 				return this.aiSendFrame('model', { model: model == null ? '' : model });
 			},
+			aiSetThinkingSettings: function (settings) {
+				if (this.aiSendFrame('thinkingSettings', { thinkingSettings: settings }))
+					this.aiThinkingSettings = settings;
+			},
 			/** 回答服务端的补充输入请求 */
 			aiSendPromptReply: function (input, content) {
 				return this.aiSendFrame('prompt', { input: input, content: content });
@@ -2276,6 +2285,8 @@
 				this._aiPendingReconnectAbandon = false;
 				this._aiCloseSocket();
 				this.aiConnected = false;
+				this.aiThinkingSettings = undefined;
+				this.aiDefaultThinking = null;
 				this.aiConnState = 'closed';
 				this.aiResetGenerationState();
 				this._aiConnReason = null;
@@ -2478,6 +2489,8 @@
 			aiHandleFrame: function (frame) {
 				if (!frame || typeof frame !== 'object')
 					return;
+				if (frame.defaultThinking !== undefined)
+					this.aiDefaultThinking = frame.defaultThinking;
 				var type = frame.type;
 				if (type === 'pong') {
 					if (this._aiHeartbeat)
@@ -2527,6 +2540,9 @@
 					case 'model':
 						this.aiModel = frame.model || '';
 						this.aiOnModel(frame.model);
+						return;
+					case 'thinkingSettings':
+						this.aiThinkingSettings = frame.thinkingSettings;
 						return;
 					case 'voice':
 						if (frame.isVoiceEnabled != null)
@@ -2644,6 +2660,8 @@
 					this.aiDefaultModelName = frame.defaultModelName || '';
 				if (frame.defaultModelDiscount !== undefined)
 					this.aiDefaultModelDiscount = frame.defaultModelDiscount || '';
+				if (frame.thinkingSettings !== undefined)
+					this.aiThinkingSettings = frame.thinkingSettings;
 				// 重连/刷新后的运行中任务全量快照（增量由 task 帧维护）。
 				// 帧里直接带最新剩余/已执行秒数，收到即作为逐秒计数的基准。
 				if (Array.isArray(frame.tasks))
@@ -3313,6 +3331,79 @@
 					h('span', { class: 'ai-conn-text' }, root.connTip),
 				]);
 			},
+		});
+	}
+
+	if (window.Vue) {
+		window.Vue.component('ai-thinking-settings', {
+			data: function () {
+				return {
+					preview: null,
+					levels: [
+						{ value: null, label: '关闭' },
+						{ value: 'NONE', label: '极低' },
+						{ value: 'WEAK', label: '低' },
+						{ value: 'MEDIUM', label: '中' },
+						{ value: 'STRONG', label: '高' },
+					],
+				};
+			},
+			computed: {
+				supported: function () { return this.$root.aiThinkingSettings !== undefined; },
+				settings: function () {
+					return this.$root.aiThinkingSettings || { override: false, enabled: true, strength: 'MEDIUM' };
+				},
+				defaultThinking: function () { return this.$root.aiDefaultThinking; },
+				defaultThinkingLabel: function () {
+					var thinking = this.defaultThinking;
+					if (!thinking) return '跟随应用';
+					var prefix = thinking.scope ? thinking.scope + '默认' : (this.settings.override ? '应用默认' : '跟随应用');
+					if (!thinking.enabled) return prefix + ' · 关闭';
+					var level = this.levels.find(item => item.value === thinking.strength);
+					return prefix + ' · ' + (level ? level.label + '档' : '开启');
+				},
+				connected: function () { return this.$root.aiConnected; },
+				level: function () {
+					if (this.preview !== null) return this.preview;
+					var strength = this.settings.enabled ? this.settings.strength : null;
+					var index = this.levels.findIndex(level => level.value === strength);
+					return index < 0 ? this.levels.findIndex(level => level.value === 'MEDIUM') : index;
+				},
+			},
+			methods: {
+				update: function (override, enabled, strength) {
+					this.preview = null;
+					this.$root.aiSetThinkingSettings({ override: override, enabled: enabled, strength: strength });
+				},
+				setLevel: function (index) {
+					var strength = this.levels[index].value;
+					this.update(true, strength !== null, strength === null ? this.settings.strength : strength);
+				},
+			},
+			template: [
+				'<section class="thinking-settings" v-if="supported" aria-label="思考设置">',
+				'  <div class="setting-row thinking-switch-row">',
+				'    <span class="setting-row-label">自定义思考</span>',
+				'    <span class="thinking-inherited" v-if="!settings.override || defaultThinking">{{ defaultThinkingLabel }}</span>',
+				'    <button type="button" class="setting-switch" :class="{\'is-on\': settings.override}" role="switch" aria-label="自定义思考" :aria-checked="String(settings.override)" :disabled="!connected" @click="update(!settings.override, settings.enabled, settings.strength)">',
+				'      <span class="setting-switch-knob"></span>',
+				'    </button>',
+				'  </div>',
+				'  <div v-if="settings.override" class="setting-row thinking-level" :class="{\'is-disabled\': !connected}">',
+				'    <span class="setting-row-label">思考强度</span>',
+				'    <div class="thinking-range">',
+				'      <div class="thinking-range-track" aria-hidden="true">',
+				'        <span class="thinking-range-fill" :style="{width: (100 * level / (levels.length - 1)) + \'%\'}"></span>',
+				'        <i v-for="(item, index) in levels" :key="index" :class="{\'is-filled\': level > 0 && index <= level}"></i>',
+				'      </div>',
+				'      <input type="range" min="0" :max="levels.length - 1" step="1" :value="level" aria-label="思考强度" :aria-valuetext="levels[level].label" :disabled="!connected" @input="preview = Number($event.target.value)" @change="setLevel(Number($event.target.value))">',
+				'    </div>',
+				'    <div class="thinking-level-labels" aria-hidden="true">',
+				'      <span v-for="(item, index) in levels" :key="index" :class="{\'is-active\': index === level}">{{ item.label }}</span>',
+				'    </div>',
+				'  </div>',
+				'</section>',
+			].join('\n'),
 		});
 	}
 

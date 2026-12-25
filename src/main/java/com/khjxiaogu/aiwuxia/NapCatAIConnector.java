@@ -588,7 +588,9 @@ public class NapCatAIConnector implements GroupChatHost {
 				// 处理私聊事件：审批/询问答复优先消费；其余交给多 agent 扩展点（基类不做私聊接管）
 				String text = message.getPlainText();
 				if (text.isEmpty()) {
-					if (message.getContents().stream().anyMatch(IncomingContent.VideoBlock.class::isInstance)) {
+					// 图片/文件/视频这类没有正文的私聊消息也要交给多 agent：用户只发一个文件时
+					// （QQ 官方 C2C 附件就是这种形态），不能因为正文为空就在入站闸门丢掉。
+					if (hasMediaContent(message)) {
 						handleMultiPrivateMessage(message);
 					}
 					return;
@@ -846,6 +848,26 @@ public class NapCatAIConnector implements GroupChatHost {
 	private static String privateUserId(AIGroupSession state) {
 		String id = state.groupId;
 		return id != null && id.startsWith("private:") ? id.substring("private:".length()) : null;
+	}
+
+	/**
+	 * 消息里是否带有图片/视频/文件等媒体内容块。
+	 * <p>
+	 * 私聊消息可能只有附件没有正文（例如 QQ 官方 C2C 里用户单发一个文件），
+	 * 入站判定不能用“正文是否为空”来丢掉这类消息。
+	 * </p>
+	 */
+	protected static boolean hasMediaContent(IncomingMessage message) {
+		if (message == null) {
+			return false;
+		}
+		for (IncomingContent content : message.getContents()) {
+			if (content instanceof IncomingContent.ImageBlock || content instanceof IncomingContent.VideoBlock
+					|| content instanceof IncomingContent.FileBlock) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** 记录本会话成功发出的消息 id。 */
@@ -1300,7 +1322,13 @@ public class NapCatAIConnector implements GroupChatHost {
 			}
 			// 群文件下载：只有协议能定位群文件（例如 QQ 官方协议消息附件）时才注册
 			if (adapter.supportsGroupFileDownload()) {
-				ToolData downloadGroupFile = GroupFileMcp.createDownloadGroupFile(adapter, tos, state.groupId);
+				// 私聊会话的 groupId 是 private:<用户>，而协议里文件按真实用户 id 记录，
+				// 默认 chat id 必须换成用户 id，否则私聊里永远找不到对应文件。
+				String fileChatId = privateUserId(state);
+				if (fileChatId == null || fileChatId.isEmpty()) {
+					fileChatId = state.groupId;
+				}
+				ToolData downloadGroupFile = GroupFileMcp.createDownloadGroupFile(adapter, tos, fileChatId);
 				state.registerTool(downloadGroupFile);
 				recordTool(toolNamesBySkill, "qq", downloadGroupFile);
 			}

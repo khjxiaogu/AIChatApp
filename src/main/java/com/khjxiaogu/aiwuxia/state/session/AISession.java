@@ -50,6 +50,7 @@ import java.util.function.Supplier;
 
 import com.khjxiaogu.aiwuxia.apps.AIApplication;
 import com.khjxiaogu.aiwuxia.llm.AIOutput;
+import com.khjxiaogu.aiwuxia.llm.AIRequest.ThinkingSettings;
 import com.khjxiaogu.aiwuxia.llm.ToolData;
 import com.khjxiaogu.aiwuxia.llm.ToolProvider;
 import com.khjxiaogu.aiwuxia.llm.providers.grok.GrokUsage;
@@ -104,6 +105,8 @@ public class AISession implements ISaveData,AutoCloseable{
 		public boolean worldOptionsEnabled = false;
 		
 		public String modelHint="";
+		/** 自定义思考设置，未保存过时为 null。 */
+		public volatile ThinkingSettings thinkingSettings;
 		
 		/** 默认语音模型标识（朗读请求里的 modelHint），空串表示自动选择。 */
 		public String voiceModel="";

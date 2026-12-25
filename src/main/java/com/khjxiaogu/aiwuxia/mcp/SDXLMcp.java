@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
@@ -276,6 +277,89 @@ public class SDXLMcp implements ToolProvider {
 			}
 		}
 		return fallback;
+	}
+
+	/**
+	 * 解析重绘幅度（{@code strength}）：除 0~1.5 的数值外，也接受档位别名
+	 * {@code detail=0}、{@code fix=0.3}、{@code normal=0.5}、{@code strong=1}、{@code xstrong=1.5}。
+	 * <p>
+	 * 别名大小写不敏感、忽略首尾空白；不是已知别名时按数值解析，保持对原有数值（含字符串数值）
+	 * 传参的兼容。
+	 * </p>
+	 *
+	 * @param jo      工具参数
+	 * @param missing 没有 {@code strength} 参数时使用的默认值
+	 * @return 重绘幅度
+	 */
+	private static float parseStrength(JsonObject jo, float missing) {
+		if (jo == null || !jo.has("strength") || jo.get("strength").isJsonNull()) {
+			return missing;
+		}
+		JsonPrimitive primitive = jo.get("strength").getAsJsonPrimitive();
+		if (primitive.isNumber()) {
+			return primitive.getAsFloat();
+		}
+		String text = primitive.getAsString().trim().toLowerCase(Locale.ROOT);
+		switch (text) {
+		case "detail":
+			return 0f;
+		case "fix":
+			return 0.3f;
+		case "normal":
+			return 0.5f;
+		case "strong":
+			return 1f;
+		case "xstrong":
+			return 1.5f;
+		default:
+			return Float.parseFloat(text);
+		}
+	}
+
+	/**
+	 * 前端显示用的重绘幅度：档位别名在后面附上中文翻译，其它值（包括数值）原样返回。
+	 *
+	 * @param raw 参数原值
+	 * @return 用于显示的文本
+	 */
+	private static String strengthDisplay(String raw) {
+		if (raw == null) {
+			return "";
+		}
+		String text = raw.trim();
+		switch (text.toLowerCase(Locale.ROOT)) {
+		case "detail":
+			return text + "(微调细节)";
+		case "fix":
+			return text + "(小幅修正)";
+		case "normal":
+			return text + "(常规幅度)";
+		case "strong":
+			return text + "(重绘)";
+		case "xstrong":
+			return text + "(大幅重绘)";
+		default:
+			return text;
+		}
+	}
+
+	/**
+	 * 判断画面比例是否取“原比例”。
+	 * <p>
+	 * “原比例”的尺寸换算不在这里做：工具只下发 {@code width=0/height=0} 标记，由本地模型
+	 * 客户端拿到参考图后按原图宽高比换算（见 {@link com.khjxiaogu.aiwuxia.vision.SDXLApi}）。
+	 * </p>
+	 *
+	 * @param resolution 画面比例取值
+	 * @return 是“原比例”时返回 true
+	 */
+	private static boolean isOriginalRatio(String resolution) {
+		if (resolution == null) {
+			return false;
+		}
+		String value = resolution.trim();
+		return "原比例".equals(value) || "原图".equals(value)
+				|| "original".equalsIgnoreCase(value) || "original_ratio".equalsIgnoreCase(value);
 	}
 
 	/**
@@ -871,9 +955,11 @@ public class SDXLMcp implements ToolProvider {
 
 		resolutions.put("16:9", new int[] { 1920, 1080 });
 		resolutions.put("9:16", new int[] { 1080, 1920 });
-		resolutions.put("3:4", new int[] { 1200, 1600 });
-		resolutions.put("4:3", new int[] { 1600, 1200 });
-		resolutions.put("1:1", new int[] { 1200, 1200 });
+		resolutions.put("3:4", new int[] { 1248, 1664 });
+		resolutions.put("4:3", new int[] { 1664, 1248 });
+		resolutions.put("1:1", new int[] { 1440, 1440 });
+		resolutions.put("3:2", new int[] { 1728, 1152 });
+		resolutions.put("2:3", new int[] { 1152, 1728 });
 		// 手部相关的负向词默认覆盖多指/缺指/粘连等；正向补强由绘画子 agent 的提示词负责
 		for (String s : "low quality,bad anatomy,unnatural hair color,bad feet,malformed hands,bad hands,deformed hands,missing fingers,extra fingers,extra digits,fused fingers,too many fingers,poorly drawn hands,malformed limbs,missing limb,mutated hands,extra arms,extra limb,mutated hands and fingers,extra legs,floating limbs,disconnected limbs,trademark,artist's name,username,watermark,signature,watermark,text,words,extra limbs,missing limbs,distorted,blurry,fused toes,too many toes,extra toes"
 				.split(",")) {
@@ -920,7 +1006,7 @@ public class SDXLMcp implements ToolProvider {
 				"使用Stable Diffusion XL生成图片，生成后需要使用其他工具发送。")
 				.putParam("positive", "正面提示词，必须是纯英文，不需要包含画质提示词。", "正面提示词")
 				.putParam("negative", "负面提示词，必须是纯英文，不需要包含画质提示词。", "负面提示词")
-				.putParam("resolution", "画面比例，必须是16:9/9:16/4:3/3:4之一", "画面比例")
+				.putParam("resolution", "画面比例，必须是16:9/9:16/4:3/3:4/1:1/3:2/2:3之一", "画面比例")
 				.presenter(call->{
 					JsonObject jo=JsonParser.parseString(call.function.arguments).getAsJsonObject();
 					MutableMessageContents content=new MutableMessageContents();
@@ -995,14 +1081,14 @@ public class SDXLMcp implements ToolProvider {
 		tools.add(new ToolData.Builder("regional_image",
 				"使用Stable Diffusion XL搭配分区提示词生成图片，不需要包含画质提示词，提示词必须是纯英文，生成后需要使用其他工具发送。")
 				.putDeferredUrlParam("picture_id", "图生图参考图（留空则文生图）", "图片ID")
-				.putParam("strength", "如果不使用图生图，该参数无效。重绘幅度，介于0与1.5之间，该重绘幅度并非sdxl的参数。0为微调图片细节，1为重绘图片，需要输入字符串。", "重绘幅度")
+				.putParam("strength", "如果不使用图生图，该参数无效。重绘幅度，该重绘幅度并非sdxl的参数。可选值：detail、fix、normal、strong、xstrong。", "重绘幅度")
 				.putParam("common_positive", "共用正面提示词", "共用正面提示词")
 				.putParam("first_positive", "第一区域提示词，必须是纯英文，不需要包含画质提示词。", "第一区域正面提示词")
 				.putParam("second_positive", "第二区域提示词，必须是纯英文，不需要包含画质提示词。", "第二区域正面提示词")
 				.putParam("common_negative", "共用负面提示词，必须是纯英文，不需要包含画质提示词。", "共用负面提示词")
 				.putParam("placement", "区域排布，必须是row/col之一，col表示两个区域呈现左右结构，row表示两个区域呈现上下结构", "区域排布")
 				.putParam("area_ratio", "区域比例，必须是以x:y的格式，其中x是第一区域面积占比，y是第二区域面积占比，x和y必须为整数。例如1:1", "区域比例")
-				.putParam("resolution", "画面比例，必须是16:9/9:16/4:3/3:4之一", "画面比例")
+				.putParam("resolution", "画面比例，必须是16:9/9:16/4:3/3:4/1:1/3:2/2:3/original之一", "画面比例")
 				.presenter(call->{
 					JsonObject jo=JsonParser.parseString(call.function.arguments).getAsJsonObject();
 					MutableMessageContents content=new MutableMessageContents();
@@ -1021,7 +1107,8 @@ public class SDXLMcp implements ToolProvider {
 					try {
 						String resolution = jo.get("resolution").getAsString();
 						int[] its = resolutions.get(resolution);
-						if (its == null)
+						boolean originalRatio = its == null && isOriginalRatio(resolution);
+						if (its == null && !originalRatio)
 							return CompletableFuture.completedFuture(ToolResult.text("不支持的分辨率设置"));
 						String placement=jo.get("placement").getAsString();
 						boolean isRow=false;
@@ -1058,18 +1145,17 @@ public class SDXLMcp implements ToolProvider {
 						try {
 							byte[] image;
 							if(jo.has("picture_id")&&jo.get("picture_id").getAsString().length()>20) {
-								float strength=1;
-								if(jo.has("strength")) {
-									JsonPrimitive jes=jo.get("strength").getAsJsonPrimitive();
-									if(jes.isString())
-										strength=Float.parseFloat(jes.getAsString());
-									else if(jes.isNumber())
-										strength=jes.getAsFloat();
+								float strength=parseStrength(jo, 1f);
+								if(originalRatio) {
+									// 原比例：尺寸由本地模型客户端按参考图换算，这里只下发 0×0 标记
+									its=new int[] { 0, 0 };
 								}
 								int regionalSteps=(int) (20+(Math.min(Math.max(strength-0.5, 0),1)*10));
 								image=generate(SdxlAction.REGIONAL,prompt,negative,regionalSteps,its[0],its[1],
 										jo.get("picture_id").getAsString(),strength*0.2f+0.6f,isRow,ratio,output,job);
 							}else{
+								if(originalRatio)
+									return CompletableFuture.completedFuture(ToolResult.text("原比例需要提供参考图"));
 								image=generate(SdxlAction.REGIONAL,prompt,negative,30,its[0],its[1],
 										null,0,isRow,ratio,output,job);
 							}
@@ -1114,8 +1200,8 @@ public class SDXLMcp implements ToolProvider {
 				"使用Stable Diffusion XL的图生图功能，生成后需要使用其他工具发送。")
 				.putParam("positive", "正面提示词，必须是纯英文。", "正面提示词")
 				.putParam("negative", "负面提示词，必须是纯英文。", "负面提示词")
-				.putParam("resolution", "画面比例，必须是16:9/9:16/4:3/3:4之一", "画面比例")
-				.putParam("strength", "重绘幅度，介于0与1.5之间，该重绘幅度并非sdxl的参数。0为微调图片细节，1为重绘图片，需要输入字符串。", "重绘幅度")
+				.putParam("resolution", "画面比例，必须是16:9/9:16/4:3/3:4/1:1/3:2/2:3/original之一", "画面比例")
+				.putParam("strength", "重绘幅度，该重绘幅度并非sdxl的参数。可选值：detail、fix、normal、strong、xstrong。", "重绘幅度")
 				.putDeferredUrlParam("picture_id", "输入待转换的图片", "图片ID")
 
 				.presenter(call->{
@@ -1125,7 +1211,7 @@ public class SDXLMcp implements ToolProvider {
 					content.append("正面:"+jo.get("positive").getAsString());
 					content.append("\n负面:"+jo.get("negative").getAsString());
 					content.append("\n画面比例:"+jo.get("resolution").getAsString());
-					content.append("\n强度:"+jo.get("strength").getAsString());
+					content.append("\n强度:"+strengthDisplay(jo.get("strength").getAsString()));
 					return ToolCallDisplay.of("图生图", content);
 				})
 				.tool((data, output, manager) -> ToolJob.supplyFuture(job -> {
@@ -1134,19 +1220,16 @@ public class SDXLMcp implements ToolProvider {
 						System.out.println(data);
 						String resolution = jo.get("resolution").getAsString();
 						int[] its = resolutions.get(resolution);
-						if (its == null)
-							return CompletableFuture.completedFuture(ToolResult.text("不支持的分辨率设置"));
 						String prompt=jo.get("positive").getAsString();
 						String negative=jo.get("negative").getAsString();
 						String pid=jo.get("picture_id").getAsString();
-						float strength=1;
-						if(jo.has("strength")) {
-							JsonPrimitive jes=jo.get("strength").getAsJsonPrimitive();
-							if(jes.isString())
-								strength=Float.parseFloat(jes.getAsString());
-							else if(jes.isNumber())
-								strength=jes.getAsFloat();
+						if (its == null) {
+							if(!isOriginalRatio(resolution))
+								return CompletableFuture.completedFuture(ToolResult.text("不支持的分辨率设置"));
+							// 原比例：尺寸由本地模型客户端按参考图换算，这里只下发 0×0 标记
+							its=new int[] { 0, 0 };
 						}
+						float strength=parseStrength(jo, 1f);
 						prompt=appendCommonPrompt(prompt,commonPositive);
 						negative=appendCommonPrompt(negative,commonNegatives);
 						Set<LoraConfigurations> loras=addLoras(prompt,lora);

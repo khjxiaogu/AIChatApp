@@ -113,7 +113,7 @@ public class AICustomMain extends AIApplication {
 	}
 
 	public AIRequest constructAIrequest(AISession state) throws IOException {
-		Builder b = AIRequest.builder(state).taskType(TaskType.STORY).streamed().temperature(1.3f).maxTokens(8192);
+		Builder b = replyRequest(state).taskType(TaskType.STORY).streamed().temperature(1.3f).maxTokens(8192);
 		b.addHistoryItem(Role.SYSTEM,constructSystem(state));
 
 		// if (status != null&&!status.isEmpty())
